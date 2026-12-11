@@ -10,6 +10,7 @@
 | Function deaktivieren | Jede Replica prüft den Aktiv-Status aus der Datenbank (Cache 15 s): API antwortet `404`, Guard lässt durch. Die Routen selbst verschwinden erst beim Neustart. |
 | Gleichzeitige Freigabe | Atomarer Statuswechsel in der Datenbank, genau ein Aufruf gewinnt, die anderen erhalten `409` |
 | Tool-Freigabe | Der native Handler legt das Tool an und lädt das Modul auf der Replica, die die Freigabe verarbeitet. Die anderen Replicas laden es wie jedes Tool beim ersten Gebrauch aus der Datenbank. |
+| Konnektor-Freigabe | Schreibt `tool_server.connections` in der Datenbank. Open WebUI liest die Liste bei jeder Zugriffsprüfung neu, die Freigabe wirkt sofort auf allen Replicas. |
 
 Redis ist für die Function nicht nötig.
 
@@ -26,6 +27,11 @@ Redis ist für die Function nicht nötig.
 - Vorhandene Anträge haben `kind = NULL` und werden als Wissensdatenbank-Anträge behandelt. Eine Datenmigration ist nicht nötig.
 - Starten mehrere Replicas gleichzeitig, kann eine `ALTER TABLE` scheitern, weil eine andere Replica schneller war. Die Function loggt das und läuft weiter.
 - Logger und Audit-Komponente heißen jetzt `workspace_self_service` statt `kb_self_service`. Log-Auswertungen entsprechend anpassen.
+
+### Update auf 0.6.0
+
+- Beim ersten Start legt die Function die Tabelle `selfservice_connector_meta` an. Bestehende Anträge bleiben unverändert.
+- Neue Valves `enable_connector` (an) und `connector_reviewers` (`admins`). Wer den Katalog erst später freigeben will, schaltet `enable_connector` vor dem Update aus.
 
 ## Upgrades von Open WebUI
 
@@ -126,11 +132,14 @@ Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 | `429 Zu viele offene Anträge` | Limit erreicht (alle Arten zusammen) | Entscheidung abwarten oder `max_open_requests_per_user` erhöhen |
 | Antrag steht auf „Fehler“ | Ausführung der Freigabe gescheitert | Log prüfen, danach erneut freigeben |
 | Antragsteller:in kann die freigegebene Wissensdatenbank nicht öffnen | nicht in KB-Pflege oder Gruppe ohne `workspace.knowledge` | `maintainer_group_id` und Gruppenrechte prüfen |
+| Konnektor-Freigabe ist nach kurzer Zeit wieder weg | Admin hat zeitgleich in den Einstellungen die Verbindungen gespeichert (ältere Ansicht überschreibt die Liste) | Antrag erneut stellen und freigeben. Der Audit-Log zeigt die erste Freigabe. |
+| Konnektor steht auf „nutzbar“, im Chat passiert nichts | Eigene OAuth-Anmeldung beim Dienst fehlt, oder der Tool-Server ist nicht erreichbar | Im Chat beim Konnektor anmelden, Log auf `Access denied`/Verbindungsfehler prüfen |
+| Konnektor fehlt im Katalog | deaktiviert, verborgen oder Valve `enable_connector` aus | Admin-Ansicht im Portal prüfen |
 | Owner kann die Zielgruppe nicht ändern | gewollt: ohne Sharing-Recht nur vollständiges Entfernen möglich | neuen Antrag stellen oder Admin ändert die Freigabe |
 
 ## Rückbau
 
 1. Function deaktivieren. Die API antwortet ab sofort `404`, der Guard lässt durch (natives Verhalten).
 2. Function löschen und alle Replicas neu starten, damit die Routen verschwinden.
-3. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`.
-4. Angelegte Wissensdatenbanken, gesetzte Freigaben, installierte Tools und veröffentlichte Skills bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.
+3. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;` und `DROP TABLE selfservice_connector_meta;`.
+4. Angelegte Wissensdatenbanken, gesetzte Freigaben, installierte Tools, veröffentlichte Skills und Konnektor-Zugriffe bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.

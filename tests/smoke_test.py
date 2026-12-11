@@ -36,7 +36,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import inspect, text  # noqa: E402
 
 from open_webui.internal.db import engine  # noqa: E402
+from open_webui import events as EV  # noqa: E402
 from open_webui.models import access_grants as AG  # noqa: E402
+from open_webui.models import config as CFG  # noqa: E402
 from open_webui.models import functions as F  # noqa: E402
 from open_webui.models import groups as G  # noqa: E402
 from open_webui.models import knowledge as K  # noqa: E402
@@ -128,7 +130,8 @@ check("SPA-Catch-all weiter erreichbar", r.json() == {"spa": "irgendwas"})
 me = c.get(f"{P}/api/me", headers=H("u-1")).json()
 exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
 check("me: Zielgruppen, aktive Antragsarten, freigebbare Typen",
-      ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True}
+      ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True,
+                                                                   "connector": True}
       and me["share_types"] == ["model"], me)
 check("me: Rollen User", me["is_approver"] is False and me["is_admin_reviewer"] is False)
 
@@ -341,6 +344,145 @@ r = c.post(f"{P}/api/requests/{pid}/approve", headers=H("u-adm"), json={})
 check("Skill: erneute Freigabe nach Fehler", r.status_code == 200, r.text)
 
 # ---------------------------------------------------------------------------
+# Konnektoren: Katalog und Zugriffsanträge
+# ---------------------------------------------------------------------------
+def catalog(user_id):
+    r = c.get(f"{P}/api/connectors", headers=H(user_id))
+    assert r.status_code == 200, r.text
+    return {i["name"]: i for i in r.json()["items"]}, r.text
+
+
+def conn_cfg(info_id=None, name=None):
+    for cn in CFG.STORE["tool_server.connections"]:
+        info = cn.get("info") or {}
+        if (info_id and info.get("id") == info_id) or (name and info.get("name") == name):
+            return cn["config"]
+
+
+cat1, raw1 = catalog("u-1")
+check("Katalog: deaktivierte Verbindung für Nutzende unsichtbar", set(cat1) == {"CRM", "Git-Server", "Wetter"}, set(cat1))
+check("Katalog: keine Zugangsdaten und keine URL für Nutzende",
+      "GEHEIM" not in raw1 and "mcp-crm.intern" not in raw1 and "url" not in cat1["CRM"], raw1[:300])
+check("Katalog: Zugriff über Gruppe erkannt, Gruppe namentlich",
+      cat1["CRM"]["my_access"] is True and cat1["CRM"]["access"]["groups"] == ["Vertrieb"])
+check("Katalog: Modelle mit Zugriff gelistet (eigenes + Basismodell über Gruppe)",
+      {m["name"] for m in cat1["CRM"]["models"]} == {"Vertriebsassistent", "GPT-OSS"} and cat1["CRM"]["hidden_models"] == 0,
+      cat1["CRM"]["models"])
+g = cat1["Git-Server"]
+check("Katalog: ohne Grants = nur Admins, eigene OAuth-Anmeldung erkannt",
+      g["access"]["admins_only"] and g["my_access"] is False and g["personal_login"] and g["requestable"], g)
+check("Katalog: Tool-IDs wie Open WebUI (MCP und OpenAPI ohne ID)",
+      g["tool_id"] == "server:mcp:git" and cat1["Wetter"]["tool_id"] == "server:2" and cat1["Wetter"]["key"].startswith("openapi:url-"))
+check("Katalog: Altformat access_control wird gelesen", cat1["Wetter"]["access"]["persons"] == 1)
+cat2, _ = catalog("u-2")
+check("Katalog: Altformat gewährt u-2 Zugriff", cat2["Wetter"]["my_access"] is True)
+check("Katalog: fremde Modelle nur gezählt, nicht genannt",
+      cat2["CRM"]["models"] == [] and cat2["CRM"]["hidden_models"] == 2, cat2["CRM"])
+cata, rawa = catalog("u-adm")
+check("Katalog: Admin sieht alle inkl. deaktiviert, mit URL, ohne Geheimnisse",
+      len(cata) == 4 and cata["CRM"]["url"] == "https://mcp-crm.intern" and "GEHEIM" not in rawa)
+
+cbody = {"kind": "connector", "justification": "Code-Review im Chat", "audience": []}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:git"})
+check("Konnektor: persönlicher Antrag", r.status_code == 200, r.text)
+git_req = r.json()["id"]
+check("Konnektor: Inbox an alle Admins (Standard)", set(N.SENT[-1][0]) == {"u-adm", "u-adm2"}, N.SENT[-1][0])
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:git"})
+check("Konnektor: doppelter Antrag -> 409", r.status_code == 409, r.text)
+check("Konnektor: Katalog zeigt 'Antrag offen'", catalog("u-1")[0]["Git-Server"]["pending"] is True)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:crm"})
+check("Konnektor: schon Zugriff -> 409", r.status_code == 409, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:git",
+                                                       "audience": [{"type": "team", "id": "t-1"}]})
+check("Konnektor: Teams werden abgelehnt (Open WebUI prüft nur Personen/Gruppen)", r.status_code == 400, r.text)
+wkey = cat1["Wetter"]["key"]
+before = len(mine("u-1"))
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": wkey,
+                                                       "audience": [{"type": "group", "id": "g-approve"}]})
+check("Konnektor: fremde Gruppe -> 400, kein offener Rest",
+      r.status_code == 400 and not any(x["kind"] == "connector" and x["status"] == "pending" and x["target_id"] == wkey
+                                       for x in mine("u-1")), r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-2"), json={**cbody, "connector_key": "mcp:alt"})
+check("Konnektor: deaktivierte Verbindung nicht beantragbar", r.status_code == 404, r.text)
+
+pend_appr = c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"]
+check("Konnektor: Approver sieht Antrag nicht (connector_reviewers=admins)",
+      not any(p["kind"] == "connector" for p in pend_appr))
+r = c.post(f"{P}/api/requests/{git_req}/approve", headers=H("u-appr"), json={})
+check("Konnektor: Approver darf nicht freigeben", r.status_code == 403, r.text)
+pa = [p for p in c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"] if p["id"] == git_req]
+check("Konnektor: Prüfkarte für Admin mit 'persönlich'", pa and pa[0]["personal"] is True and pa[0]["connector_type"] == "mcp", pa)
+
+# Admin legt vor der Freigabe eine weitere Verbindung vorne an -> Position verschiebt sich
+CFG.STORE["tool_server.connections"].insert(0, {"url": "https://neu.intern", "type": "mcp", "auth_type": "none",
+                                                "config": {"enable": True, "access_grants": []},
+                                                "info": {"id": "neu", "name": "Neu"}})
+EV.CALLS.clear()
+r = c.post(f"{P}/api/requests/{git_req}/approve", headers=H("u-adm"), json={"comment": "ok"})
+check("Konnektor: Admin-Freigabe", r.status_code == 200 and r.json()["target_id"] == "mcp:git", r.text)
+check("Konnektor: Grant für Antragsteller in tool_server.connections geschrieben",
+      conn_cfg("git")["access_grants"] == [{"principal_type": "user", "principal_id": "u-1", "permission": "read"}],
+      conn_cfg("git"))
+crm = next(cn for cn in CFG.STORE["tool_server.connections"] if (cn.get("info") or {}).get("id") == "crm")
+check("Konnektor: andere Verbindungen inkl. Zugangsdaten unverändert, neue Verbindung erhalten",
+      crm["key"] == "GEHEIM-CRM" and crm["headers"] == {"X-Secret": "GEHEIM-HDR"} and conn_cfg("neu") is not None
+      and len(CFG.STORE["tool_server.connections"]) == 5)
+check("Konnektor: Event config.tool_servers.updated publiziert",
+      [n for n, _ in EV.CALLS] == ["config.tool_servers.updated"], EV.CALLS)
+check("Konnektor: Inbox an Antragsteller", N.SENT[-1][0] == {"u-1": "system.announcement"} and "freigegeben" in N.SENT[-1][2]["message"])
+check("Konnektor: danach nutzbar", catalog("u-1")[0]["Git-Server"]["my_access"] is True)
+
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": wkey,
+                                                       "audience": [{"type": "group", "id": "g-sales"}]})
+check("Konnektor: Gruppenantrag", r.status_code == 200, r.text)
+r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={})
+wc = conn_cfg(name="Wetter")
+check("Konnektor: Altformat migriert, Gruppe ergänzt, Person bleibt",
+      r.status_code == 200 and "access_control" not in wc and
+      {(x["principal_type"], x["principal_id"]) for x in wc["access_grants"]} == {("user", "u-2"), ("group", "g-sales")}, wc)
+check("Konnektor: Gruppenmitglied (Approver) hat jetzt Zugriff", catalog("u-appr")[0]["Wetter"]["my_access"] is True)
+
+r = c.put(f"{P}/api/connectors/meta", headers=H("u-1"), json={"key": "mcp:crm", "route": "litellm"})
+check("Katalogangaben: nur Admins", r.status_code == 403, r.text)
+r = c.put(f"{P}/api/connectors/meta", headers=H("u-adm"),
+          json={"key": "mcp:crm", "route": "litellm", "owner": "Team CRM", "data_class": "intern", "requestable": False})
+check("Katalogangaben: Admin speichert", r.status_code == 200, r.text)
+r = c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:gibtsnicht"})
+check("Katalogangaben: unbekannter Konnektor -> 404", r.status_code == 404, r.text)
+cat2, _ = catalog("u-2")
+check("Katalogangaben: für Nutzende sichtbar",
+      cat2["CRM"]["meta"]["route_label"] == "über LiteLLM" and cat2["CRM"]["meta"]["owner"] == "Team CRM"
+      and cat2["CRM"]["requestable"] is False, cat2["CRM"]["meta"])
+r = c.post(f"{P}/api/requests", headers=H("u-2"), json={**cbody, "connector_key": "mcp:crm"})
+check("Katalogangaben: Anträge abgeschaltet -> 403", r.status_code == 403, r.text)
+c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": wkey, "hidden": True})
+check("Katalogangaben: verborgen nur für Personen ohne Zugriff",
+      "Wetter" not in catalog("u-3")[0] and "Wetter" in catalog("u-2")[0] and "Wetter" in catalog("u-adm")[0])
+
+F.VALVES["connector_reviewers"] = "approvers"
+mod._STATE["cache"] = {}
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={**cbody, "connector_key": "mcp:git"})
+rid = r.json().get("id")
+pend_appr = c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"]
+check("connector_reviewers=approvers: Approver sieht und entscheidet",
+      any(p["id"] == rid for p in pend_appr) and c.post(f"{P}/api/requests/{rid}/reject", headers=H("u-appr"),
+                                                       json={"comment": "bitte über Team"}).status_code == 200)
+F.VALVES["connector_reviewers"] = "admins"
+
+CFG.PERSISTENT["value"] = False
+mod._STATE["cache"] = {}
+g3 = catalog("u-3")[0]["Git-Server"]
+check("Ohne persistente Config: nicht beantragbar, mit Hinweis", g3["requestable"] is False and "Datenbank" in g3["not_requestable_reason"])
+CFG.PERSISTENT["value"] = True
+F.VALVES["enable_connector"] = False
+mod._STATE["cache"] = {}
+check("enable_connector aus: Katalog 403, Tab aus",
+      c.get(f"{P}/api/connectors", headers=H("u-1")).status_code == 403
+      and c.get(f"{P}/api/me", headers=H("u-1")).json()["enabled"]["connector"] is False)
+F.VALVES["enable_connector"] = True
+mod._STATE["cache"] = {}
+
+# ---------------------------------------------------------------------------
 # Valves, Limit, Deaktivierung, Remount
 # ---------------------------------------------------------------------------
 F.VALVES["enable_tool"] = False
@@ -360,8 +502,9 @@ F.VALVES["admins_can_approve"] = False
 mod._STATE["cache"] = {}
 me_adm = c.get(f"{P}/api/me", headers=H("u-adm")).json()
 pend = c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"]
-check("admins_can_approve aus: Admin prüft nur noch Tools und Skills",
-      me_adm["is_approver"] is False and me_adm["is_admin_reviewer"] is True and all(p["kind"] in ("tool", "skill") for p in pend),
+check("admins_can_approve aus: Admin prüft nur noch Tools, Skills und Konnektoren",
+      me_adm["is_approver"] is False and me_adm["is_admin_reviewer"] is True
+      and all(p["kind"] in ("tool", "skill", "connector") for p in pend),
       [p["kind"] for p in pend])
 r = c.post("/api/v1/knowledge/create", headers=H("u-adm"), json={"name": "Admin", "description": "x"})
 check("Guard lässt Admin trotzdem nativ anlegen", r.json().get("core") is True, r.text)

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 – 2026-12-11
+
+- **Konnektor-Katalog** als neuer Reiter: alle Tool-Server aus `tool_server.connections` (MCP und OpenAPI) mit Anmeldeart, Zugriff, eigenem Status und den Modellen, in denen sie hinterlegt sind. Hinweis, wenn ein Modell einen Konnektor nutzt, auf den die Person keinen Zugriff hat. Keine Zugangsdaten, URLs nur für Admins.
+- **Katalogangaben** für Admins in der neuen Tabelle `selfservice_connector_meta`: Anbindung (direkt, über LiteLLM, sonstige), Verantwortlich, Datenklasse, Hinweise, Anträge erlauben, im Katalog verbergen.
+- **Konnektor-Zugriff** als neue Antragsart (`kind: connector`): für sich selbst oder eigene Gruppen. Die Freigabe ergänzt die Lese-Grants der Verbindung und wirkt sofort auf allen Replicas. Keine LiteLLM-Anbindung.
+- Neue Valves `enable_connector` (an) und `connector_reviewers` (`admins` | `approvers`).
+- Neue Endpunkte `GET /api/connectors`, `PUT /api/connectors/meta`. `/api/me` liefert `connector_reviewers`.
+
 ## 0.5.0 – 2026-12-11
 
 - **Skill-Einreichung** als neue Antragsart: aus einem eigenen Skill (alle Dateien) oder als eingefügte `SKILL.md`. Prüfung ohne Ausführung (Dateien, Skripte, Binärdateien, Python per `ast`, Netzwerk-/Lösch-/Rechte-/Installationsbefehle, URLs, Zugangsdaten, möglicher Prompt-Injection-Text). Nur Admins geben frei. Veröffentlicht wird eine eigene Fassung über `create_new_skill`, Owner = freigebende Admin-Person, Antragsteller:in und Zielgruppen lesen. Das Original bleibt privat.

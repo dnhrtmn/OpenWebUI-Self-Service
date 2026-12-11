@@ -1,9 +1,9 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 0.5.0
+version: 0.6.0
 required_open_webui_version: 0.13.0
-description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle sowie die Einreichung von Tools und Skills mit Prüfung durch Admins. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
+description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
 # ---------------------------------------------------------------------------
@@ -18,6 +18,12 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   skill      Skill einreichen (eigener Skill oder SKILL.md). Wie Tools: nur Admins
 #              prüfen, Owner wird die freigebende Admin-Person. Skills werden in
 #              Chats automatisch angeboten und können Ausführungswerkzeuge anleiten.
+#   connector  Zugriff auf einen bestehenden Konnektor (MCP- oder OpenAPI-Tool-Server)
+#              beantragen, für sich oder eigene Gruppen. Freigabe ergänzt die
+#              access_grants der Verbindung in tool_server.connections.
+#
+# Dazu ein Konnektor-Katalog: alle Verbindungen mit Status je Person, Modellen, in
+# denen sie hinterlegt sind, und Katalogangaben der Admins (eigene Tabelle).
 #
 # Aufbau
 #   1. Persistenz (Tabelle kb_selfservice_request, Name aus Kompatibilität)
@@ -34,6 +40,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 
 import ast
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -70,9 +77,20 @@ CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB ge
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
 OPEN_STATES = ("pending", "failed")
 VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
-KINDS = ("knowledge", "share", "tool", "skill")
+KINDS = ("knowledge", "share", "tool", "skill", "connector")
 ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
-KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool", "skill": "Skill"}
+KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool", "skill": "Skill",
+              "connector": "Konnektor-Zugriff"}
+AUTH_LABEL = {
+    "none": "keine",
+    "bearer": "API-Key (gemeinsam)",
+    "session": "Open-WebUI-Sitzung",
+    "system_oauth": "Open-WebUI-Anmeldung (OAuth)",
+    "oauth_2.1": "eigene Anmeldung (OAuth 2.1)",
+    "oauth_2.1_static": "eigene Anmeldung (OAuth 2.1)",
+    "oauth_2.1_cimd": "eigene Anmeldung (OAuth 2.1)",
+}
+ROUTE_LABEL = {"direct": "direkt", "litellm": "über LiteLLM", "other": "sonstige"}
 TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 
 _STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": {}, "table_ready": False}
@@ -105,6 +123,17 @@ T = Table(
     Column("payload", JSON, nullable=True),  # tool: {"content", "analysis"}, skill: {"files", "analysis", ...}
 )
 _ADDED_COLUMNS = {"kind": "TEXT", "target_type": "TEXT", "target_id": "TEXT", "payload": "JSON"}
+
+# Katalogangaben zu Konnektoren (ab 0.6.0). Bewusst nicht in tool_server.connections,
+# damit die Function die Verbindungsdaten nur für Freigaben anfasst.
+T_CONN = Table(
+    "selfservice_connector_meta",
+    _META,
+    Column("connector_key", Text, primary_key=True),  # "<type>:<info.id>", z. B. "mcp:github"
+    Column("data", JSON, nullable=False),  # route, owner, data_class, notes, requestable, hidden
+    Column("updated_by", Text, nullable=True),
+    Column("updated_at", BigInteger, nullable=True),
+)
 
 
 async def _ensure_table() -> None:
@@ -235,8 +264,13 @@ def _is_admin_reviewer(user) -> bool:
     return user.role == "admin"
 
 
+def _admin_kinds(v: dict) -> tuple:
+    # Konnektor-Zugriffe entscheiden standardmäßig Admins (Valve connector_reviewers).
+    return ADMIN_KINDS + (("connector",) if v.get("connector_reviewers", "admins") == "admins" else ())
+
+
 async def _can_decide(user, rec: dict, v: dict) -> bool:
-    return _is_admin_reviewer(user) if rec["kind"] in ADMIN_KINDS else await _is_approver(user, v)
+    return _is_admin_reviewer(user) if rec["kind"] in _admin_kinds(v) else await _is_approver(user, v)
 
 
 def _share_types(v: dict) -> list[str]:
@@ -376,6 +410,176 @@ async def _owned_items(user) -> list[dict]:
                 out.append({"type": "skill", "id": s.id, "name": s.name, "grants": _grant_tuples(s.access_grants)})
     except Exception as e:
         log.warning("self-service: Skills nicht lesbar: %s", e)
+    return out
+
+
+# ---- Konnektoren (tool_server.connections) ----
+async def _connections() -> list[dict]:
+    from open_webui.models.config import Config
+
+    return [dict(c) for c in (await Config.get("tool_server.connections", []) or []) if isinstance(c, dict)]
+
+
+def _conn_key(conn: dict, idx: int) -> tuple[str, str]:
+    """Katalogschlüssel und Tool-ID, wie Open WebUI sie bildet (MCP: server:mcp:<id>, OpenAPI: server:<id|idx>)."""
+    ctype = conn.get("type") or "openapi"
+    cid = (conn.get("info") or {}).get("id")
+    if cid:
+        key = f"{ctype}:{cid}"
+    else:  # ohne ID: stabil über URL/Pfad statt Listenposition, ohne die URL preiszugeben
+        digest = hashlib.sha1(f"{conn.get('url', '')}|{conn.get('path', '')}".encode()).hexdigest()[:12]
+        key = f"{ctype}:url-{digest}"
+    tool_id = f"server:mcp:{cid}" if ctype == "mcp" else f"server:{cid or idx}"
+    return key, tool_id
+
+
+def _conn_config(conn: dict) -> dict:
+    config = dict(conn.get("config") or {})
+    try:  # Altformat access_control -> access_grants, wie Open WebUI selbst
+        from open_webui.utils.access_control import migrate_access_control
+
+        migrate_access_control(config)
+    except Exception:
+        pass
+    return config
+
+
+def _conn_name(conn: dict, idx: int) -> str:
+    info = conn.get("info") or {}
+    if info.get("name"):
+        return info["name"]
+    if info.get("id"):
+        return info["id"]
+    url = conn.get("url") or ""
+    return re.sub(r"^https?://", "", url).split("/")[0] or f"Verbindung {idx + 1}"
+
+
+async def _conn_metas() -> dict[str, dict]:
+    async with get_async_db_context() as db:
+        rows = (await db.execute(select(T_CONN))).all()
+        return {r._mapping["connector_key"]: dict(r._mapping["data"] or {}) for r in rows}
+
+
+async def _save_conn_meta(key: str, data: dict, user_id: str) -> None:
+    async with get_async_db_context() as db:
+        exists = (await db.execute(select(T_CONN.c.connector_key).where(T_CONN.c.connector_key == key))).first()
+        values = {"data": data, "updated_by": user_id, "updated_at": _now()}
+        if exists:
+            await db.execute(update(T_CONN).where(T_CONN.c.connector_key == key).values(**values))
+        else:
+            await db.execute(insert(T_CONN).values(connector_key=key, **values))
+        await db.commit()
+
+
+def _model_tool_ids(model) -> list[str]:
+    meta = getattr(model, "meta", None)
+    if isinstance(meta, BaseModel):
+        meta = meta.model_dump()
+    return list((meta or {}).get("toolIds") or []) if isinstance(meta, dict) else []
+
+
+async def _models_by_tool() -> dict[str, list]:
+    from open_webui.models.models import Models
+
+    out: dict[str, list] = {}
+    try:
+        for m in await Models.get_all_models():
+            for tid in _model_tool_ids(m):
+                out.setdefault(tid, []).append(m)
+    except Exception as e:
+        log.warning("self-service: Modelle nicht lesbar: %s", e)
+    return out
+
+
+async def _model_visible(user, model, user_group_ids: set[str]) -> bool:
+    if user.role == "admin" or getattr(model, "user_id", None) == user.id:
+        return True
+    from open_webui.utils.access_control import has_access
+
+    grants = [{"principal_type": t, "principal_id": i, "permission": p} for t, i, p in _grant_tuples(model.access_grants)]
+    return await has_access(user.id, "read", grants, user_group_ids)
+
+
+def _persistent_connections() -> bool:
+    try:
+        from open_webui.models.config import Config
+
+        return bool(Config.persistent_enabled_for("tool_server.connections"))
+    except Exception:
+        return True
+
+
+async def _conn_access(user, conn: dict, user_group_ids: set[str]) -> bool:
+    from open_webui.utils.access_control import has_connection_access
+
+    return await has_connection_access(user, conn, user_group_ids)
+
+
+async def _catalog(user, v: dict) -> list[dict]:
+    """Konnektoren aus tool_server.connections, ohne Geheimnisse (key, headers, OAuth-Daten)."""
+    is_admin = user.role == "admin"
+    user_group_ids = {g.id for g in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
+    metas = await _conn_metas()
+    by_tool = await _models_by_tool()
+    names = await _audience_names()
+    pending = {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector", T.c.status == "pending")}
+    out = []
+    for idx, raw in enumerate(await _connections()):
+        key, tool_id = _conn_key(raw, idx)
+        config = _conn_config(raw)
+        conn = {**raw, "config": config}
+        meta = {"route": "", "owner": "", "data_class": "", "notes": "", "requestable": True, "hidden": False,
+                **metas.get(key, {})}
+        enabled = bool(config.get("enable"))
+        my_access = await _conn_access(user, conn, user_group_ids)
+        if not is_admin and (not enabled or (meta["hidden"] and not my_access)):
+            continue
+        grants = _grant_tuples(config.get("access_grants") or [])
+        public = any(t == "user" and i == "*" for t, i, _ in grants)
+        groups = sorted({names.get(("group", i), i) for t, i, _ in grants if t == "group"})
+        persons = len({i for t, i, _ in grants if t == "user" and i != "*"})
+        models, hidden_models = [], 0
+        for m in by_tool.get(tool_id, []):
+            if await _model_visible(user, m, user_group_ids):
+                models.append({"id": m.id, "name": m.name, "base": getattr(m, "base_model_id", None) is None})
+            else:
+                hidden_models += 1
+        auth = raw.get("auth_type") or "bearer"
+        reason = None
+        if not _kind_enabled("connector", v):
+            reason = "Zugriffsanträge sind deaktiviert."
+        elif not enabled:
+            reason = "Konnektor ist deaktiviert."
+        elif not meta["requestable"]:
+            reason = "Für diesen Konnektor nimmt das Admin-Team keine Anträge an."
+        elif not _persistent_connections():
+            reason = "Konnektoren werden nicht in der Datenbank gespeichert."
+        entry = {
+            "key": key,
+            "tool_id": tool_id,
+            "name": _conn_name(raw, idx),
+            "description": (raw.get("info") or {}).get("description", ""),
+            "type": raw.get("type") or "openapi",
+            "auth_type": auth,
+            "auth_label": AUTH_LABEL.get(auth, auth),
+            "personal_login": auth in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "enabled": enabled,
+            "access": {"public": public, "groups": groups, "persons": persons,
+                       "admins_only": not grants},
+            "my_access": my_access,
+            "pending": key in pending,
+            "models": models,
+            "hidden_models": hidden_models,
+            "meta": {**meta, "route_label": ROUTE_LABEL.get(meta.get("route") or "", "")},
+            # Gruppenfreigaben auch dann beantragbar, wenn die Person selbst schon Zugriff hat
+            "requestable": reason is None,
+            "not_requestable_reason": reason,
+        }
+        if is_admin:
+            entry["url"] = raw.get("url", "")
+            entry["path"] = raw.get("path", "")
+            entry["has_function_filter"] = bool(config.get("function_name_filter_list"))
+        out.append(entry)
     return out
 
 
@@ -567,6 +771,8 @@ def _describe(rec: dict) -> str:
         return f"Tool „{rec['name']}“ ({rec.get('target_id')})"
     if rec["kind"] == "skill":
         return f"Skill „{rec['name']}“ ({rec.get('target_id')})"
+    if rec["kind"] == "connector":
+        return f"Zugriff auf Konnektor „{rec['name']}“"
     return f"Wissensdatenbank „{rec['name']}“"
 
 
@@ -612,7 +818,7 @@ async def _create_request(
     }
     await _insert(rec)
     _audit("submitted", rec, user)
-    recipients = await _admin_user_ids() if kind in ADMIN_KINDS else await _approver_user_ids(v)
+    recipients = await _admin_user_ids() if kind in _admin_kinds(v) else await _approver_user_ids(v)
     recipients.discard(user.id)
     await _inbox(
         recipients,
@@ -727,7 +933,45 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
     }
 
 
-HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill}
+async def _do_connector(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
+    from open_webui.models.config import Config
+
+    if not Config.persistent_enabled_for("tool_server.connections"):
+        raise PermissionError("Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False).")
+    # Unmittelbar vor dem Schreiben neu lesen und nur die Freigaben dieser einen Verbindung ändern.
+    # Open WebUI speichert die Liste als Ganzes; parallele Admin-Änderungen im selben Moment könnten sonst verloren gehen.
+    conns = await _connections()
+    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
+    if idx is None:
+        raise LookupError("Konnektor existiert nicht mehr.")
+    personal = bool((rec.get("payload") or {}).get("personal"))
+    conn = dict(conns[idx])
+    config = _conn_config(conn)
+    grants = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
+    have = {(g.get("principal_type"), g.get("principal_id"), g.get("permission")) for g in grants}
+    wanted = ([{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}] if personal
+              else [g for g in _grants(audience) if g["principal_type"] == "group"])
+    if not wanted:
+        raise LookupError("Keine gültige Zielgruppe (Konnektoren unterstützen nur Personen und Gruppen).")
+    grants += [g for g in wanted if (g["principal_type"], g["principal_id"], "read") not in have]
+    config["access_grants"] = grants
+    conn["config"] = config
+    conns[idx] = conn
+    await Config.upsert({"tool_server.connections": conns})
+    # Zugriff wird bei jedem Aufruf live aus der Config geprüft -> wirkt sofort auf allen Replicas.
+    event = getattr(EVENTS, "CONFIG_TOOL_SERVERS_UPDATED", None)
+    if event is not None:
+        try:
+            await publish_event(request, event, actor=approver, subject_id="tool_server.connections", subject_type="config",
+                                source=SOURCE, data={"connector": rec["target_id"], "request_id": rec["id"]})
+        except Exception as e:
+            log.warning("self-service: Event nicht publiziert: %s", e)
+    who = "Sie" if personal else "die gewählten Gruppen"
+    return {"values": {}, "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. {who} können ihn jetzt im Chat nutzen."}
+
+
+HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill,
+            "connector": _do_connector}
 
 
 async def _approve(request: Request, approver, rec: dict, comment: str, audience: Optional[list], v: dict):
@@ -789,7 +1033,7 @@ class AudienceRef(BaseModel):
 
 
 class RequestBody(BaseModel):
-    kind: Literal["knowledge", "share", "tool", "skill"] = "knowledge"
+    kind: Literal["knowledge", "share", "tool", "skill", "connector"] = "knowledge"
     name: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=2000)
     justification: str = Field(default="", max_length=2000)
@@ -800,6 +1044,17 @@ class RequestBody(BaseModel):
     skill_id: Optional[str] = Field(default=None, max_length=64)  # skill: ID der freigegebenen Kopie
     source_skill_id: Optional[str] = Field(default=None, max_length=256)  # skill: eigener Skill als Quelle
     content: Optional[str] = None  # tool: Code, skill: SKILL.md (ohne Quelle); Größe über Valves begrenzt
+    connector_key: Optional[str] = Field(default=None, max_length=300)  # connector: Katalogschlüssel
+
+
+class ConnectorMetaBody(BaseModel):
+    key: str = Field(max_length=300)
+    route: Literal["direct", "litellm", "other", ""] = ""
+    owner: str = Field(default="", max_length=200)
+    data_class: str = Field(default="", max_length=100)
+    notes: str = Field(default="", max_length=2000)
+    requestable: bool = True
+    hidden: bool = False
 
 
 class DecisionBody(BaseModel):
@@ -840,6 +1095,9 @@ def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_con
         out["source_skill_id"] = payload.get("source_skill_id")
         if with_content:
             out["files"] = payload.get("files")
+    if rec["kind"] == "connector":
+        out["personal"] = bool(payload.get("personal"))
+        out["connector_type"] = payload.get("type")
     return out
 
 
@@ -921,7 +1179,30 @@ def _mount(app, prefix: str) -> None:
             "share_types": _share_types(v),
             "tool_max_kb": v["tool_max_kb"],
             "skill_max_kb": v["skill_max_kb"],
+            "connector_reviewers": v.get("connector_reviewers", "admins"),
         }
+
+    # ---- Konnektor-Katalog ----
+    @router.get(f"{prefix}/api/connectors", include_in_schema=False)
+    async def connectors(user=Depends(_active_user)):
+        v, _ = await _settings()
+        if not _kind_enabled("connector", v):
+            raise HTTPException(status_code=403, detail="Der Konnektor-Katalog ist deaktiviert.")
+        return {"items": await _catalog(user, v), "persistent": _persistent_connections()}
+
+    @router.put(f"{prefix}/api/connectors/meta", include_in_schema=False)
+    async def connector_meta(request: Request, body: ConnectorMetaBody, user=Depends(_active_user)):
+        _require_bearer(request)
+        if not _is_admin_reviewer(user):
+            raise HTTPException(status_code=403, detail="Nur Admins pflegen den Katalog.")
+        conns = await _connections()
+        if body.key not in {_conn_key(c, i)[0] for i, c in enumerate(conns)}:
+            raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
+        data = body.model_dump(exclude={"key"})
+        await _save_conn_meta(body.key, data, user.id)
+        _audit("connector_meta", {"kind": "connector", "target_type": "connector", "target_id": body.key,
+                                  "name": json.dumps(data, ensure_ascii=False)[:500]}, user)
+        return {"ok": True}
 
     @router.get(f"{prefix}/api/my-items", include_in_schema=False)
     async def my_items(user=Depends(_active_user)):
@@ -942,9 +1223,9 @@ def _mount(app, prefix: str) -> None:
         if scope == "pending":
             kinds = []
             if await _is_approver(user, v):
-                kinds += ["knowledge", "share"]
+                kinds += ["knowledge", "share"] + (["connector"] if "connector" not in _admin_kinds(v) else [])
             if _is_admin_reviewer(user):
-                kinds += list(ADMIN_KINDS)
+                kinds += list(_admin_kinds(v))
             if not kinds:
                 raise HTTPException(status_code=403)
             rows = [r for r in await _list(T.c.status.in_(OPEN_STATES)) if r["kind"] in kinds]
@@ -998,6 +1279,28 @@ def _mount(app, prefix: str) -> None:
                 raise HTTPException(status_code=409, detail="Für dieses Objekt läuft bereits ein Freigabe-Antrag.")
             rec = await _create_request(user, kind="share", name=item.name, target_type=body.target_type,
                                         target_id=item.id, **common)
+
+        elif body.kind == "connector":
+            entry = next((c for c in await _catalog(user, v) if c["key"] == body.connector_key), None)
+            if entry is None:
+                raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
+            if entry["my_access"] and not body.audience:
+                raise HTTPException(status_code=409, detail="Sie haben bereits Zugriff auf diesen Konnektor.")
+            if not entry["requestable"]:
+                raise HTTPException(status_code=403, detail=entry.get("not_requestable_reason") or "Für diesen Konnektor sind keine Anträge möglich.")
+            if any(a.type != "group" for a in body.audience):
+                raise HTTPException(status_code=400, detail="Konnektoren lassen sich nur für Personen und Gruppen freigeben, nicht für Teams.")
+            if await _count(T.c.kind == "connector", T.c.target_id == entry["key"], T.c.user_id == user.id,
+                            T.c.status == "pending"):
+                raise HTTPException(status_code=409, detail="Für diesen Konnektor läuft bereits ein Antrag von Ihnen.")
+            personal = not body.audience
+            rec = await _create_request(user, kind="connector", name=entry["name"], target_type="connector",
+                                        target_id=entry["key"], payload={"personal": personal, "type": entry["type"]},
+                                        **common)
+            if not personal and not rec["audience"]:
+                # Gruppen, in denen die Person nicht Mitglied ist, wurden verworfen -> leeren Antrag nicht stehen lassen.
+                await _transition(rec["id"], ("pending",), {"status": "withdrawn", "decided_at": _now()})
+                raise HTTPException(status_code=400, detail="Nur eigene Gruppen können gewählt werden.")
 
         elif body.kind == "skill":
             from open_webui.models.skills import Skills
@@ -1152,6 +1455,11 @@ class Event:
         max_open_requests_per_user: int = Field(default=3, description="Max. offene Anträge pro Person (alle Arten zusammen).")
         tool_max_kb: int = Field(default=256, description="Maximale Größe eingereichten Tool-Codes in KB.")
         skill_max_kb: int = Field(default=1024, description="Maximale Gesamtgröße eines eingereichten Skills (alle Dateien) in KB.")
+        enable_connector: bool = Field(default=True, description="Konnektor-Katalog und Zugriffsanträge (MCP/OpenAPI-Tool-Server)")
+        connector_reviewers: Literal["admins", "approvers"] = Field(
+            default="admins",
+            description="Wer Konnektor-Zugriffe entscheidet: admins (Standard) oder die Approver-Gruppen",
+        )
         notify_inbox: bool = Field(default=True, description="Inbox-Benachrichtigungen an Prüfende und Antragsteller:innen (benötigt aktivierte Notifications in Open WebUI).")
 
     def __init__(self):
@@ -1212,10 +1520,15 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 .card{border:1px solid var(--bd);border-radius:8px;padding:12px;margin:10px 0;background:var(--bg)}
 .row{display:flex;gap:12px;flex-wrap:wrap}.row>div{flex:1;min-width:220px}
 #msg{min-height:1.5em;margin:8px 0}
+.chip{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;margin-left:8px;border:1px solid currentColor}
+dl.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:8px 0}dl.kv dt{color:var(--mut)}dl.kv dd{margin:0}
+.toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.toolbar input[type=text]{flex:1;min-width:200px}
+.toolbar label{display:inline-flex;gap:6px;font-weight:400;margin:0}
+details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
 </style></head><body><main>
 <p><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
 <h1>Self-Service</h1>
-<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle sowie Tool- und Skill-Einreichungen. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
+<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle, Tool- und Skill-Einreichungen sowie Zugriff auf Konnektoren. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
 <nav id="tabs"></nav>
 <div id="msg"></div>
 
@@ -1265,6 +1578,12 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 <div id="sk-analysis" class="small"></div>
 <p><button type="button" class="sec" id="sk-check">Inhalt pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>
 
+<section data-tab="connectors" hidden><h2>Konnektoren</h2>
+<p class="muted small">Alle in Open WebUI angebundenen Tool-Server (MCP und OpenAPI): wie man sich anmeldet, wer Zugriff hat und in welchen Modellen sie hinterlegt sind. Zugangsdaten werden nicht angezeigt.</p>
+<div class="toolbar"><input type="text" id="cn-q" placeholder="Suchen (Name, Beschreibung, Modell)">
+<label><input type="checkbox" id="cn-mine"> nur nutzbare</label><label><input type="checkbox" id="cn-models"> nur in Modellen hinterlegte</label></div>
+<div id="cn-list" class="muted">l&auml;dt&hellip;</div></section>
+
 <section data-tab="mine" hidden><h2>Meine Antr&auml;ge</h2><div id="mine" class="muted">l&auml;dt&hellip;</div></section>
 <section data-tab="review" hidden><h2>Zu pr&uuml;fen</h2><div id="pending" class="muted">l&auml;dt&hellip;</div></section>
 </main><script>
@@ -1272,10 +1591,11 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 const P='__PREFIX__';
 const token=localStorage.getItem('token');
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen'};
-const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill'};
+const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff'};
+const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
-let me=null,items=[],current='mine';
+let me=null,items=[],current='mine',conns=[];
 async function api(path,opts){
   opts=opts||{};
   const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
@@ -1296,6 +1616,7 @@ function tabs(){
   if(me.enabled.share&&me.share_types.length)t.push(['share',(me.share_types.indexOf('skill')>=0?'Modell/Skill':'Modell')+' freigeben']);
   if(me.enabled.tool)t.push(['tool','Tool einreichen']);
   if(me.enabled.skill)t.push(['skill','Skill einreichen']);
+  if(me.enabled.connector)t.push(['connectors','Konnektoren']);
   t.push(['mine','Meine Antr\\u00e4ge']);
   if(reviewer())t.push(['review','Zu pr\\u00fcfen']);
   const nav=document.getElementById('tabs');nav.textContent='';
@@ -1305,7 +1626,7 @@ function show(name){
   current=name;msg('');
   document.querySelectorAll('section[data-tab]').forEach(function(s){s.hidden=s.dataset.tab!==name;});
   document.querySelectorAll('#tabs button').forEach(function(b){b.className=b.dataset.tab===name?'on':'';});
-  if(name==='mine')loadMine();if(name==='review')loadPending();if(name==='share'||name==='skill')loadItems();
+  if(name==='mine')loadMine();if(name==='review')loadPending();if(name==='share'||name==='skill')loadItems();if(name==='connectors')loadConnectors();
 }
 function audiencePickers(){
   document.querySelectorAll('[data-aud]').forEach(function(g){
@@ -1351,12 +1672,12 @@ async function loadMine(){
     ['Art',kindText],
     ['Name',function(it){return it.name;}],
     ['Status',statusNode],
-    ['Gruppen/Teams',function(it){return audText(it.audience)||'\\u2013';}],
+    ['Gruppen/Teams',function(it){return it.kind==='connector'&&it.personal?'nur ich':(audText(it.audience)||'\\u2013');}],
     ['Eingereicht',function(it){return fmt(it.created_at);}],
     ['Kommentar',function(it){return it.decision_comment||'';}],
     ['',function(it){
       if(it.status==='approved'&&it.kind==='knowledge'&&it.knowledge_id){const a=el('a','\\u00f6ffnen');a.href='/workspace/knowledge/'+encodeURIComponent(it.knowledge_id);return a;}
-      if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'))return el('span','im Chat verf\\u00fcgbar','muted');
+      if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\\u00fcgbar','muted');
       if(it.status==='pending'){const b=el('button','zur\\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine();}catch(e){msg(e.message,true);}};return b;}
       return '';}]
   ]);
@@ -1364,6 +1685,8 @@ async function loadMine(){
 async function loadPending(){
   const d=await api('/requests?scope=pending');const box=document.getElementById('pending');box.textContent='';box.className='';
   if(!d.items.length){box.appendChild(el('p','Nichts zu pr\\u00fcfen.','muted'));return;}
+  let cmap={};if(me.enabled.connector&&d.items.some(function(it){return it.kind==='connector';})){
+    try{(await api('/connectors')).items.forEach(function(c){cmap[c.key]=c;});}catch(e){}}
   d.items.forEach(function(it){
     const c=el('div',null,'card');
     const head=el('div');head.appendChild(el('span',kindText(it),'badge'));head.appendChild(el('strong',it.name));
@@ -1374,7 +1697,12 @@ async function loadPending(){
     if(it.kind==='skill')c.appendChild(el('div','Skill-ID: '+it.target_id+(it.source_skill_id?' \\u2013 Quelle: eigener Skill '+it.source_skill_id:' \\u2013 eingef\\u00fcgte SKILL.md'),'small'));
     if(it.description)c.appendChild(el('div',it.description,'small'));
     c.appendChild(el('div','Begr\\u00fcndung: '+it.justification,'small'));
-    c.appendChild(el('div','Gruppen/Teams: '+(audText(it.audience)||'\\u2013'),'small'));
+    if(it.kind==='connector'){const cc=cmap[it.target_id];
+      c.appendChild(el('div','Konnektor: '+it.target_id+(cc?' \\u00b7 Anmeldung: '+cc.auth_label+' \\u00b7 Zugriff bisher: '+accessText(cc.access):''),'small'));
+      c.appendChild(el('div','Zugriff f\\u00fcr: '+(it.personal?'Antragsteller:in pers\\u00f6nlich':audText(it.audience)),'small'));
+      if(cc&&cc.meta.data_class)c.appendChild(el('div','Datenklasse: '+cc.meta.data_class,'small'));
+      c.appendChild(el('div','Freigeben erg\\u00e4nzt die Zugriffsrechte dieser Verbindung (Admin-Einstellungen \\u2192 Verbindungen). Es werden keine Zugangsdaten weitergegeben.','warn small'));}
+    else c.appendChild(el('div','Gruppen/Teams: '+(audText(it.audience)||'\\u2013'),'small'));
     if(it.kind==='tool'){c.appendChild(analysisNode(it.analysis));c.appendChild(codeNode(it.content));
       c.appendChild(el('div','Freigeben installiert das Tool: Der Code wird dabei auf dem Server geladen und ausgef\\u00fchrt.','warn small'));}
     if(it.kind==='skill'){c.appendChild(analysisNode(it.analysis));c.appendChild(filesNode(it.files));
@@ -1424,6 +1752,95 @@ function showCurrent(){
   document.getElementById('sh-current').textContent=it?('Aktuell freigegeben f\\u00fcr: '+(it.public?'alle':(audText(it.audience)||'niemanden (privat)'))):'';
 }
 document.getElementById('sh-item').addEventListener('change',showCurrent);
+function accessText(a){
+  if(a.public)return 'alle';if(a.admins_only)return 'nur Admins';
+  const p=[];if(a.groups.length)p.push('Gruppen: '+a.groups.join(', '));if(a.persons)p.push(a.persons+(a.persons===1?' Einzelperson':' Einzelpersonen'));
+  return p.join(' \\u00b7 ');
+}
+function kv(dl,k,v){if(v==null||v==='')return;dl.appendChild(el('dt',k));const dd=el('dd');if(v instanceof Node)dd.appendChild(v);else dd.textContent=v;dl.appendChild(dd);}
+async function loadConnectors(){
+  const box=document.getElementById('cn-list');
+  try{const d=await api('/connectors');conns=d.items;
+    if(!d.persistent)msg('Hinweis: ENABLE_PERSISTENT_CONFIG ist aus \\u2013 Zugriffsantr\\u00e4ge k\\u00f6nnen nicht gespeichert werden.',true);
+    renderConnectors();}catch(e){box.textContent=e.message;box.className='err';}
+}
+function renderConnectors(){
+  const box=document.getElementById('cn-list');box.textContent='';box.className='';
+  const q=val('cn-q').toLowerCase(),onlyMine=document.getElementById('cn-mine').checked,onlyModels=document.getElementById('cn-models').checked;
+  const list=conns.filter(function(c){
+    if(onlyMine&&!c.my_access)return false;if(onlyModels&&!c.models.length&&!c.hidden_models)return false;
+    if(!q)return true;
+    return [c.name,c.description,c.key].concat(c.models.map(function(m){return m.name;})).join(' ').toLowerCase().indexOf(q)>=0;});
+  box.appendChild(el('p',list.length+' von '+conns.length+' Konnektoren','muted small'));
+  list.forEach(function(c){box.appendChild(connectorCard(c));});
+}
+function connectorCard(c){
+  const card=el('div',null,'card');const head=el('div');
+  head.appendChild(el('span',CTYPE[c.type]||c.type,'badge'));head.appendChild(el('strong',c.name));
+  if(!c.enabled)head.appendChild(el('span','deaktiviert','chip muted'));
+  else if(c.my_access)head.appendChild(el('span','nutzbar','chip ok'));
+  else if(c.pending)head.appendChild(el('span','Antrag offen','chip warn'));
+  else head.appendChild(el('span','kein Zugriff','chip muted'));
+  card.appendChild(head);
+  if(c.description)card.appendChild(el('div',c.description,'small'));
+  const dl=el('dl',null,'kv small');
+  kv(dl,'Anmeldung',c.auth_label+(c.personal_login?' \\u2013 beim ersten Aufruf meldet man sich selbst beim Dienst an':''));
+  kv(dl,'Zugriff',accessText(c.access));
+  let models=c.models.map(function(m){return m.name+(m.base?' (Basismodell)':'');}).join(', ');
+  if(c.hidden_models)models+=(models?' + ':'')+c.hidden_models+' weitere ohne Ihren Zugriff';
+  kv(dl,'In Modellen',models||'in keinem Modell hinterlegt \\u2013 bei Zugriff im Chat \\u00fcber das Werkzeug-Men\\u00fc zuschaltbar');
+  kv(dl,'Anbindung',c.meta.route_label);kv(dl,'Verantwortlich',c.meta.owner);kv(dl,'Datenklasse',c.meta.data_class);kv(dl,'Hinweise',c.meta.notes);
+  if(c.url!==undefined){kv(dl,'URL (nur Admins)',c.url+(c.path?' \\u00b7 '+c.path:''));kv(dl,'Katalog-Schl\\u00fcssel',c.key);
+    if(c.meta.hidden)kv(dl,'Sichtbarkeit','im Katalog nur f\\u00fcr Personen mit Zugriff sichtbar');}
+  card.appendChild(dl);
+  if(!c.my_access&&c.enabled&&c.models.length)card.appendChild(el('div','In den genannten Modellen wird dieser Konnektor ohne Zugriff stillschweigend \\u00fcbersprungen.','warn small'));
+  if(c.pending)card.appendChild(el('div','Ihr Antrag l\\u00e4uft. Den Stand sehen Sie unter \\u201eMeine Antr\\u00e4ge\\u201c.','muted small'));
+  else if(c.requestable)card.appendChild(requestForm(c));
+  else if(!c.my_access&&c.not_requestable_reason)card.appendChild(el('div',c.not_requestable_reason,'muted small'));
+  if(me.is_admin_reviewer)card.appendChild(metaForm(c));
+  return card;
+}
+function requestForm(c){
+  const groups=me.audiences.filter(function(a){return a.type==='group';});
+  if(c.my_access&&!groups.length)return el('span');
+  const d=el('details',null,'req');d.appendChild(el('summary',c.my_access?'F\\u00fcr eine Gruppe beantragen':'Zugriff beantragen'));
+  const f=el('form');const name='cn-for-'+c.key;
+  const opt=function(value,text,checked){const l=el('label');l.style.fontWeight='400';const i=el('input');i.type='radio';i.name=name;i.value=value;i.checked=checked;l.appendChild(i);l.appendChild(document.createTextNode(' '+text));return l;};
+  const gbox=el('div',null,'groups');
+  groups.forEach(function(g){const l=el('label');const i=el('input');i.type='checkbox';i.value=g.id;l.appendChild(i);l.appendChild(document.createTextNode(g.name));gbox.appendChild(l);});
+  if(!c.my_access)f.appendChild(opt('me','f\\u00fcr mich',true));
+  if(groups.length){f.appendChild(opt('groups','f\\u00fcr Gruppen, in denen ich Mitglied bin',c.my_access));f.appendChild(gbox);}
+  gbox.hidden=!c.my_access;
+  f.addEventListener('change',function(){const r=f.querySelector('input[type=radio]:checked');gbox.hidden=!r||r.value!=='groups';});
+  f.appendChild(el('label','Begr\\u00fcndung'));const j=el('textarea');j.required=true;j.placeholder='Wof\\u00fcr wird der Konnektor ben\\u00f6tigt?';f.appendChild(j);
+  const b=el('button','Antrag stellen');b.type='submit';const p=el('p');p.appendChild(b);f.appendChild(p);
+  f.addEventListener('submit',async function(ev){ev.preventDefault();
+    const r=f.querySelector('input[type=radio]:checked');const forGroups=r&&r.value==='groups';
+    const aud=forGroups?Array.prototype.map.call(gbox.querySelectorAll('input:checked'),function(i){return {type:'group',id:i.value};}):[];
+    if(forGroups&&!aud.length){msg('Bitte mindestens eine Gruppe w\\u00e4hlen.',true);return;}
+    b.disabled=true;
+    try{await api('/requests',{method:'POST',body:JSON.stringify({kind:'connector',connector_key:c.key,justification:j.value,audience:aud})});
+      msg('Antrag eingereicht.');loadConnectors();}catch(e){msg(e.message,true);b.disabled=false;}});
+  d.appendChild(f);return d;
+}
+function metaForm(c){
+  const d=el('details',null,'req');d.appendChild(el('summary','Katalogangaben bearbeiten (Admin)'));
+  const f=el('form');const m=c.meta;
+  const field=function(label,node){f.appendChild(el('label',label));f.appendChild(node);return node;};
+  const route=el('select');[['','\\u2013'],['direct','direkt'],['litellm','\\u00fcber LiteLLM'],['other','sonstige']].forEach(function(o){const x=el('option',o[1]);x.value=o[0];x.selected=(m.route||'')===o[0];route.appendChild(x);});
+  field('Anbindung',route);
+  const inp=function(v){const i=el('input');i.type='text';i.value=v||'';return i;};
+  const owner=field('Verantwortlich',inp(m.owner)),dc=field('Datenklasse',inp(m.data_class));
+  const notes=field('Hinweise f\\u00fcr Nutzende',el('textarea'));notes.value=m.notes||'';
+  const chk=function(text,v){const l=el('label');l.style.fontWeight='400';const i=el('input');i.type='checkbox';i.checked=v;l.appendChild(i);l.appendChild(document.createTextNode(' '+text));f.appendChild(l);return i;};
+  const req=chk('Zugriffsantr\\u00e4ge erlauben',m.requestable!==false),hid=chk('im Katalog verbergen (nur f\\u00fcr Personen mit Zugriff sichtbar)',!!m.hidden);
+  const b=el('button','Speichern');b.type='submit';const p=el('p');p.appendChild(b);f.appendChild(p);
+  f.addEventListener('submit',async function(ev){ev.preventDefault();b.disabled=true;
+    try{await api('/connectors/meta',{method:'PUT',body:JSON.stringify({key:c.key,route:route.value,owner:owner.value,data_class:dc.value,notes:notes.value,requestable:req.checked,hidden:hid.checked})});
+      msg('Katalogangaben gespeichert.');loadConnectors();}catch(e){msg(e.message,true);b.disabled=false;}});
+  d.appendChild(f);return d;
+}
+['cn-q','cn-mine','cn-models'].forEach(function(id){document.getElementById(id).addEventListener('input',renderConnectors);document.getElementById(id).addEventListener('change',renderConnectors);});
 async function submit(body,form){try{await api('/requests',{method:'POST',body:JSON.stringify(body)});form.reset();msg('Antrag eingereicht.');return true;}catch(e){msg(e.message,true);return false;}}
 document.getElementById('f-knowledge').addEventListener('submit',function(ev){ev.preventDefault();
   submit({kind:'knowledge',name:val('kb-name'),description:val('kb-desc'),justification:val('kb-just'),audience:picked('knowledge')},ev.target);});

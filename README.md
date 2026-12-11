@@ -1,6 +1,6 @@
 # OpenWebUI-Self-Service
 
-Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stellen Anträge, Prüfende entscheiden, und erst danach wird etwas angelegt oder geteilt. Vier Antragsarten:
+Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stellen Anträge, Prüfende entscheiden, und erst danach wird etwas angelegt oder geteilt. Fünf Antragsarten und ein Konnektor-Katalog:
 
 | Antragsart | Was passiert nach der Freigabe | Wer prüft |
 |---|---|---|
@@ -8,10 +8,11 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 | **Freigabe für ein Modell** | Ein eigenes, bisher privates Modell wird mit Gruppen/Teams geteilt (Lesezugriff) | Approver-Gruppe |
 | **Tool-Einreichung** | Der eingereichte Python-Code wird als Tool installiert. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff. | nur Admins |
 | **Skill-Einreichung** | Ein eigener Skill oder eine eingefügte `SKILL.md` wird nach Inhaltsprüfung als neuer Skill veröffentlicht. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff. | nur Admins |
+| **Konnektor-Zugriff** | Die Person oder gewählte Gruppen bekommen Lesezugriff auf einen bestehenden MCP- oder OpenAPI-Tool-Server. Die Function ergänzt dazu die Zugriffsrechte der Verbindung. | Admins (umstellbar auf Approver) |
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 0.5.0, Entwurf des Portals. Gegen den Quellcode von Open WebUI 0.13.0 und 0.14.0 geprüft und mit Smoke-Tests gegen nachgebaute Schnittstellen getestet (82 Checks je Profil). Wissensdatenbank-, Freigabe- und Tool-Anträge laufen auf einer echten Instanz, die Skill-Einreichung ist dort noch nicht getestet.
+> **Status:** Version 0.6.0, Entwurf des Portals. Gegen den Quellcode von Open WebUI 0.13.0 und 0.14.0 geprüft und mit Smoke-Tests gegen nachgebaute Schnittstellen getestet (121 Checks je Profil). Wissensdatenbank-, Freigabe- und Tool-Anträge laufen auf einer echten Instanz. Skill-Einreichung und Konnektor-Katalog sind dort noch nicht getestet.
 
 ## Warum so und nicht nativ?
 
@@ -19,6 +20,7 @@ Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des
 - **Modelle:** Ein privates Modell ist nur für die Person selbst sichtbar. Geregelt wird deshalb das **Teilen**, über das native Recht `sharing.models` (aus) und einen Freigabe-Antrag im Portal. Eigene Modelle bauen nur ausgewählte Personen (Autorengruppe).
 - **Skills:** Skills werden in Chats automatisch angeboten und können das Modell anleiten, Skripte oder Befehle mit den Werkzeugen der Nutzer:innen auszuführen. Sie laufen deshalb wie Tools über eine **Einreichung mit Admin-Prüfung**. Veröffentlicht wird eine geprüfte Fassung mit Admin als Owner, spätere Änderungen am Original wirken nicht nach.
 - **Tools:** Tools sind Python-Code, der im Open-WebUI-Prozess läuft, schon beim Anlegen und bei jeder Änderung. Nutzer:innen bekommen deshalb kein `workspace.tools`. Sie reichen Code ein, Admins prüfen und installieren.
+- **Konnektoren:** Wer welchen Tool-Server nutzen darf, steht nur in den Admin-Einstellungen. Ob ein Konnektor in einem Modell hinterlegt ist, sieht man nur im Modell-Editor. Fehlt der Zugriff, überspringt Open WebUI den Konnektor im Chat ohne Hinweis. Der Katalog macht das sichtbar, der Antrag ersetzt das manuelle Nachtragen von Gruppen.
 
 Details: [docs/architektur.md](docs/architektur.md).
 
@@ -29,6 +31,7 @@ Details: [docs/architektur.md](docs/architektur.md).
 - **Freigaben:** Auswahl eigener Modelle mit Anzeige der aktuellen Freigabe. Bestehende Freigaben bleiben erhalten, neue Lesezugriffe kommen hinzu. Welche Typen freigebbar sind, steuert `share_types` (Standard nur Modelle).
 - **Skills:** Einreichung aus einem eigenen Skill (mit allen Dateien) oder als eingefügte `SKILL.md`. Prüfung ohne Ausführung: Dateien, Skripte, Binärdateien, Netzwerk- und Shell-Befehle, URLs, Zugangsdaten, möglicher Prompt-Injection-Text. Admins sehen jede Datei mit Zeilennummern.
 - **Tools:** Prüfung beim Einreichen ohne Ausführung (Syntax, Klasse `Tools`, Methoden, auffällige Imports und Aufrufe, `requirements` im Frontmatter), Code-Ansicht mit Zeilennummern für Admins
+- **Konnektoren:** Katalog aller Tool-Server aus `tool_server.connections` mit Anmeldeart, Zugriff, eigenem Status und den Modellen, in denen sie hinterlegt sind. Zugangsdaten und URLs sehen nur Admins (URL) bzw. niemand (Schlüssel, Header). Admins ergänzen Katalogangaben (Anbindung, Verantwortlich, Datenklasse, Hinweise), schalten Anträge pro Konnektor ab oder verbergen ihn. Zugriff beantragen für sich oder eigene Gruppen.
 - **Für alle Arten:** Vier-Augen-Prinzip, Inbox-Benachrichtigungen, Audit-Log als JSON auf stdout, atomare Statuswechsel über mehrere Replicas, erneute Freigabe nach Fehlern
 
 ## Kompatibilität
@@ -60,7 +63,7 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 | `enable_tool` | an | Tool-Einreichungen |
 | `enable_skill` | an | Skill-Einreichungen |
 | `approver_group_ids` | leer | Gruppen-IDs der Approver für Wissensdatenbanken und Freigaben (dürfen auch nativ anlegen) |
-| `admins_can_approve` | an | Admins genehmigen Wissensdatenbanken und Freigaben. Tools und Skills prüfen Admins immer. |
+| `admins_can_approve` | an | Admins genehmigen Wissensdatenbanken und Freigaben (und Konnektor-Zugriffe bei `connector_reviewers=approvers`). Tools und Skills prüfen Admins immer. |
 | `allow_self_approval` | aus | Aus = Vier-Augen-Prinzip für alle Antragsarten |
 | `maintainer_group_id` | leer | Gruppe, in die Antragsteller:innen bei Freigabe einer Wissensdatenbank aufgenommen werden |
 | `guard_native_create` | an | Nativen Create-Endpunkt für Wissensdatenbanken abfangen |
@@ -68,6 +71,8 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 | `max_open_requests_per_user` | 3 | Offene Anträge pro Person, alle Arten zusammen |
 | `tool_max_kb` | 256 | Maximale Größe eingereichten Tool-Codes |
 | `skill_max_kb` | 1024 | Maximale Gesamtgröße eines eingereichten Skills |
+| `enable_connector` | an | Konnektor-Katalog und Zugriffsanträge |
+| `connector_reviewers` | `admins` | Wer Konnektor-Zugriffe entscheidet: `admins` oder `approvers` (Approver-Gruppen) |
 | `notify_inbox` | an | Benachrichtigungen über die Open-WebUI-Inbox |
 
 ## Repository

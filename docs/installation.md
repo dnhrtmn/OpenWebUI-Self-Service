@@ -49,6 +49,16 @@ Die Approver-Gruppe braucht für Freigabe-Anträge keine zusätzlichen Rechte. D
 
 Tool- und Skill-Einreichungen prüfen ausschließlich Admins, unabhängig von `approver_group_ids`.
 
+### Konnektoren
+
+Verbindungen zu Tool-Servern (MCP, OpenAPI) legen nur Admins an. An den Rechten ändert sich nichts. Empfehlungen:
+
+- Jeder Verbindung in den Admin-Einstellungen eine **ID** geben. Sie wird Teil des Katalog-Schlüssels (`mcp:<id>`) und der Tool-ID in Modellen.
+- Bestehende Gruppenfreigaben bleiben, wie sie sind. Der Self-Service ergänzt nur.
+- Konnektoren mit sensiblen Daten in den Katalogangaben auf „keine Anträge“ stellen oder verbergen.
+- `ENABLE_PERSISTENT_CONFIG` muss an sein (Standard). Sonst kann die Function keine Freigaben speichern und sperrt Anträge.
+- Ab 0.14 braucht, wer ein Modell mit Konnektor speichert, selbst Zugriff auf den Konnektor. Autorengruppen also bei Bedarf freigeben lassen.
+
 ### Allgemeine Hinweise
 
 - Rechte addieren sich: Open WebUI kombiniert Standardrechte und alle Gruppen, das großzügigste Recht gewinnt. **Keine Gruppe** außer Admins sollte Sharing-Rechte oder `workspace.tools` haben, sonst lässt sich der Freigabeschritt umgehen.
@@ -164,3 +174,14 @@ self-service bereit unter /self-service (guard=True/capture, arten=knowledge,sha
 | 16 | Im Portal „Skill einreichen“: Quelle „eigener Skill“, Zielgruppe wählen, „Inhalt prüfen“ | ID und Name vorbelegt, Dateien und Hinweise (z. B. Skript) werden angezeigt |
 | 17 | Einreichen und als Admin freigeben | Neuer Skill mit Admin als Owner, Mitglieder der Zielgruppe bekommen ihn im Chat angeboten |
 | 18 | Original-Skill ändern | Veröffentlichte Fassung bleibt unverändert |
+
+**Konnektoren**
+
+| # | Schritt | Erwartung |
+|---|---|---|
+| 19 | Als normale:r Nutzer:in den Reiter „Konnektoren“ öffnen | Alle aktiven Verbindungen mit Anmeldeart, Zugriff, Status und Modellen. Keine URLs, keine Schlüssel. |
+| 20 | Als Admin Katalogangaben eines Konnektors pflegen (Anbindung, Verantwortlich, Datenklasse) | Angaben erscheinen bei Nutzer:innen |
+| 21 | Als Nutzer:in ohne Zugriff „Zugriff beantragen“ → „für mich“ | Status „Antrag offen“, alle Admins erhalten eine Inbox-Nachricht |
+| 22 | Als Admin in „Zu prüfen“ freigeben | Admin-Einstellungen → Verbindungen: Person steht in den Zugriffsrechten der Verbindung |
+| 23 | Als Antragsteller:in einen Chat öffnen | Konnektor ist im Werkzeug-Menü wählbar bzw. im Modell aktiv, ohne Neustart, auf allen Replicas |
+| 24 | Antrag für eine eigene Gruppe stellen und freigeben | Gruppe steht in den Zugriffsrechten, andere Felder der Verbindung (Key, Header) unverändert |

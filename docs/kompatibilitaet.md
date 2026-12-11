@@ -17,19 +17,22 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | `create_new_skill(request, form_data, user, db)` | unverändert | unverändert | Skill-Freigabe ruft ihn mit `db=None` auf, wie das Chat-Built-in |
 | Skills im Systemprompt | alle zugänglichen Skills werden bei aktiven Skill-Built-ins aufgelistet | ebenso | Grund für die Skill-Einreichung mit Admin-Prüfung |
 | eigene Event-Namen in `publish_event` | abgelehnt | abgelehnt | Benachrichtigung über die Inbox |
+| Konnektoren (`tool_server.connections`) | `config.access_grants`, Prüfung per `has_connection_access` | ebenso | Katalog und Freigabe identisch in beiden Versionen |
+| Modell mit Konnektor speichern | ohne Zugriffsprüfung auf die Konnektoren | nur mit Zugriff auf alle hinterlegten Konnektoren | Autorengruppen brauchen in 0.14 selbst Zugriff |
 
 ## Genutzte interne Schnittstellen
 
 | Modul | Verwendet |
 |---|---|
 | `open_webui.env` | `DATABASE_SCHEMA` |
-| `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `publish_event` |
+| `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `EVENTS.CONFIG_TOOL_SERVERS_UPDATED`, `publish_event` |
 | `open_webui.internal.db` | `get_async_db_context`, `engine` |
 | `open_webui.models.access_grants` | `AccessGrants.set_access_grants` |
+| `open_webui.models.config` | `Config.get`, `Config.upsert` (Schlüssel `tool_server.connections`), `Config.persistent_enabled_for` |
 | `open_webui.models.functions` | `Functions.get_function_by_id`, `Functions.get_function_valves_by_id` |
 | `open_webui.models.groups` | `Groups.get_groups_by_member_id`, `get_group_user_ids_by_id`, `get_all_groups`, `add_users_to_group` |
 | `open_webui.models.knowledge` | `KnowledgeForm`, `Knowledges.insert_new_knowledge` |
-| `open_webui.models.models` | `Models.get_models`, `get_model_by_id`, `update_model_updated_at_by_id` |
+| `open_webui.models.models` | `Models.get_models`, `get_all_models`, `get_model_by_id`, `update_model_updated_at_by_id` |
 | `open_webui.models.notifications` | `insert_notifications`, `emit_changes` |
 | `open_webui.models.skills` | `SkillForm`, `Skills.get_skills`, `get_skill_by_id`, `get_skill_by_name` |
 | `open_webui.models.teams` (ab 0.14, optional) | `Teams.get_teams_by_member_id`, `Teams.get_all_teams` |
@@ -38,6 +41,7 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | `open_webui.routers.knowledge` | `create_new_knowledge` (Guard), `embed_knowledge_base_metadata` |
 | `open_webui.routers.skills` | `create_new_skill` (Skill-Freigabe) |
 | `open_webui.routers.tools` | `create_new_tools` (Tool-Freigabe) |
+| `open_webui.utils.access_control` | `has_access`, `has_connection_access`, `migrate_access_control` |
 | `open_webui.utils.auth` | `bearer_security`, `get_current_user`, `get_verified_user` |
 | `open_webui.utils.plugin` | `extract_frontmatter` (reiner Textparser, optional) |
 | `open_webui.utils.skill_files` | `frontmatter` (YAML-Frontmatter per `safe_load`, optional, sonst eigener Parser) |
@@ -50,7 +54,8 @@ Vor jedem Upgrade von Open WebUI:
 2. **Berechtigungen:** Gibt es inzwischen eigene „Anlegen“-Rechte? Hängt das Anlegen von Tools und Skills weiterhin an `workspace.tools`/`workspace.tools_import` bzw. `workspace.skills`/`workspace.skills_import`, auch in den Chat-Built-ins? Gelten die Sharing-Rechte weiterhin beim Anlegen, Importieren und Ändern von Modellen?
 3. **Skills:** Werden Skills weiterhin automatisch im Systemprompt angeboten (`utils/middleware.py`)? Hat sich das Dateiformat (`SkillFile`: `path`, `content`, `encoding`) oder die Eindeutigkeit von ID und Name geändert?
 4. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_tools`, `create_new_skill` und `AccessGrants.set_access_grants`.
-5. **Event-Namen:** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
-6. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
-7. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
-8. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Warnung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
+5. **Konnektoren:** Liegen Verbindungen weiterhin unter `tool_server.connections` mit `config.access_grants` und `info.id`? Lesen die Zugriffsprüfungen in `utils/tools.py` und `routers/tools.py` die Config weiterhin bei jedem Aufruf? Bilden Modelle Konnektoren weiterhin als `server:mcp:<id>` bzw. `server:<id>` in `meta.toolIds` ab?
+6. **Event-Namen:** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
+7. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
+8. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
+9. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Warnung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
