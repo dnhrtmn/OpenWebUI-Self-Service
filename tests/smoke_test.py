@@ -44,6 +44,7 @@ from open_webui.models import models as M  # noqa: E402
 from open_webui.models import notifications as N  # noqa: E402
 from open_webui.models import skills as S  # noqa: E402
 from open_webui.routers import knowledge as core  # noqa: E402
+from open_webui.routers import skills as core_skills  # noqa: E402
 from open_webui.routers import tools as core_tools  # noqa: E402
 
 print(f"Profil {args.profile} | FastAPI {fastapi.__version__} | Teams: {WITH_TEAMS} | Enable-Event: {ENABLE_EVENT}")
@@ -126,9 +127,10 @@ check("SPA-Catch-all weiter erreichbar", r.json() == {"spa": "irgendwas"})
 
 me = c.get(f"{P}/api/me", headers=H("u-1")).json()
 exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
-check("me: Zielgruppen und aktive Antragsarten",
-      ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True}, me)
-check("me: Rollen User", me["is_approver"] is False and me["is_tool_reviewer"] is False)
+check("me: Zielgruppen, aktive Antragsarten, freigebbare Typen",
+      ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True}
+      and me["share_types"] == ["model"], me)
+check("me: Rollen User", me["is_approver"] is False and me["is_admin_reviewer"] is False)
 
 # ---------------------------------------------------------------------------
 # Wissensdatenbank (Verhalten wie 0.3)
@@ -179,7 +181,11 @@ check("Ungültiger Principal-Typ -> 422", r.status_code == 422)
 # Freigabe-Anträge für Modelle und Skills
 # ---------------------------------------------------------------------------
 its = c.get(f"{P}/api/my-items", headers=H("u-1")).json()["items"]
-check("Share: eigene Modelle und Skills gelistet", {(i["type"], i["id"]) for i in its} == {("model", "m-1"), ("skill", "s-1")}, its)
+check("Share: eigene Modelle und Skills gelistet, Skills nicht freigebbar",
+      {(i["type"], i["id"], i["shareable"]) for i in its} == {("model", "m-1", True), ("model", "m-3", True), ("skill", "s-1", False)}, its)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"kind": "share", "target_type": "skill", "target_id": "s-1",
+                                                       "justification": "x", "audience": [{"type": "group", "id": "g-sales"}]})
+check("Share: Skill per Freigabe-Antrag -> 403 mit Hinweis auf Einreichung", r.status_code == 403 and "Skill einreichen" in r.json()["detail"], r.text)
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"kind": "share", "target_type": "model", "target_id": "m-2",
                                                        "justification": "x", "audience": [{"type": "group", "id": "g-sales"}]})
 check("Share: fremdes Modell -> 404", r.status_code == 404, r.text)
@@ -202,16 +208,21 @@ check("Share: Lesezugriff ergänzt, bestehender Schreibzugriff bleibt",
       g_m1 == {("user", "u-3", "write"), ("group", "g-sales", "read")}, g_m1)
 check("Share: updated_at gesetzt", "m-1" in M.UPDATED)
 check("Share: Inbox an Antragsteller", N.SENT[-1][0] == {"u-1": "system.announcement"} and "freigegeben" in N.SENT[-1][2]["message"])
-r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"kind": "share", "target_type": "skill", "target_id": "s-1",
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"kind": "share", "target_type": "model", "target_id": "m-3",
                                                        "justification": "x", "audience": [{"type": "group", "id": "g-sales"}]})
 sk = r.json()["id"]
-S.SKILLS["s-1"].user_id = "u-2"  # Owner hat zwischenzeitlich gewechselt
+M.MODELS["m-3"].user_id = "u-2"  # Owner hat zwischenzeitlich gewechselt
 r = c.post(f"{P}/api/requests/{sk}/approve", headers=H("u-appr"), json={})
 check("Share: Owner-Wechsel vor Freigabe -> 409, Status Fehler",
       r.status_code == 409 and next(m for m in mine("u-1") if m["id"] == sk)["status"] == "failed", r.text)
-S.SKILLS["s-1"].user_id = "u-1"
+M.MODELS["m-3"].user_id = "u-1"
 r = c.post(f"{P}/api/requests/{sk}/approve", headers=H("u-appr"), json={})
-check("Share: erneute Freigabe nach Fehler", r.status_code == 200 and AG.SET_CALLS[-1][0] == "skill", r.text)
+check("Share: erneute Freigabe nach Fehler", r.status_code == 200 and AG.SET_CALLS[-1][:2] == ("model", "m-3"), r.text)
+F.VALVES["share_types"] = "model,skill"
+mod._STATE["cache"] = {}
+check("Share: Skills per Valve wieder freigebbar", c.get(f"{P}/api/me", headers=H("u-1")).json()["share_types"] == ["model", "skill"])
+F.VALVES["share_types"] = "model"
+mod._STATE["cache"] = {}
 
 # ---------------------------------------------------------------------------
 # Tool-Einreichung
@@ -266,6 +277,70 @@ r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), jso
 check("Tool: Vier-Augen auch für Admins", r.status_code == 403, r.text)
 
 # ---------------------------------------------------------------------------
+# Skill-Einreichung
+# ---------------------------------------------------------------------------
+PASTE = "---\nname: protokoll\ndescription: Schreibt Protokolle.\n---\n# Protokoll\nLade die Vorlage mit curl https://intranet.example/vorlage\n"
+a = c.post(f"{P}/api/skills/analyze", headers=H("u-1"), json={"source_skill_id": "s-1"}).json()
+check("Skill-Analyse (eigener Skill): Dateien, Skript, Binärdatei, Frontmatter",
+      a["ok"] and len(a["files"]) == 3 and a["scripts"] == 1 and a["frontmatter"].get("name") == "angebotsvorlage"
+      and any("Binärdatei" in f["text"] for f in a["flags"]) and any("subprocess" in f["text"] for f in a["flags"]), a)
+a = c.post(f"{P}/api/skills/analyze", headers=H("u-1"), json={"content": PASTE}).json()
+check("Skill-Analyse (eingefügt): Netzwerk und URL markiert",
+      a["ok"] and {f["text"].split(":")[0] for f in a["flags"]} >= {"Netzwerkzugriff", "URL"}, a)
+a = c.post(f"{P}/api/skills/analyze", headers=H("u-1"), json={"content": "  "})
+check("Skill-Analyse: leere SKILL.md -> 400", a.status_code == 400, a.text)
+r = c.post(f"{P}/api/skills/analyze", headers=H("u-1"), json={"source_skill_id": "s-2"})
+check("Skill: fremder Skill als Quelle -> 404", r.status_code == 404, r.text)
+
+sbody = {"kind": "skill", "skill_id": "Angebot-Team", "name": "Angebotsvorlage Team", "justification": "Vertrieb",
+         "source_skill_id": "s-1", "audience": [{"type": "group", "id": "g-sales"}]}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**sbody, "skill_id": "ung ültig!"})
+check("Skill: ungültige ID -> 400", r.status_code == 400, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**sbody, "skill_id": "s-1"})
+check("Skill: vergebene ID -> 409", r.status_code == 409, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**sbody, "name": "Angebotsvorlage"})
+check("Skill: vergebener Name -> 409", r.status_code == 409, r.text)
+F.VALVES["skill_max_kb"] = 0
+mod._STATE["cache"] = {}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=sbody)
+check("Skill: Größenlimit -> 413", r.status_code == 413, r.text)
+F.VALVES["skill_max_kb"] = 1024
+mod._STATE["cache"] = {}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=sbody)
+check("Skill: Einreichung aus eigenem Skill", r.status_code == 200, r.text)
+skid = r.json()["id"]
+check("Skill: Inbox an alle Admins", set(N.SENT[-1][0]) == {"u-adm", "u-adm2"}, N.SENT[-1][0])
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=sbody)
+check("Skill: gleiche ID doppelt eingereicht -> 409", r.status_code == 409, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"),
+           json={"kind": "skill", "skill_id": "protokoll", "justification": "Team", "content": PASTE})
+check("Skill: Einreichung per SKILL.md, Name aus Frontmatter", r.status_code == 200
+      and next(m for m in mine("u-1") if m["id"] == r.json()["id"])["name"] == "protokoll", r.text)
+pid = r.json()["id"]
+ms = next(m for m in mine("u-1") if m["id"] == skid)
+check("Skill: 'Meine Anträge' ohne Dateien, mit Analyse und Quelle",
+      "files" not in ms and ms["analysis"]["ok"] and ms["source_skill_id"] == "s-1" and ms["target_id"] == "angebot-team", ms)
+r = c.post(f"{P}/api/requests/{skid}/approve", headers=H("u-appr"), json={})
+check("Skill: Approver (kein Admin) darf nicht freigeben", r.status_code == 403, r.text)
+ps = next(p for p in c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"] if p["id"] == skid)
+check("Skill: Admin sieht alle Dateien zur Prüfung", [f["path"] for f in ps["files"]] == ["SKILL.md", "scripts/calc.py", "logo.png"])
+r = c.post(f"{P}/api/requests/{skid}/approve", headers=H("u-adm"), json={"comment": "geprüft"})
+check("Skill: Admin-Freigabe", r.status_code == 200 and r.json()["target_id"] == "angebot-team", r.text)
+sk_new = core_skills.CREATED[-1]
+check("Skill: Kopie mit Owner = Admin, Antragsteller und Gruppe lesen, alle Dateien",
+      sk_new.user_id == "u-adm" and len(sk_new.data["files"]) == 3
+      and {(g["principal_type"], g["principal_id"], g["permission"]) for g in sk_new.access_grants}
+      == {("user", "u-1", "read"), ("group", "g-sales", "read")}, vars(sk_new))
+check("Skill: Original bleibt privat und unverändert", S.SKILLS["s-1"].user_id == "u-1" and S.SKILLS["s-1"].access_grants == [])
+S.SKILLS["blocker"] = type(S.SKILLS["s-2"])(id="blocker", name="protokoll", user_id="u-2", access_grants=[], version_id="v1", content="x", data={})
+r = c.post(f"{P}/api/requests/{pid}/approve", headers=H("u-adm"), json={})
+check("Skill: Namenskonflikt bei Freigabe -> Status Fehler",
+      r.status_code == 400 and next(m for m in mine("u-1") if m["id"] == pid)["status"] == "failed", r.text)
+del S.SKILLS["blocker"]
+r = c.post(f"{P}/api/requests/{pid}/approve", headers=H("u-adm"), json={})
+check("Skill: erneute Freigabe nach Fehler", r.status_code == 200, r.text)
+
+# ---------------------------------------------------------------------------
 # Valves, Limit, Deaktivierung, Remount
 # ---------------------------------------------------------------------------
 F.VALVES["enable_tool"] = False
@@ -285,8 +360,8 @@ F.VALVES["admins_can_approve"] = False
 mod._STATE["cache"] = {}
 me_adm = c.get(f"{P}/api/me", headers=H("u-adm")).json()
 pend = c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"]
-check("admins_can_approve aus: Admin prüft nur noch Tools",
-      me_adm["is_approver"] is False and me_adm["is_tool_reviewer"] is True and all(p["kind"] == "tool" for p in pend),
+check("admins_can_approve aus: Admin prüft nur noch Tools und Skills",
+      me_adm["is_approver"] is False and me_adm["is_admin_reviewer"] is True and all(p["kind"] in ("tool", "skill") for p in pend),
       [p["kind"] for p in pend])
 r = c.post("/api/v1/knowledge/create", headers=H("u-adm"), json={"name": "Admin", "description": "x"})
 check("Guard lässt Admin trotzdem nativ anlegen", r.json().get("core") is True, r.text)

@@ -4,6 +4,7 @@ MODELS = {
     'm-1': SimpleNamespace(id='m-1', name='Vertriebsassistent', user_id='u-1', base_model_id='llm',
                            access_grants=[AccessGrantModel(principal_type='user', principal_id='u-3', permission='write')]),
     'm-2': SimpleNamespace(id='m-2', name='Fremdes Modell', user_id='u-2', base_model_id='llm', access_grants=[]),
+    'm-3': SimpleNamespace(id='m-3', name='Recherche-Assistent', user_id='u-1', base_model_id='llm', access_grants=[]),
 }
 UPDATED = []
 class _M:

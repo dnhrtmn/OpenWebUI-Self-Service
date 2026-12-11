@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 – 2026-12-11
+
+- **Skill-Einreichung** als neue Antragsart: aus einem eigenen Skill (alle Dateien) oder als eingefügte `SKILL.md`. Prüfung ohne Ausführung (Dateien, Skripte, Binärdateien, Python per `ast`, Netzwerk-/Lösch-/Rechte-/Installationsbefehle, URLs, Zugangsdaten, möglicher Prompt-Injection-Text). Nur Admins geben frei. Veröffentlicht wird eine eigene Fassung über `create_new_skill`, Owner = freigebende Admin-Person, Antragsteller:in und Zielgruppen lesen. Das Original bleibt privat.
+- Freigabe-Anträge nehmen Skills standardmäßig nicht mehr an (neuer Valve `share_types`, Standard `model`).
+- Neue Valves `enable_skill`, `share_types`, `skill_max_kb`.
+- `/api/me`: `is_tool_reviewer` heißt jetzt `is_admin_reviewer`, neu `share_types` und `skill_max_kb`. `/api/my-items` liefert `shareable`.
+- Rechtekonzept: eigene Modelle und Skills nur für Autorengruppen, `*_import`-Rechte für alle anderen aus.
+
 ## 0.4.0 – 2026-12-11 (Entwurf Self-Service-Portal)
 
 - Aus dem KB Self-Service wird ein Portal mit drei Antragsarten: Wissensdatenbank, Freigabe für eigene Modelle/Skills, Tool-Einreichung.

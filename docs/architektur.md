@@ -2,7 +2,7 @@
 
 ## Ausgangslage
 
-Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene Modelle und Skills teilen und Tools einreichen können. Wirksam wird ein Antrag erst nach einer Prüfung. Rahmenbedingungen:
+Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene Modelle teilen sowie Tools und Skills einreichen können. Wirksam wird ein Antrag erst nach einer Prüfung. Rahmenbedingungen:
 
 - nur Open WebUI, keine externen Dienste (kein n8n, keine Mail-Gateways)
 - air-gapped Betrieb, keine Ressourcen aus dem Internet
@@ -11,13 +11,13 @@ Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene M
 
 ## Antragsarten im Überblick
 
-| | Wissensdatenbank | Freigabe Modell/Skill | Tool |
-|---|---|---|---|
-| Was wird genehmigt | das Anlegen | das Teilen mit Gruppen/Teams | Code und Installation |
-| Natives Recht für Nutzer:innen | `workspace.knowledge` über Pflege-Gruppe, Anlegen per Guard gesperrt | `workspace.models`/`workspace.skills` nach Bedarf, `sharing.*` aus | `workspace.tools` aus |
-| Prüfende | Approver-Gruppe | Approver-Gruppe | nur Admins |
-| Owner nach Freigabe | Antragsteller:in | unverändert (Antragsteller:in) | freigebende Admin-Person |
-| Eingriff in Core-Routen | Guard auf `POST /api/v1/knowledge/create` | keiner | keiner |
+| | Wissensdatenbank | Freigabe Modell | Tool | Skill |
+|---|---|---|---|---|
+| Was wird genehmigt | das Anlegen | das Teilen mit Gruppen/Teams | Code und Installation | Inhalt und Veröffentlichung |
+| Natives Recht für Nutzer:innen | `workspace.knowledge` über Pflege-Gruppe, Anlegen per Guard gesperrt | `workspace.models` nur für Autorengruppe, `sharing.models` aus | `workspace.tools` aus | `workspace.skills` nur für Autorengruppe, `sharing.skills` aus |
+| Prüfende | Approver-Gruppe | Approver-Gruppe | nur Admins | nur Admins |
+| Owner nach Freigabe | Antragsteller:in | unverändert (Antragsteller:in) | freigebende Admin-Person | freigebende Admin-Person (veröffentlichte Fassung) |
+| Eingriff in Core-Routen | Guard auf `POST /api/v1/knowledge/create` | keiner | keiner | keiner |
 
 Functions sind bewusst keine Antragsart: Sie lassen sich nur von Admins anlegen und wirken für alle Nutzer:innen. Für Code ist ein Pull Request im Plugin-Repository der bessere Freigabeschritt.
 
@@ -54,18 +54,36 @@ Die Function hängt eine eigene Route `POST /api/v1/knowledge/create` **vor** de
 
 Mitglieder einer **Untergruppe** einer Approver-Gruppe gelten ebenfalls als Approver (Open WebUI vererbt Mitgliedschaften nach oben). KB-Pflege darf deshalb nicht unter KB-Freigabe hängen.
 
-## Modelle und Skills: Teilen genehmigen, nicht Anlegen
+## Modelle: Teilen genehmigen, nicht Anlegen
 
-Auch hier schaltet `workspace.models` bzw. `workspace.skills` Oberfläche und Anlegen gleichzeitig frei. Ein Guard wie bei Wissensdatenbanken wäre aber aufwendig und brüchig:
+Auch hier schaltet `workspace.models` Oberfläche und Anlegen gleichzeitig frei (ebenso `workspace.skills` bei Skills). Ein Guard wie bei Wissensdatenbanken wäre aber aufwendig und brüchig:
 
 - Neben `/create` legen auch `/models/import`, `/skills/import` und `/skills/id/{id}/clone` Objekte an.
 - In 0.14 legen die Chat-Built-ins Modelle, Skills und Tools direkt im Chat an. Sie rufen die Anlage-Funktionen in Python auf (`tools/builtin.py`) und laufen an jedem Routen-Guard vorbei. Abfangen ließe sich das nur, indem man `Models.insert_new_model` und `Skills.insert_new_skill` zur Laufzeit ersetzt.
 
-Gleichzeitig ist ein privates Modell oder ein privater Skill weitgehend unkritisch: Es ist nur für die Person selbst sichtbar. Kritisch wird es erst beim Teilen. Dafür hat Open WebUI eigene Rechte (`sharing.models`, `sharing.public_models`, `sharing.skills`, `sharing.public_skills`). Sind sie aus, entfernt Open WebUI beim Anlegen und Importieren alle Freigaben (`filter_allowed_access_grants`), und beim Ändern lässt es nur das vollständige Entfernen zu (`validate_access_grants`).
+Gleichzeitig ist ein privates Modell weitgehend unkritisch: Es ist nur für die Person selbst sichtbar. Kritisch wird es erst beim Teilen. Dafür hat Open WebUI eigene Rechte (`sharing.models`, `sharing.public_models`). Sind sie aus, entfernt Open WebUI beim Anlegen und Importieren alle Freigaben (`filter_allowed_access_grants`), und beim Ändern lässt es nur das vollständige Entfernen zu (`validate_access_grants`).
 
-**Entscheidung:** Privates Anlegen bleibt nativ, das Teilen läuft über einen Freigabe-Antrag im Portal. Nach der Freigabe setzt die Function die Lesezugriffe über `AccessGrants.set_access_grants`. Bestehende Freigaben bleiben erhalten. Ein Eingriff in Core-Routen ist nicht nötig.
+**Entscheidung:** Eigene Modelle bauen nur Mitglieder einer Autorengruppe (`workspace.models` an). Privates Anlegen bleibt nativ, das Teilen läuft über einen Freigabe-Antrag im Portal. Nach der Freigabe setzt die Function die Lesezugriffe über `AccessGrants.set_access_grants`. Bestehende Freigaben bleiben erhalten. Ein Eingriff in Core-Routen ist nicht nötig.
 
-**Grenze:** Die Freigabe regelt die Sichtbarkeit, nicht den Inhalt. Owner können Systemprompt, Tools und Wissen eines geteilten Modells danach weiter ändern. Eine inhaltliche Prüfung hieße, auch jede Änderung zu genehmigen. Das ist bewusst nicht Teil dieses Entwurfs.
+**Grenze:** Die Freigabe regelt die Sichtbarkeit, nicht den Inhalt. Owner können Systemprompt, Tools und Wissen eines geteilten Modells danach weiter ändern, und die Änderung wirkt sofort bei allen. Vertretbar ist das, weil man ein Modell bewusst auswählt und nur ausgewählte Personen Modelle bauen. Soll auch der Inhalt geprüft werden, lässt sich das Skill-Muster (geprüfte Fassung mit Admin als Owner) übertragen.
+
+## Skills: Einreichung mit Admin-Prüfung
+
+Ein Skill ist eine `SKILL.md` mit Anweisungen plus beliebigen Dateien, auch Skripten. Open WebUI führt davon selbst nichts aus. Zwei Eigenschaften machen Skills trotzdem heikler als Modelle:
+
+- **Automatisches Angebot:** Sind die Skill-Built-ins aktiv, listet Open WebUI alle Skills, auf die jemand Zugriff hat, im Systemprompt jedes Chats auf (`utils/middleware.py`, 0.13 und 0.14). Das Modell lädt sie selbstständig, wenn die Beschreibung passt. Ein geteilter Skill wirkt also in allen Chats der Zielgruppe, ohne dass ihn jemand auswählt.
+- **Ausführung über die Werkzeuge der Nutzer:innen:** Ein Skill kann das Modell anleiten, Skripte oder Befehle auszuführen, über den Code Interpreter (`CODE_INTERPRETER_ENGINE`, Standard Pyodide im Browser, optional Jupyter), eine Open-Terminal-Maschine oder Tools mit Schreibaktionen. Das geschieht mit den Rechten der Person, die gerade chattet.
+
+Ein Freigabe-Antrag, der nur die Sichtbarkeit regelt, reicht dafür nicht: Ändert die Owner:in den Skill danach, landet die Änderung sofort bei allen.
+
+**Entscheidung (Variante C):**
+
+- Standardmäßig hat niemand `workspace.skills` oder `workspace.skills_import`. Eigene Skills bauen nur Mitglieder einer Autorengruppe, und auch die ohne Sharing-Recht. Private Skills werden nur in den eigenen Chats angeboten.
+- Geteilt wird ausschließlich über die Antragsart „Skill einreichen“: aus einem eigenen Skill (Snapshot aller Dateien) oder als eingefügte `SKILL.md`.
+- Die Function prüft den Inhalt ohne Ausführung: Frontmatter, Dateiliste, Skripte (nach Endung), Binärdateien, Python-Skripte per `ast` wie bei Tools, Textmuster für Netzwerk-, Lösch-, Rechte- und Installationsbefehle, URLs, Zugangsdaten im Klartext und möglichen Prompt-Injection-Text. Das ist ein Hinweis für die Prüfung, kein Sicherheitsurteil.
+- Nur Admins prüfen und geben frei. Die Freigabe ruft den nativen Handler `create_new_skill` auf, wie es auch das Chat-Built-in tut. Veröffentlicht wird eine **eigene Fassung** unter neuer ID und neuem Namen (beide müssen in Open WebUI eindeutig sein). Owner ist die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff.
+- Das Original bleibt privat und frei bearbeitbar. Änderungen daran wirken nicht auf die veröffentlichte Fassung. Eine Aktualisierung ist eine neue Einreichung.
+- Der Freigabe-Antrag nimmt Skills standardmäßig nicht mehr an (`share_types = model`).
 
 ## Tools: Einreichung mit Code-Prüfung
 
@@ -93,12 +111,13 @@ flowchart LR
         P --> API[JSON-API<br/>/self-service/api/*]
         G -->|capture| API
         API --> T[(kb_selfservice_request)]
-        API --> AN[Code-Analyse<br/>ast, ohne Ausführung]
+        API --> AN[Prüfung Code und Skills<br/>ohne Ausführung]
     end
     G -->|Admin / Approver| CORE[nativer Handler<br/>create_new_knowledge]
     API -->|Wissensdatenbank| KB[Knowledges.insert_new_knowledge]
     API -->|Freigabe| AGR[AccessGrants.set_access_grants]
     API -->|Tool| TL[create_new_tools<br/>Owner = Admin]
+    API -->|Skill| SK[create_new_skill<br/>Owner = Admin]
     API --> IN[Inbox<br/>system.announcement]
     API --> LOG[Audit-Log stdout]
 ```
@@ -126,7 +145,7 @@ sequenceDiagram
     S->>I: Nachricht an Antragsteller:in
 ```
 
-Wissensdatenbanken und Freigaben laufen genauso, nur mit der Approver-Gruppe statt der Admins und mit `insert_new_knowledge` bzw. `set_access_grants` als letztem Schritt.
+Skills laufen genauso, mit `create_new_skill` als letztem Schritt. Wissensdatenbanken und Freigaben laufen mit der Approver-Gruppe statt der Admins und mit `insert_new_knowledge` bzw. `set_access_grants`.
 
 ## Statusmodell
 
@@ -152,16 +171,16 @@ Tabelle `kb_selfservice_request` in der Open-WebUI-Datenbank (Schema aus `DATABA
 |---|---|---|
 | `id` | Text, PK | UUID des Antrags |
 | `user_id` | Text, Index | Antragsteller:in |
-| `kind` | Text | `knowledge`, `share`, `tool` (leer = `knowledge`, Altbestand) |
-| `name` | Text | Name der Wissensdatenbank, des Modells/Skills bzw. des Tools (max. 120) |
+| `kind` | Text | `knowledge`, `share`, `tool`, `skill` (leer = `knowledge`, Altbestand) |
+| `name` | Text | Name der Wissensdatenbank, des Modells, des Tools bzw. des veröffentlichten Skills (max. 120) |
 | `description` | Text | Beschreibung (max. 2000) |
 | `justification` | Text | Begründung (max. 2000) |
 | `audience` | JSON | `[{"type": "group"\|"team", "id": "…"}]`, erhalten Lesezugriff |
 | `status` | Text, Index | `pending`, `approving`, `approved`, `rejected`, `failed`, `withdrawn` |
 | `source` | Text | `portal` oder `native` (abgefangener nativer Dialog) |
-| `target_type` | Text | `model`, `skill` (Freigabe) bzw. `tool` |
-| `target_id` | Text | ID des Modells/Skills bzw. die beantragte Tool-ID |
-| `payload` | JSON | Tool: `{"content": Code, "analysis": Ergebnis der Prüfung}` |
+| `target_type` | Text | `model`, `skill` (Freigabe), `tool` bzw. `skill` (Einreichung) |
+| `target_id` | Text | ID des Modells/Skills (Freigabe) bzw. die beantragte Tool- oder Skill-ID |
+| `payload` | JSON | Tool: `{"content", "analysis"}`. Skill: `{"files", "analysis", "source_skill_id", "source_version_id"}` |
 | `decided_by` | Text | Entscheider:in |
 | `decision_comment` | Text | Kommentar zur Entscheidung |
 | `knowledge_id` | Text | ID der angelegten Wissensdatenbank |
@@ -177,11 +196,12 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 
 - **Authentifizierung:** Seite über die Open-WebUI-Sitzung (`get_current_user`), API über `get_verified_user`. Gesperrte Rollen (z. B. `pending`) werden abgewiesen.
 - **CSRF:** Alle `POST`-Aufrufe nur mit `Authorization: Bearer`, nie allein per Cookie.
-- **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Tool-Anträge entscheiden ausschließlich Admins. Die Liste „Zu prüfen“ zeigt nur die Arten, die die Person entscheiden darf.
+- **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Tool- und Skill-Einreichungen entscheiden ausschließlich Admins. Die Liste „Zu prüfen“ zeigt nur die Arten, die die Person entscheiden darf.
 - **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden, auch nicht von Admins (abschaltbar über `allow_self_approval`).
 - **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Approver können beim Freigeben über die API jede existierende Gruppe oder jedes Team setzen. Öffentliche Freigaben (`anyone`) sind nicht möglich.
 - **Freigaben:** Nur Owner können eine Freigabe beantragen. Vor dem Setzen prüft die Function erneut, ob das Objekt noch existiert und der Owner unverändert ist.
 - **Tools:** Code wird bis zur Admin-Freigabe nicht ausgeführt, nur geparst. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit, Belegung und laufende Einreichungen geprüft.
+- **Skills:** Nur eigene Skills taugen als Quelle. Größenlimit `skill_max_kb` über alle Dateien. Skill-ID und Name werden auf Belegung und laufende Einreichungen geprüft. Veröffentlicht wird der Stand zum Zeitpunkt der Einreichung, nicht der aktuelle Stand des Originals.
 - **Rechte-Bypass mit Absicht:** Anlage und Freigabe laufen über interne Funktionen. Die Sharing-Rechte der antragstellenden Person greifen dabei nicht, über die Zielgruppe entscheiden die Prüfenden.
 - **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML.
 - **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person über alle Arten.
@@ -192,6 +212,7 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 
 - Eigene Event-Namen lehnt Open WebUI ab (`event_name()` prüft gegen den Katalog). Benachrichtigt wird deshalb direkt über die Inbox.
 - Die Prüfansicht übernimmt die beantragten Zielgruppen unverändert. Anpassen geht nur über die API (`audience` im Freigabe-Aufruf).
-- Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool-Einreichungen gehen an alle Admins.
-- „Meine Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
-- Änderungen an geteilten Modellen und Skills sowie an installierten Tools sind nicht antragspflichtig.
+- Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool- und Skill-Einreichungen gehen an alle Admins.
+- „Eigene Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
+- Änderungen an geteilten Modellen sind nicht antragspflichtig. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
+- Admins können veröffentlichte Skills und Tools nativ bearbeiten. Das umgeht die Prüfung bewusst und ist nur über das Rollenkonzept abgesichert.

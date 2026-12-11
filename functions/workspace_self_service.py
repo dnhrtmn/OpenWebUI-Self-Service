@@ -1,24 +1,28 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 0.4.0
+version: 0.5.0
 required_open_webui_version: 0.13.0
-description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen von Modellen und Skills sowie die Einreichung von Tools mit Code-Prüfung durch Admins. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
+description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle sowie die Einreichung von Tools und Skills mit Prüfung durch Admins. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
 # ---------------------------------------------------------------------------
 # Antragsarten
 #   knowledge  Neue Wissensdatenbank. Anlage nach Freigabe, Owner = Antragsteller:in.
 #              Guard auf POST /api/v1/knowledge/create.
-#   share      Eigenes Modell oder eigenen Skill mit Gruppen/Teams teilen.
-#              Voraussetzung: sharing.models / sharing.skills für Nutzer:innen aus.
+#   share      Eigenes Modell mit Gruppen/Teams teilen (Objekttypen per Valve
+#              share_types, Standard nur Modelle).
+#              Voraussetzung: sharing.models für Nutzer:innen aus.
 #   tool       Tool-Code einreichen. Nur Admins prüfen und geben frei; Owner wird
 #              die freigebende Admin-Person, Antragsteller:in erhält Lesezugriff.
+#   skill      Skill einreichen (eigener Skill oder SKILL.md). Wie Tools: nur Admins
+#              prüfen, Owner wird die freigebende Admin-Person. Skills werden in
+#              Chats automatisch angeboten und können Ausführungswerkzeuge anleiten.
 #
 # Aufbau
 #   1. Persistenz (Tabelle kb_selfservice_request, Name aus Kompatibilität)
 #   2. Einstellungen, Rollen, Hilfsfunktionen
-#   3. Statische Code-Analyse für Tools (ast, ohne Ausführung)
+#   3. Statische Prüfung von Tools und Skills (ohne Ausführung)
 #   4. Benachrichtigung über die Open-WebUI-Inbox
 #   5. Fachlogik je Antragsart
 #   6. Routen (Seite, JSON-API, Guard)
@@ -66,8 +70,9 @@ CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB ge
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
 OPEN_STATES = ("pending", "failed")
 VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
-KINDS = ("knowledge", "share", "tool")
-KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool"}
+KINDS = ("knowledge", "share", "tool", "skill")
+ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
+KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool", "skill": "Skill"}
 TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 
 _STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": {}, "table_ready": False}
@@ -95,9 +100,9 @@ T = Table(
     Column("decided_at", BigInteger, nullable=True),
     # ab 0.4.0
     Column("kind", Text, nullable=True),  # knowledge|share|tool, NULL = knowledge (Altbestand)
-    Column("target_type", Text, nullable=True),  # share: model|skill, tool: tool
-    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool: Tool-ID
-    Column("payload", JSON, nullable=True),  # tool: {"content": ..., "analysis": ...}
+    Column("target_type", Text, nullable=True),  # share: model|skill, tool: tool, skill: skill
+    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool/skill: neue ID
+    Column("payload", JSON, nullable=True),  # tool: {"content", "analysis"}, skill: {"files", "analysis", ...}
 )
 _ADDED_COLUMNS = {"kind": "TEXT", "target_type": "TEXT", "target_id": "TEXT", "payload": "JSON"}
 
@@ -225,13 +230,17 @@ async def _is_approver(user, v: dict) -> bool:
     return any(g.id in ids for g in groups)
 
 
-def _is_tool_reviewer(user) -> bool:
-    # Tool-Freigabe führt Code im Open-WebUI-Prozess aus -> ausschließlich Admins.
+def _is_admin_reviewer(user) -> bool:
+    # Tools laufen im Open-WebUI-Prozess, Skills leiten Ausführungswerkzeuge an -> ausschließlich Admins.
     return user.role == "admin"
 
 
 async def _can_decide(user, rec: dict, v: dict) -> bool:
-    return _is_tool_reviewer(user) if rec["kind"] == "tool" else await _is_approver(user, v)
+    return _is_admin_reviewer(user) if rec["kind"] in ADMIN_KINDS else await _is_approver(user, v)
+
+
+def _share_types(v: dict) -> list[str]:
+    return [t for t in _csv(v.get("share_types", "model")) if t in ("model", "skill")]
 
 
 async def _approver_user_ids(v: dict) -> set[str]:
@@ -455,6 +464,80 @@ def _analyze_tool(content: str) -> dict:
     return result
 
 
+# ---- Skills: SKILL.md + Dateien, Prüfung per Textmuster (Skills werden nicht ausgeführt,
+#      können das Modell aber anleiten, Befehle mit den Werkzeugen der Nutzer:innen auszuführen)
+SCRIPT_EXTENSIONS = (".py", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".js", ".mjs", ".ts",
+                     ".rb", ".pl", ".php", ".lua", ".go", ".rs")
+SKILL_PATTERNS = [
+    (re.compile(r"\b(curl|wget|Invoke-WebRequest|iwr|scp|ssh|rsync|nc|netcat)\b"), "Netzwerkzugriff"),
+    (re.compile(r"\brm\s+-[a-zA-Z]*[rf]|\bdel\s+/[sq]|\bformat\s+[a-z]:|\bmkfs\b", re.I), "löscht Daten"),
+    (re.compile(r"\b(sudo|chmod|chown|su\s+-|runas)\b"), "Rechteänderung"),
+    (re.compile(r"\b(pip3?|npm|yarn|apt(-get)?|dnf|yum|brew|choco|winget)\s+install\b"), "installiert Software"),
+    (re.compile(r"\b(subprocess|os\.system|os\.popen|eval\s*\(|exec\s*\(|bash\s+-c|sh\s+-c|powershell)\b"), "führt Befehle/Code aus"),
+    (re.compile(r"https?://[^\s)>\]\"']+"), "URL"),
+    (re.compile(r"(api[_-]?key|token|passwor[dt]|secret|bearer)\s*[:=]", re.I), "Zugangsdaten im Klartext?"),
+    (re.compile(r"ignor(e|iere)\s+(all|previous|alle|vorherige)|system\s*prompt|disregard", re.I), "möglicher Prompt-Injection-Text"),
+]
+MAX_SKILL_FLAGS = 200
+
+
+def _skill_frontmatter(content: str) -> dict:
+    try:
+        from open_webui.utils.skill_files import frontmatter  # yaml.safe_load, keine Ausführung
+
+        return frontmatter(content) or {}
+    except Exception:
+        m = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---", content or "", re.S)
+        out = {}
+        for line in (m.group(1).splitlines() if m else []):
+            if ":" in line:
+                k, _, val = line.partition(":")
+                out[k.strip()] = val.strip()
+        return out
+
+
+def _file_size(f: dict) -> int:
+    if f.get("encoding") == "base64":
+        return len(f.get("content") or "") * 3 // 4
+    return len((f.get("content") or "").encode())
+
+
+def _analyze_skill(files: list[dict]) -> dict:
+    result = {"ok": False, "error": None, "frontmatter": {}, "files": [], "flags": [], "scripts": 0}
+    paths = [f.get("path") for f in files]
+    if "SKILL.md" not in paths or not next((f.get("content") for f in files if f.get("path") == "SKILL.md"), "").strip():
+        result["error"] = "SKILL.md fehlt oder ist leer."
+    for f in files:
+        path, binary = f.get("path") or "?", f.get("encoding") == "base64"
+        is_script = path.lower().endswith(SCRIPT_EXTENSIONS)
+        result["files"].append({"path": path, "bytes": _file_size(f), "binary": binary, "script": is_script})
+        if path == "SKILL.md":
+            result["frontmatter"] = {k: str(v) for k, v in _skill_frontmatter(f.get("content") or "").items()}
+        if is_script:
+            result["scripts"] += 1
+            result["flags"].append({"file": path, "line": 0, "text": "Skript – kann über Code Interpreter oder Terminal ausgeführt werden"})
+        if binary:
+            result["flags"].append({"file": path, "line": 0, "text": "Binärdatei – Inhalt nicht prüfbar"})
+            continue
+        content = f.get("content") or ""
+        if path.lower().endswith(".py"):  # Python-Skripte wie Tools per ast prüfen
+            py = _analyze_tool(content)
+            if (py.get("error") or "").startswith("Syntaxfehler"):
+                result["flags"].append({"file": path, "line": 0, "text": py["error"]})
+            result["flags"] += [{"file": path, **fl} for fl in py["flags"]]
+        patterns = SKILL_PATTERNS if not path.lower().endswith(".py") else [x for x in SKILL_PATTERNS if x[1] != "führt Befehle/Code aus"]
+        for no, line in enumerate(content.splitlines(), 1):
+            for pattern, label in patterns:  # .py: Ausführungs-Aufrufe deckt die ast-Prüfung ab
+                m = pattern.search(line)
+                if m:
+                    result["flags"].append({"file": path, "line": no, "text": f"{label}: {m.group(0)[:80]}"})
+            if len(result["flags"]) >= MAX_SKILL_FLAGS:
+                break
+    result["flags"] = result["flags"][:MAX_SKILL_FLAGS]
+    result["ok"] = result["error"] is None
+    return result
+
+
 # ===========================================================================
 # 4. Benachrichtigung (nur Open-WebUI-Inbox)
 # ===========================================================================
@@ -482,6 +565,8 @@ def _describe(rec: dict) -> str:
         return f"Freigabe für {TARGET_LABEL.get(rec.get('target_type'), 'Objekt')} „{rec['name']}“"
     if rec["kind"] == "tool":
         return f"Tool „{rec['name']}“ ({rec.get('target_id')})"
+    if rec["kind"] == "skill":
+        return f"Skill „{rec['name']}“ ({rec.get('target_id')})"
     return f"Wissensdatenbank „{rec['name']}“"
 
 
@@ -527,7 +612,7 @@ async def _create_request(
     }
     await _insert(rec)
     _audit("submitted", rec, user)
-    recipients = await _admin_user_ids() if kind == "tool" else await _approver_user_ids(v)
+    recipients = await _admin_user_ids() if kind in ADMIN_KINDS else await _approver_user_ids(v)
     recipients.discard(user.id)
     await _inbox(
         recipients,
@@ -624,7 +709,25 @@ async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dic
     }
 
 
-HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool}
+async def _do_skill(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
+    from open_webui.models.skills import SkillForm
+    from open_webui.routers import skills as core_skills
+
+    files = (rec.get("payload") or {}).get("files") or []
+    content = next((f.get("content") for f in files if f.get("path") == "SKILL.md"), "")
+    grants = [{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}] + _grants(audience)
+    form = SkillForm(id=rec["target_id"], name=rec["name"], description=rec["description"] or None, content=content,
+                     files=files, commit_message=f"Freigegeben über Self-Service (Antrag {rec['id']})",
+                     access_grants=grants)
+    # Wie das Chat-Built-in create_skill: Original-Handler mit db=None. Owner = freigebende Admin-Person.
+    skill = await core_skills.create_new_skill(request, form, approver, None)
+    return {
+        "values": {"target_id": getattr(skill, "id", rec["target_id"])},
+        "message": f"Ihr {_describe(rec)} wurde geprüft und freigegeben. Er steht im Chat zur Verfügung.",
+    }
+
+
+HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill}
 
 
 async def _approve(request: Request, approver, rec: dict, comment: str, audience: Optional[list], v: dict):
@@ -686,7 +789,7 @@ class AudienceRef(BaseModel):
 
 
 class RequestBody(BaseModel):
-    kind: Literal["knowledge", "share", "tool"] = "knowledge"
+    kind: Literal["knowledge", "share", "tool", "skill"] = "knowledge"
     name: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=2000)
     justification: str = Field(default="", max_length=2000)
@@ -694,7 +797,9 @@ class RequestBody(BaseModel):
     target_type: Optional[Literal["model", "skill"]] = None  # share
     target_id: Optional[str] = Field(default=None, max_length=256)  # share
     tool_id: Optional[str] = Field(default=None, max_length=64)  # tool
-    content: Optional[str] = None  # tool, Größe über Valve begrenzt
+    skill_id: Optional[str] = Field(default=None, max_length=64)  # skill: ID der freigegebenen Kopie
+    source_skill_id: Optional[str] = Field(default=None, max_length=256)  # skill: eigener Skill als Quelle
+    content: Optional[str] = None  # tool: Code, skill: SKILL.md (ohne Quelle); Größe über Valves begrenzt
 
 
 class DecisionBody(BaseModel):
@@ -704,6 +809,11 @@ class DecisionBody(BaseModel):
 
 class AnalyzeBody(BaseModel):
     content: str
+
+
+class SkillAnalyzeBody(BaseModel):
+    content: Optional[str] = None
+    source_skill_id: Optional[str] = None
 
 
 async def _active_user(user=Depends(get_verified_user)):
@@ -721,11 +831,15 @@ def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_con
     out["audience"] = [{**a, "name": names.get((a["type"], a["id"]), a["id"])} for a in rec.get("audience") or []]
     out["requester"] = users.get(rec["user_id"])
     out["decided_by"] = users.get(rec.get("decided_by")) if rec.get("decided_by") else None
-    if rec["kind"] == "tool":
-        payload = rec.get("payload") or {}
+    payload = rec.get("payload") or {}
+    if rec["kind"] in ADMIN_KINDS:
         out["analysis"] = payload.get("analysis")
+    if rec["kind"] == "tool" and with_content:
+        out["content"] = payload.get("content")
+    if rec["kind"] == "skill":
+        out["source_skill_id"] = payload.get("source_skill_id")
         if with_content:
-            out["content"] = payload.get("content")
+            out["files"] = payload.get("files")
     return out
 
 
@@ -743,6 +857,33 @@ def _check_tool_id(tool_id: str) -> str:
     if not tool_id or not tool_id.isidentifier():
         raise HTTPException(status_code=400, detail="Tool-ID: nur Buchstaben, Ziffern und Unterstrich, nicht mit Ziffer beginnen.")
     return tool_id.lower()
+
+
+def _check_skill_id(skill_id: str) -> str:
+    # Gleiche Regel wie create_new_skill: klein, Leerzeichen -> '-', nur [a-z0-9_-].
+    skill_id = (skill_id or "").strip().lower().replace(" ", "-")
+    if not re.fullmatch(r"[a-z0-9_-]+", skill_id):
+        raise HTTPException(status_code=400, detail="Skill-ID: nur Kleinbuchstaben, Ziffern, '-' und '_'.")
+    return skill_id
+
+
+async def _skill_files_for(user, source_skill_id: Optional[str], content: Optional[str], v: dict) -> tuple[list, Optional[dict]]:
+    """Dateien aus eigenem Skill (Snapshot) oder aus eingefügter SKILL.md."""
+    source = None
+    if source_skill_id:
+        source = await _get_item("skill", source_skill_id)
+        if source is None or source.user_id != user.id:
+            raise HTTPException(status_code=404, detail="Nur eigene Skills können als Quelle dienen.")
+        files = list((source.data or {}).get("files") or []) or [{"path": "SKILL.md", "content": source.content}]
+    else:
+        if not (content or "").strip():
+            raise HTTPException(status_code=400, detail="SKILL.md fehlt.")
+        files = [{"path": "SKILL.md", "content": content}]
+    files = [{k: f.get(k) for k in ("path", "content", "encoding") if f.get(k) is not None} for f in files]
+    if sum(_file_size(f) for f in files) > int(v["skill_max_kb"]) * 1024:
+        raise HTTPException(status_code=413, detail=f"Skill größer als {v['skill_max_kb']} KB.")
+    meta = {"source_skill_id": source.id, "source_version_id": getattr(source, "version_id", None)} if source else None
+    return files, meta
 
 
 def _mount(app, prefix: str) -> None:
@@ -773,21 +914,26 @@ def _mount(app, prefix: str) -> None:
         v, _ = await _settings()
         return {
             "is_approver": await _is_approver(user, v),
-            "is_tool_reviewer": _is_tool_reviewer(user),
+            "is_admin_reviewer": _is_admin_reviewer(user),
             "audiences": await _user_audiences(user),
             "max_open": v["max_open_requests_per_user"],
             "enabled": {k: _kind_enabled(k, v) for k in KINDS},
+            "share_types": _share_types(v),
             "tool_max_kb": v["tool_max_kb"],
+            "skill_max_kb": v["skill_max_kb"],
         }
 
     @router.get(f"{prefix}/api/my-items", include_in_schema=False)
     async def my_items(user=Depends(_active_user)):
+        v, _ = await _settings()
+        shareable = _share_types(v)
         names = await _audience_names()
         items = []
         for it in await _owned_items(user):
             shared = [{"type": t, "id": i, "name": names.get((t, i), i)} for t, i, _ in it["grants"] if t in ("group", "team")]
             public = any(i == "*" for _, i, _ in it["grants"])
-            items.append({"type": it["type"], "id": it["id"], "name": it["name"], "audience": shared, "public": public})
+            items.append({"type": it["type"], "id": it["id"], "name": it["name"], "audience": shared, "public": public,
+                          "shareable": it["type"] in shareable})
         return {"items": items}
 
     @router.get(f"{prefix}/api/requests", include_in_schema=False)
@@ -797,8 +943,8 @@ def _mount(app, prefix: str) -> None:
             kinds = []
             if await _is_approver(user, v):
                 kinds += ["knowledge", "share"]
-            if _is_tool_reviewer(user):
-                kinds.append("tool")
+            if _is_admin_reviewer(user):
+                kinds += list(ADMIN_KINDS)
             if not kinds:
                 raise HTTPException(status_code=403)
             rows = [r for r in await _list(T.c.status.in_(OPEN_STATES)) if r["kind"] in kinds]
@@ -815,6 +961,13 @@ def _mount(app, prefix: str) -> None:
         if len(body.content.encode()) > int(v["tool_max_kb"]) * 1024:
             raise HTTPException(status_code=413, detail=f"Code größer als {v['tool_max_kb']} KB.")
         return _analyze_tool(body.content)
+
+    @router.post(f"{prefix}/api/skills/analyze", include_in_schema=False)
+    async def analyze_skill(request: Request, body: SkillAnalyzeBody, user=Depends(_active_user)):
+        _require_bearer(request)
+        v, _ = await _settings()
+        files, _meta = await _skill_files_for(user, body.source_skill_id, body.content, v)
+        return _analyze_skill(files)
 
     @router.post(f"{prefix}/api/requests", include_in_schema=False)
     async def create(request: Request, body: RequestBody, user=Depends(_active_user)):
@@ -833,6 +986,9 @@ def _mount(app, prefix: str) -> None:
         elif body.kind == "share":
             if not body.target_type or not body.target_id:
                 raise HTTPException(status_code=400, detail="Modell oder Skill fehlt.")
+            if body.target_type not in _share_types(v):
+                raise HTTPException(status_code=403, detail=f"{TARGET_LABEL[body.target_type]}s werden nicht per Freigabe-Antrag geteilt."
+                                    + (" Bitte „Skill einreichen“ nutzen." if body.target_type == "skill" else ""))
             item = await _get_item(body.target_type, body.target_id)
             if item is None or item.user_id != user.id:
                 raise HTTPException(status_code=404, detail="Nur eigene Modelle und Skills können freigegeben werden.")
@@ -842,6 +998,26 @@ def _mount(app, prefix: str) -> None:
                 raise HTTPException(status_code=409, detail="Für dieses Objekt läuft bereits ein Freigabe-Antrag.")
             rec = await _create_request(user, kind="share", name=item.name, target_type=body.target_type,
                                         target_id=item.id, **common)
+
+        elif body.kind == "skill":
+            from open_webui.models.skills import Skills
+
+            skill_id = _check_skill_id(body.skill_id)
+            files, meta = await _skill_files_for(user, body.source_skill_id, body.content, v)
+            analysis = _analyze_skill(files)
+            if not analysis["ok"]:
+                raise HTTPException(status_code=400, detail=f"Skill nicht einreichbar: {analysis['error']}")
+            fm = analysis["frontmatter"]
+            name = (body.name or fm.get("name") or skill_id).strip()
+            if await Skills.get_skill_by_id(skill_id) is not None:
+                raise HTTPException(status_code=409, detail="Diese Skill-ID ist bereits vergeben.")
+            if await Skills.get_skill_by_name(name) is not None:
+                raise HTTPException(status_code=409, detail="Ein Skill mit diesem Namen existiert bereits.")
+            if await _count(T.c.kind == "skill", T.c.target_id == skill_id, T.c.status.in_(OPEN_STATES)):
+                raise HTTPException(status_code=409, detail="Für diese Skill-ID läuft bereits eine Einreichung.")
+            common["description"] = body.description or fm.get("description", "")
+            rec = await _create_request(user, kind="skill", name=name, target_type="skill", target_id=skill_id,
+                                        payload={"files": files, "analysis": analysis, **(meta or {})}, **common)
 
         else:  # tool
             from open_webui.models.tools import Tools
@@ -963,9 +1139,11 @@ class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
-        enable_share: bool = Field(default=True, description="Freigabe-Anträge für eigene Modelle und Skills (Teilen mit Gruppen/Teams).")
+        enable_share: bool = Field(default=True, description="Freigabe-Anträge für eigene Objekte (Teilen mit Gruppen/Teams), Typen siehe share_types.")
+        share_types: str = Field(default="model", description="Kommagetrennt: model, skill. Skills standardmäßig nicht, sie laufen über die Einreichung.")
         enable_tool: bool = Field(default=True, description="Tool-Einreichung mit Code-Prüfung durch Admins.")
-        approver_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs: geben Wissensdatenbanken und Freigaben frei (und legen Wissensdatenbanken nativ an). Tools geben nur Admins frei.")
+        enable_skill: bool = Field(default=True, description="Skill-Einreichung mit Inhaltsprüfung durch Admins.")
+        approver_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs: geben Wissensdatenbanken und Freigaben frei (und legen Wissensdatenbanken nativ an). Tools und Skills geben nur Admins frei.")
         admins_can_approve: bool = Field(default=True, description="Admins dürfen Wissensdatenbanken und Freigaben genehmigen.")
         allow_self_approval: bool = Field(default=False, description="Aus = Vier-Augen-Prinzip, gilt für alle Antragsarten.")
         maintainer_group_id: str = Field(default="", description="Optional: Gruppe mit workspace.knowledge (ohne Sharing-Rechte), in die Antragsteller:innen bei Freigabe einer Wissensdatenbank aufgenommen werden.")
@@ -973,6 +1151,7 @@ class Event:
         guard_mode: Literal["capture", "block"] = Field(default="capture", description="capture = nativen Dialog als Antrag übernehmen; block = auf das Portal verweisen.")
         max_open_requests_per_user: int = Field(default=3, description="Max. offene Anträge pro Person (alle Arten zusammen).")
         tool_max_kb: int = Field(default=256, description="Maximale Größe eingereichten Tool-Codes in KB.")
+        skill_max_kb: int = Field(default=1024, description="Maximale Gesamtgröße eines eingereichten Skills (alle Dateien) in KB.")
         notify_inbox: bool = Field(default=True, description="Inbox-Benachrichtigungen an Prüfende und Antragsteller:innen (benötigt aktivierte Notifications in Open WebUI).")
 
     def __init__(self):
@@ -1036,7 +1215,7 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 </style></head><body><main>
 <p><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
 <h1>Self-Service</h1>
-<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle und Skills sowie Tool-Einreichungen. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
+<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle sowie Tool- und Skill-Einreichungen. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
 <nav id="tabs"></nav>
 <div id="msg"></div>
 
@@ -1049,10 +1228,10 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 <label>Lesezugriff f&uuml;r Gruppen / Teams</label><div class="groups" data-aud="knowledge"></div>
 <p><button type="submit">Antrag einreichen</button></p></form></section>
 
-<section data-tab="share" hidden><h2>Modell oder Skill freigeben</h2>
-<p class="muted small">Eigene Modelle und Skills sind zun&auml;chst nur f&uuml;r Sie sichtbar. Hier beantragen Sie, dass Gruppen oder Teams sie lesen und nutzen d&uuml;rfen.</p>
+<section data-tab="share" hidden><h2 id="sh-title">Modell freigeben</h2>
+<p class="muted small">Eigene Modelle sind zun&auml;chst nur f&uuml;r Sie sichtbar. Hier beantragen Sie, dass Gruppen oder Teams sie lesen und nutzen d&uuml;rfen.</p>
 <form id="f-share">
-<label for="sh-item">Modell / Skill *</label><select id="sh-item" required></select>
+<label for="sh-item">Objekt *</label><select id="sh-item" required></select>
 <div id="sh-current" class="muted small"></div>
 <label>Freigeben f&uuml;r *</label><div class="groups" data-aud="share"></div>
 <label for="sh-just">Begr&uuml;ndung *</label><textarea id="sh-just" maxlength="2000" required></textarea>
@@ -1070,6 +1249,22 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 <div id="tl-analysis" class="small"></div>
 <p><button type="button" class="sec" id="tl-check">Code pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>
 
+<section data-tab="skill" hidden><h2>Skill einreichen</h2>
+<p class="muted small">Skills werden in Chats automatisch angeboten und k&ouml;nnen das Modell anleiten, Skripte oder Befehle auszuf&uuml;hren. Ein Admin pr&uuml;ft den Inhalt und ver&ouml;ffentlicht den Skill. Sie erhalten danach Lesezugriff, &Auml;nderungen laufen &uuml;ber eine neue Einreichung.</p>
+<form id="f-skill">
+<label>Quelle</label>
+<div class="groups"><label><input type="radio" name="sk-src" value="own" id="sk-src-own"> eigener Skill</label>
+<label><input type="radio" name="sk-src" value="paste" id="sk-src-paste" checked> SKILL.md einf&uuml;gen</label></div>
+<div id="sk-own-box" hidden><label for="sk-source">Eigener Skill *</label><select id="sk-source"></select></div>
+<div class="row"><div><label for="sk-id">Skill-ID der Ver&ouml;ffentlichung *</label><input id="sk-id" type="text" maxlength="64" placeholder="z. B. angebotsvorlage" required></div>
+<div><label for="sk-name">Name *</label><input id="sk-name" type="text" maxlength="120" required></div></div>
+<label for="sk-desc">Beschreibung (leer = aus dem Frontmatter)</label><textarea id="sk-desc" maxlength="2000"></textarea>
+<label for="sk-just">Begr&uuml;ndung / Einsatzzweck *</label><textarea id="sk-just" maxlength="2000" required></textarea>
+<label>Lesezugriff f&uuml;r Gruppen / Teams</label><div class="groups" data-aud="skill"></div>
+<div id="sk-paste-box"><label for="sk-content">SKILL.md *</label><textarea id="sk-content" class="code" spellcheck="false" placeholder="---&#10;name: angebotsvorlage&#10;description: ...&#10;---&#10;# Angebotsvorlage"></textarea></div>
+<div id="sk-analysis" class="small"></div>
+<p><button type="button" class="sec" id="sk-check">Inhalt pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>
+
 <section data-tab="mine" hidden><h2>Meine Antr&auml;ge</h2><div id="mine" class="muted">l&auml;dt&hellip;</div></section>
 <section data-tab="review" hidden><h2>Zu pr&uuml;fen</h2><div id="pending" class="muted">l&auml;dt&hellip;</div></section>
 </main><script>
@@ -1077,8 +1272,9 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 const P='__PREFIX__';
 const token=localStorage.getItem('token');
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen'};
-const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool'};
+const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
+function reviewer(){return me.is_approver||me.is_admin_reviewer;}
 let me=null,items=[],current='mine';
 async function api(path,opts){
   opts=opts||{};
@@ -1097,10 +1293,11 @@ function kindText(it){return it.kind==='share'?('Freigabe '+(TARGET[it.target_ty
 function tabs(){
   const t=[];
   if(me.enabled.knowledge)t.push(['knowledge','Wissensdatenbank']);
-  if(me.enabled.share)t.push(['share','Modell/Skill freigeben']);
+  if(me.enabled.share&&me.share_types.length)t.push(['share',(me.share_types.indexOf('skill')>=0?'Modell/Skill':'Modell')+' freigeben']);
   if(me.enabled.tool)t.push(['tool','Tool einreichen']);
+  if(me.enabled.skill)t.push(['skill','Skill einreichen']);
   t.push(['mine','Meine Antr\\u00e4ge']);
-  if(me.is_approver||me.is_tool_reviewer)t.push(['review','Zu pr\\u00fcfen']);
+  if(reviewer())t.push(['review','Zu pr\\u00fcfen']);
   const nav=document.getElementById('tabs');nav.textContent='';
   t.forEach(function(x){const b=el('button',x[1]);b.type='button';b.dataset.tab=x[0];b.onclick=function(){show(x[0]);};nav.appendChild(b);});
 }
@@ -1108,7 +1305,7 @@ function show(name){
   current=name;msg('');
   document.querySelectorAll('section[data-tab]').forEach(function(s){s.hidden=s.dataset.tab!==name;});
   document.querySelectorAll('#tabs button').forEach(function(b){b.className=b.dataset.tab===name?'on':'';});
-  if(name==='mine')loadMine();if(name==='review')loadPending();if(name==='share')loadItems();
+  if(name==='mine')loadMine();if(name==='review')loadPending();if(name==='share'||name==='skill')loadItems();
 }
 function audiencePickers(){
   document.querySelectorAll('[data-aud]').forEach(function(g){
@@ -1131,14 +1328,22 @@ function analysisNode(a){
   if(a.has_tools_class)w.appendChild(el('div','Funktionen: '+(a.methods.join(', ')||'keine \\u00f6ffentlichen Methoden'),'ok'));
   if(a.frontmatter&&a.frontmatter.requirements)w.appendChild(el('div','requirements im Frontmatter: '+a.frontmatter.requirements+' \\u2013 Pakete m\\u00fcssen offline verf\\u00fcgbar sein.','warn'));
   if(a.imports&&a.imports.length)w.appendChild(el('div','Imports: '+a.imports.join(', '),'muted'));
-  if(a.flags&&a.flags.length){w.appendChild(el('div','Hinweise f\\u00fcr die Pr\\u00fcfung ('+a.flags.length+'):','warn'));const ul=el('ul');a.flags.forEach(function(f){ul.appendChild(el('li','Zeile '+f.line+': '+f.text));});w.appendChild(ul);}
-  else if(a.ok)w.appendChild(el('div','Keine auff\\u00e4lligen Imports oder Aufrufe gefunden. Das ersetzt keine Pr\\u00fcfung.','muted'));
+  if(a.files){w.appendChild(el('div','Dateien ('+a.files.length+', davon '+a.scripts+' Skripte): '+a.files.map(function(f){return f.path+' ('+f.bytes+' B'+(f.binary?', bin\\u00e4r':'')+')';}).join(', '),'muted'));
+    if(a.frontmatter&&a.frontmatter.name)w.appendChild(el('div','Frontmatter: '+a.frontmatter.name+(a.frontmatter.description?' \\u2013 '+a.frontmatter.description:''),'ok'));}
+  if(a.flags&&a.flags.length){w.appendChild(el('div','Hinweise f\\u00fcr die Pr\\u00fcfung ('+a.flags.length+'):','warn'));const ul=el('ul');a.flags.forEach(function(f){ul.appendChild(el('li',(f.file?f.file+(f.line?':'+f.line:''):'Zeile '+f.line)+' \\u2013 '+f.text));});w.appendChild(ul);}
+  else if(a.ok)w.appendChild(el('div','Nichts Auff\\u00e4lliges gefunden. Das ersetzt keine Pr\\u00fcfung.','muted'));
   return w;
 }
-function codeNode(content){
-  const d=el('details');d.appendChild(el('summary','Code anzeigen ('+((content||'').split('\\n').length)+' Zeilen)'));
+function codeNode(content,title){
+  const d=el('details');d.appendChild(el('summary',(title||'Code anzeigen')+' ('+((content||'').split('\\n').length)+' Zeilen)'));
   const lines=(content||'').split('\\n').map(function(l,i){return String(i+1).padStart(4,' ')+'  '+l;});
   d.appendChild(el('pre',lines.join('\\n'),'code'));return d;
+}
+function filesNode(files){
+  const w=el('div');(files||[]).forEach(function(f){
+    if(f.encoding==='base64'){w.appendChild(el('div',f.path+' \\u2013 Bin\\u00e4rdatei, nicht angezeigt','warn small'));return;}
+    const d=codeNode(f.content,f.path);if(f.path==='SKILL.md')d.open=true;w.appendChild(d);});
+  return w;
 }
 async function loadMine(){
   const d=await api('/requests?scope=mine');
@@ -1151,7 +1356,7 @@ async function loadMine(){
     ['Kommentar',function(it){return it.decision_comment||'';}],
     ['',function(it){
       if(it.status==='approved'&&it.kind==='knowledge'&&it.knowledge_id){const a=el('a','\\u00f6ffnen');a.href='/workspace/knowledge/'+encodeURIComponent(it.knowledge_id);return a;}
-      if(it.status==='approved'&&it.kind==='tool')return el('span','im Chat verf\\u00fcgbar','muted');
+      if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'))return el('span','im Chat verf\\u00fcgbar','muted');
       if(it.status==='pending'){const b=el('button','zur\\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine();}catch(e){msg(e.message,true);}};return b;}
       return '';}]
   ]);
@@ -1166,11 +1371,14 @@ async function loadPending(){
     c.appendChild(el('div','von '+(it.requester?it.requester.name+' <'+it.requester.email+'>':'?')+' am '+fmt(it.created_at),'muted small'));
     if(it.kind==='share')c.appendChild(el('div',(TARGET[it.target_type]||'')+'-ID: '+it.target_id,'small'));
     if(it.kind==='tool')c.appendChild(el('div','Tool-ID: '+it.target_id,'small'));
+    if(it.kind==='skill')c.appendChild(el('div','Skill-ID: '+it.target_id+(it.source_skill_id?' \\u2013 Quelle: eigener Skill '+it.source_skill_id:' \\u2013 eingef\\u00fcgte SKILL.md'),'small'));
     if(it.description)c.appendChild(el('div',it.description,'small'));
     c.appendChild(el('div','Begr\\u00fcndung: '+it.justification,'small'));
     c.appendChild(el('div','Gruppen/Teams: '+(audText(it.audience)||'\\u2013'),'small'));
     if(it.kind==='tool'){c.appendChild(analysisNode(it.analysis));c.appendChild(codeNode(it.content));
       c.appendChild(el('div','Freigeben installiert das Tool: Der Code wird dabei auf dem Server geladen und ausgef\\u00fchrt.','warn small'));}
+    if(it.kind==='skill'){c.appendChild(analysisNode(it.analysis));c.appendChild(filesNode(it.files));
+      c.appendChild(el('div','Freigeben ver\\u00f6ffentlicht diese Fassung f\\u00fcr die Zielgruppen. Der Skill wird dort automatisch angeboten.','warn small'));}
     const cm=el('textarea');cm.placeholder='Kommentar (optional)';cm.style.minHeight='40px';c.appendChild(cm);
     const ok=el('button','freigeben'),no=el('button','ablehnen','danger');no.style.marginLeft='6px';
     const act=function(path){return async function(){ok.disabled=no.disabled=true;try{await api('/requests/'+it.id+'/'+path,{method:'POST',body:JSON.stringify({comment:cm.value})});msg(path==='approve'?'Freigegeben.':'Abgelehnt.');loadPending();}catch(e){msg(e.message,true);ok.disabled=no.disabled=false;}};};
@@ -1180,12 +1388,37 @@ async function loadPending(){
 }
 async function loadItems(){
   const d=await api('/my-items');items=d.items;const s=document.getElementById('sh-item');s.textContent='';
-  if(!items.length){const o=el('option','Keine eigenen Modelle oder Skills vorhanden');o.value='';s.appendChild(o);showCurrent();return;}
+  document.getElementById('sh-title').textContent=(me.share_types.indexOf('skill')>=0?'Modell oder Skill':'Modell')+' freigeben';
+  const shareable=items.filter(function(i){return i.shareable;});
+  if(!shareable.length){const o=el('option','Keine eigenen freigebbaren Objekte vorhanden');o.value='';s.appendChild(o);}
   ['model','skill'].forEach(function(t){const g=el('optgroup');g.label=t==='model'?'Modelle':'Skills';
-    items.filter(function(i){return i.type===t;}).forEach(function(i){const o=el('option',i.name);o.value=i.type+':'+i.id;g.appendChild(o);});
+    shareable.filter(function(i){return i.type===t;}).forEach(function(i){const o=el('option',i.name);o.value=i.type+':'+i.id;g.appendChild(o);});
     if(g.children.length)s.appendChild(g);});
   showCurrent();
+  const src=document.getElementById('sk-source');src.textContent='';
+  const own=items.filter(function(i){return i.type==='skill';});
+  own.forEach(function(i){const o=el('option',i.name+' ('+i.id+')');o.value=i.id;src.appendChild(o);});
+  document.getElementById('sk-src-own').disabled=!own.length;
+  if(!own.length){document.getElementById('sk-src-paste').checked=true;}
+  skillMode();
 }
+function skillMode(){
+  const own=document.getElementById('sk-src-own').checked;
+  document.getElementById('sk-own-box').hidden=!own;document.getElementById('sk-paste-box').hidden=own;
+  document.getElementById('sk-content').required=!own;
+  if(own)prefillFromSource();
+}
+function prefillFromSource(){
+  const id=val('sk-source');const it=items.find(function(i){return i.type==='skill'&&i.id===id;});if(!it)return;
+  document.getElementById('sk-id').value=it.id+'-freigabe';document.getElementById('sk-name').value=it.name+' (freigegeben)';
+}
+function skillBody(){
+  const own=document.getElementById('sk-src-own').checked;
+  return own?{source_skill_id:val('sk-source')}:{content:document.getElementById('sk-content').value};
+}
+document.getElementById('sk-src-own').addEventListener('change',skillMode);
+document.getElementById('sk-src-paste').addEventListener('change',skillMode);
+document.getElementById('sk-source').addEventListener('change',prefillFromSource);
 function showCurrent(){
   const v=document.getElementById('sh-item').value;const it=items.find(function(i){return i.type+':'+i.id===v;});
   document.getElementById('sh-current').textContent=it?('Aktuell freigegeben f\\u00fcr: '+(it.public?'alle':(audText(it.audience)||'niemanden (privat)'))):'';
@@ -1203,12 +1436,19 @@ document.getElementById('tl-check').addEventListener('click',async function(){
   const box=document.getElementById('tl-analysis');box.textContent='pr\\u00fcfe\\u2026';
   try{const a=await api('/tools/analyze',{method:'POST',body:JSON.stringify({content:document.getElementById('tl-code').value})});box.textContent='';box.appendChild(analysisNode(a));}
   catch(e){box.textContent=e.message;box.className='err small';}});
+document.getElementById('f-skill').addEventListener('submit',function(ev){ev.preventDefault();
+  submit(Object.assign({kind:'skill',skill_id:val('sk-id'),name:val('sk-name'),description:val('sk-desc'),justification:val('sk-just'),audience:picked('skill')},skillBody()),ev.target)
+  .then(function(ok){if(ok){document.getElementById('sk-analysis').textContent='';loadItems();}});});
+document.getElementById('sk-check').addEventListener('click',async function(){
+  const box=document.getElementById('sk-analysis');box.textContent='pr\\u00fcfe\\u2026';box.className='small';
+  try{const a=await api('/skills/analyze',{method:'POST',body:JSON.stringify(skillBody())});box.textContent='';box.appendChild(analysisNode(a));}
+  catch(e){box.textContent=e.message;box.className='err small';}});
 function val(id){return document.getElementById(id).value;}
 (async function(){
   if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
-    const first=me.enabled.knowledge?'knowledge':me.enabled.share?'share':me.enabled.tool?'tool':'mine';
-    show(location.hash==='#review'&&(me.is_approver||me.is_tool_reviewer)?'review':first);
+    const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
+    show(location.hash==='#review'&&reviewer()?'review':first);
   }catch(e){msg(e.message,true);}
 })();
 })();

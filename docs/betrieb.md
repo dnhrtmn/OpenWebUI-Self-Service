@@ -51,7 +51,7 @@ AUDIT {"component": "workspace_self_service", "action": "approved", "kind": "too
 | `action` | Auslöser |
 |---|---|
 | `submitted` | Antrag über das Portal oder den abgefangenen nativen Dialog |
-| `approved` | Freigabe erfolgreich (Wissensdatenbank angelegt, Freigabe gesetzt bzw. Tool installiert) |
+| `approved` | Freigabe erfolgreich (Wissensdatenbank angelegt, Freigabe gesetzt, Tool installiert bzw. Skill veröffentlicht) |
 | `rejected` | Ablehnung |
 | `withdrawn` | Antragsteller:in hat zurückgezogen |
 | `failed` | Ausführung der Freigabe fehlgeschlagen |
@@ -62,7 +62,7 @@ Auswerten z. B. mit:
 podman logs open-webui 2>&1 | grep 'AUDIT {"component": "workspace_self_service"'
 ```
 
-Damit die Zeilen erscheinen, muss das Logging von Open WebUI INFO-Meldungen ausgeben (`GLOBAL_LOG_LEVEL`). Der eingereichte Tool-Code steht nicht im Log, sondern in der Tabelle (`payload`).
+Damit die Zeilen erscheinen, muss das Logging von Open WebUI INFO-Meldungen ausgeben (`GLOBAL_LOG_LEVEL`). Eingereichter Tool-Code und Skill-Dateien stehen nicht im Log, sondern in der Tabelle (`payload`).
 
 ## Auswertungen in der Datenbank (PostgreSQL)
 
@@ -90,6 +90,10 @@ ORDER BY r.created_at DESC;
 SELECT target_id, to_timestamp(decided_at), payload->>'content'
 FROM kb_selfservice_request WHERE kind = 'tool' AND status = 'approved';
 
+-- Veröffentlichte Skills: geprüfte SKILL.md und Quelle
+SELECT target_id, to_timestamp(decided_at), payload->>'source_skill_id', payload->'files'->0->>'content'
+FROM kb_selfservice_request WHERE kind = 'skill' AND status = 'approved';
+
 -- Offene Anträge älter als 3 Tage
 SELECT coalesce(kind, 'knowledge'), name, to_timestamp(created_at) FROM kb_selfservice_request
 WHERE status = 'pending' AND created_at < extract(epoch FROM now() - interval '3 days');
@@ -104,15 +108,20 @@ Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 | Portal zeigt die normale Open-WebUI-Oberfläche oder „Seite nicht gefunden“ | Routen auf dieser Replica noch nicht eingehängt | Log auf `bereit unter` prüfen, Replica neu starten |
 | Portal leitet auf `/` um | nicht angemeldet, Rolle `pending` oder Function deaktiviert | Anmeldung, Rolle bzw. Aktiv-Status prüfen |
 | Reiter „Zu prüfen“ fehlt | weder Approver noch Admin | `approver_group_ids` (IDs, keine Namen!) bzw. `admins_can_approve` prüfen |
-| Approver sieht keine Tool-Einreichungen | gewollt: Tools prüfen nur Admins | – |
+| Approver sieht keine Tool- oder Skill-Einreichungen | gewollt: Tools und Skills prüfen nur Admins | – |
 | Admin sieht keine Wissensdatenbank- und Freigabe-Anträge | `admins_can_approve` aus | Valve einschalten oder Admin in die Approver-Gruppe aufnehmen |
 | Keine Inbox-Nachrichten | `ENABLE_NOTIFICATIONS` aus, `notify_inbox` aus oder Empfänger nicht in einer Approver-Gruppe | Einstellungen prüfen. Tool-Einreichungen gehen an alle Admins. |
 | Approver landet im nativen Dialog bei „Antrag eingereicht“ | Approver-Status nicht erkannt | `approver_group_ids` prüfen |
 | Pflegende dürfen nativ anlegen | KB-Pflege hängt unter KB-Freigabe (Untergruppe zählt als Mitglied) | Gruppen nebeneinander anordnen |
-| „Modell/Skill freigeben“ zeigt keine Einträge | Person besitzt keine Workspace-Modelle oder Skills | – |
+| „Modell freigeben“ zeigt keine Einträge | Person besitzt keine Workspace-Modelle (oder ist nicht in der Modell-Autorengruppe) | – |
+| Freigabe-Antrag für Skill endet mit `403` | gewollt: Skills laufen über „Skill einreichen“ (`share_types`) | Skill einreichen |
+| „Skill einreichen“ bietet keinen eigenen Skill an | Person besitzt keine Skills | `SKILL.md` einfügen oder in die Skill-Autorengruppe aufnehmen |
+| `409` bei Skill-Einreichung | Skill-ID oder Name vergeben bzw. schon eingereicht | andere ID bzw. anderen Namen wählen |
+| Normale Nutzer:innen können Skills im Chat anlegen | `workspace.skills` oder `workspace.skills_import` über Standardrechte oder eine Gruppe aktiv | Rechte nur der Skill-Autorengruppe geben |
 | Nutzer:innen können Modelle trotzdem selbst teilen | `sharing.models`/`sharing.skills` über Standardrechte oder eine Gruppe aktiv | Sharing-Rechte überall außer bei Admins ausschalten |
 | `409` bei Tool-Einreichung | Tool-ID vergeben oder schon eingereicht | andere ID wählen |
 | Tool-Freigabe endet mit „Anlage fehlgeschlagen: …“ | Modul lädt nicht (Importfehler, fehlende Pakete, pip offline) | Ursache in der Meldung und im Log, Paket bereitstellen, erneut freigeben oder ablehnen |
+| Skill-Freigabe endet mit „Anlage fehlgeschlagen: …“ | ID oder Name inzwischen vergeben, ungültige Datei | Antrag ablehnen und mit anderer ID/anderem Namen neu einreichen lassen |
 | Freigabe endet mit `409` „existiert nicht mehr“ / „nicht mehr Owner“ | Modell/Skill gelöscht oder Owner gewechselt | Antrag ablehnen, ggf. neu stellen lassen |
 | `429 Zu viele offene Anträge` | Limit erreicht (alle Arten zusammen) | Entscheidung abwarten oder `max_open_requests_per_user` erhöhen |
 | Antrag steht auf „Fehler“ | Ausführung der Freigabe gescheitert | Log prüfen, danach erneut freigeben |
@@ -124,4 +133,4 @@ Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 1. Function deaktivieren. Die API antwortet ab sofort `404`, der Guard lässt durch (natives Verhalten).
 2. Function löschen und alle Replicas neu starten, damit die Routen verschwinden.
 3. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`.
-4. Angelegte Wissensdatenbanken, gesetzte Freigaben und installierte Tools bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.
+4. Angelegte Wissensdatenbanken, gesetzte Freigaben, installierte Tools und veröffentlichte Skills bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.

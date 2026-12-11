@@ -9,12 +9,13 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
 | GET | `/self-service` | angemeldete Nutzer:innen | Portal (HTML), sonst Redirect auf `/`. `#review` öffnet direkt „Zu prüfen“. |
 | GET | `/kb-antrag` | alle | Weiterleitung aufs Portal (nur wenn `route_prefix` abweicht) |
 | GET | `/self-service/api/me` | angemeldete Nutzer:innen | Rollen, wählbare Zielgruppen, aktive Antragsarten, Limits |
-| GET | `/self-service/api/my-items` | angemeldete Nutzer:innen | eigene Workspace-Modelle und Skills mit aktueller Freigabe |
-| GET | `/self-service/api/requests?scope=mine` | angemeldete Nutzer:innen | eigene Anträge (ohne Tool-Code) |
-| GET | `/self-service/api/requests?scope=pending` | Approver, Admins | offene und fehlgeschlagene Anträge der Arten, die die Person entscheiden darf (mit Tool-Code) |
+| GET | `/self-service/api/my-items` | angemeldete Nutzer:innen | eigene Workspace-Modelle und Skills mit aktueller Freigabe und Kennzeichen `shareable` |
+| GET | `/self-service/api/requests?scope=mine` | angemeldete Nutzer:innen | eigene Anträge (ohne Tool-Code und Skill-Dateien) |
+| GET | `/self-service/api/requests?scope=pending` | Approver, Admins | offene und fehlgeschlagene Anträge der Arten, die die Person entscheiden darf (mit Tool-Code und Skill-Dateien) |
 | POST | `/self-service/api/tools/analyze` | angemeldete Nutzer:innen | Tool-Code prüfen, ohne ihn auszuführen |
-| POST | `/self-service/api/requests` | angemeldete Nutzer:innen | Antrag stellen (`kind`: `knowledge`, `share`, `tool`) |
-| POST | `/self-service/api/requests/{id}/approve` | Approver (Wissensdatenbank, Freigabe), Admins (Tool) | freigeben und ausführen |
+| POST | `/self-service/api/skills/analyze` | angemeldete Nutzer:innen | Skill prüfen (eigener Skill oder `SKILL.md`), ohne ihn auszuführen |
+| POST | `/self-service/api/requests` | angemeldete Nutzer:innen | Antrag stellen (`kind`: `knowledge`, `share`, `tool`, `skill`) |
+| POST | `/self-service/api/requests/{id}/approve` | Approver (Wissensdatenbank, Freigabe), Admins (Tool, Skill) | freigeben und ausführen |
 | POST | `/self-service/api/requests/{id}/reject` | wie `approve` | ablehnen |
 | POST | `/self-service/api/requests/{id}/withdraw` | Antragsteller:in | offenen Antrag zurückziehen |
 | POST | `/api/v1/knowledge/create` | alle | Guard vor dem nativen Endpunkt, siehe [architektur.md](architektur.md#guard) |
@@ -24,14 +25,16 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
 ```json
 {
   "is_approver": false,
-  "is_tool_reviewer": false,
+  "is_admin_reviewer": false,
   "audiences": [
     {"type": "group", "id": "…", "name": "Vertrieb"},
     {"type": "team", "id": "…", "name": "Projekt Alpha"}
   ],
   "max_open": 3,
-  "enabled": {"knowledge": true, "share": true, "tool": true},
-  "tool_max_kb": 256
+  "enabled": {"knowledge": true, "share": true, "tool": true, "skill": true},
+  "share_types": ["model"],
+  "tool_max_kb": 256,
+  "skill_max_kb": 1024
 }
 ```
 
@@ -41,10 +44,12 @@ Teams erscheinen erst ab Open WebUI 0.14.
 
 ```json
 {"items": [
-  {"type": "model", "id": "vertriebsassistent", "name": "Vertriebsassistent", "audience": [], "public": false},
-  {"type": "skill", "id": "angebot", "name": "Angebotsvorlage", "audience": [{"type": "group", "id": "…", "name": "Vertrieb"}], "public": false}
+  {"type": "model", "id": "vertriebsassistent", "name": "Vertriebsassistent", "audience": [], "public": false, "shareable": true},
+  {"type": "skill", "id": "angebot", "name": "Angebotsvorlage", "audience": [], "public": false, "shareable": false}
 ]}
 ```
+
+`shareable` folgt dem Valve `share_types`. Skills dienen im Portal als Quelle für die Skill-Einreichung.
 
 ## `POST /self-service/api/requests`
 
@@ -64,7 +69,7 @@ Gemeinsame Felder: `justification` (Pflicht, max. 2000), `description` (max. 200
  "justification": "Team nutzt das Modell täglich", "audience": [{"type": "group", "id": "…"}]}
 ```
 
-Nur eigene Objekte (Owner). Mindestens eine Zielgruppe. Pro Objekt höchstens ein offener Antrag.
+Nur eigene Objekte (Owner) und nur Typen aus `share_types` (sonst `403`, bei Skills mit Hinweis auf die Einreichung). Mindestens eine Zielgruppe. Pro Objekt höchstens ein offener Antrag.
 
 **Tool:**
 
@@ -76,6 +81,26 @@ Nur eigene Objekte (Owner). Mindestens eine Zielgruppe. Pro Objekt höchstens ei
 
 - `tool_id`: gültiger Python-Bezeichner, wird kleingeschrieben, darf weder vergeben noch in einer offenen oder fehlgeschlagenen Einreichung belegt sein.
 - `content`: höchstens `tool_max_kb`, muss sich parsen lassen und eine Klasse `Tools` enthalten.
+
+**Skill** (aus eigenem Skill):
+
+```json
+{"kind": "skill", "skill_id": "angebotsvorlage-freigabe", "name": "Angebotsvorlage (freigegeben)",
+ "justification": "Vertrieb", "source_skill_id": "angebotsvorlage", "audience": [{"type": "group", "id": "…"}]}
+```
+
+**Skill** (eingefügte `SKILL.md`):
+
+```json
+{"kind": "skill", "skill_id": "protokoll", "justification": "Team",
+ "content": "---\nname: protokoll\ndescription: Schreibt Protokolle.\n---\n# Protokoll …"}
+```
+
+- `skill_id`: wird kleingeschrieben, Leerzeichen werden zu `-`, erlaubt sind `[a-z0-9_-]`. Darf weder vergeben noch in einer offenen oder fehlgeschlagenen Einreichung belegt sein.
+- `name`: leer = `name` aus dem Frontmatter, sonst die ID. Muss in Open WebUI eindeutig sein.
+- `description`: leer = `description` aus dem Frontmatter.
+- `source_skill_id`: nur eigene Skills, übernimmt alle Dateien (Stand zum Zeitpunkt der Einreichung). Ohne Quelle ist `content` Pflicht.
+- Gesamtgröße höchstens `skill_max_kb`. `SKILL.md` muss vorhanden und nicht leer sein.
 
 ## `POST /self-service/api/tools/analyze`
 
@@ -96,6 +121,25 @@ Antwort (Prüfung per `ast.parse`, der Code wird nicht ausgeführt):
 
 `flags` sind Hinweise für die Prüfung, kein Sicherheitsurteil.
 
+## `POST /self-service/api/skills/analyze`
+
+```json
+{"source_skill_id": "angebotsvorlage"}
+```
+
+oder `{"content": "<SKILL.md>"}`. Antwort:
+
+```json
+{
+  "ok": true, "error": null, "scripts": 1,
+  "frontmatter": {"name": "angebotsvorlage", "description": "Erstellt Angebote."},
+  "files": [{"path": "SKILL.md", "bytes": 209, "binary": false, "script": false},
+            {"path": "scripts/calc.py", "bytes": 58, "binary": false, "script": true}],
+  "flags": [{"file": "SKILL.md", "line": 8, "text": "Netzwerkzugriff: curl"},
+            {"file": "scripts/calc.py", "line": 0, "text": "Skript – kann über Code Interpreter oder Terminal ausgeführt werden"}]
+}
+```
+
 ## `GET /self-service/api/requests`
 
 ```json
@@ -107,7 +151,9 @@ Antwort (Prüfung per `ast.parse`, der Code wird nicht ausgeführt):
   "decided_by": null, "decision_comment": null, "knowledge_id": null,
   "created_at": 1765440000, "decided_at": null,
   "analysis": {"ok": true, "…": "…"},
-  "content": "nur bei scope=pending"
+  "content": "Tool: nur bei scope=pending",
+  "files": "Skill: nur bei scope=pending, [{path, content, encoding?}]",
+  "source_skill_id": "Skill: Quelle oder null"
 }]}
 ```
 
@@ -120,7 +166,7 @@ Maximal 200 Einträge, neueste zuerst.
 ```
 
 - `audience` ist optional. Fehlt es, gelten die beantragten Zielgruppen. Ist es gesetzt, ersetzt es sie; unbekannte Gruppen/Teams werden verworfen.
-- Wirkung je Art: Wissensdatenbank anlegen, Lesezugriffe ergänzen bzw. Tool über den nativen Handler installieren (Owner = freigebende Admin-Person).
+- Wirkung je Art: Wissensdatenbank anlegen, Lesezugriffe ergänzen, Tool bzw. Skill über den nativen Handler anlegen (Owner = freigebende Admin-Person).
 - Antwort: `{"ok": true, "knowledge_id": "…" | null, "target_id": "…" | null}`
 
 ## `POST /self-service/api/requests/{id}/reject`
@@ -133,12 +179,12 @@ Maximal 200 Einträge, neueste zuerst.
 
 | Code | Bedeutung |
 |---|---|
-| 400 | Pflichtfeld fehlt, ungültige Tool-ID, Code nicht einreichbar, Tool-Anlage fehlgeschlagen (Antrag dann `failed`) |
+| 400 | Pflichtfeld fehlt, ungültige Tool- oder Skill-ID, Code bzw. Skill nicht einreichbar, Anlage bei der Freigabe fehlgeschlagen (Antrag dann `failed`) |
 | 401 | nicht angemeldet oder Rolle nicht freigeschaltet |
 | 403 | keine Berechtigung für diese Antragsart, Bearer-Header fehlt, Vier-Augen-Prinzip, Antragsart deaktiviert, Guard hat den nativen Aufruf abgefangen |
-| 404 | Antrag nicht gefunden, fremdes Modell/Skill oder Function deaktiviert |
-| 409 | Antrag nicht mehr offen, Tool-ID vergeben oder schon eingereicht, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
-| 413 | Tool-Code größer als `tool_max_kb` |
+| 404 | Antrag nicht gefunden, fremdes Modell/Skill (auch als Skill-Quelle) oder Function deaktiviert |
+| 409 | Antrag nicht mehr offen, Tool- oder Skill-ID vergeben oder schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
+| 413 | Tool-Code größer als `tool_max_kb` bzw. Skill größer als `skill_max_kb` |
 | 422 | ungültige Eingabe, z. B. unbekannter Zielgruppen-Typ |
 | 429 | zu viele offene Anträge |
 | 500 | unerwarteter Fehler bei der Freigabe, Antrag steht auf `failed` und kann erneut freigegeben werden |

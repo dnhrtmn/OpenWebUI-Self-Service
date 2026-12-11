@@ -14,6 +14,8 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | Chat-Built-ins legen Modelle, Skills, Tools an | gibt es nicht | ja, über direkte Python-Aufrufe | kein Einfluss: Modelle/Skills bleiben ohne Sharing-Recht privat, Tools scheitern ohne `workspace.tools` |
 | `POST /api/v1/knowledge/create` | unverändert | unverändert | Guard funktioniert in beiden |
 | `create_new_tools(request, form_data, user, db)` | unverändert | unverändert | Tool-Freigabe ruft ihn mit `db=None` auf, wie das Chat-Built-in |
+| `create_new_skill(request, form_data, user, db)` | unverändert | unverändert | Skill-Freigabe ruft ihn mit `db=None` auf, wie das Chat-Built-in |
+| Skills im Systemprompt | alle zugänglichen Skills werden bei aktiven Skill-Built-ins aufgelistet | ebenso | Grund für die Skill-Einreichung mit Admin-Prüfung |
 | eigene Event-Namen in `publish_event` | abgelehnt | abgelehnt | Benachrichtigung über die Inbox |
 
 ## Genutzte interne Schnittstellen
@@ -29,23 +31,26 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | `open_webui.models.knowledge` | `KnowledgeForm`, `Knowledges.insert_new_knowledge` |
 | `open_webui.models.models` | `Models.get_models`, `get_model_by_id`, `update_model_updated_at_by_id` |
 | `open_webui.models.notifications` | `insert_notifications`, `emit_changes` |
-| `open_webui.models.skills` | `Skills.get_skills`, `get_skill_by_id` |
+| `open_webui.models.skills` | `SkillForm`, `Skills.get_skills`, `get_skill_by_id`, `get_skill_by_name` |
 | `open_webui.models.teams` (ab 0.14, optional) | `Teams.get_teams_by_member_id`, `Teams.get_all_teams` |
 | `open_webui.models.tools` | `ToolForm`, `Tools.get_tool_by_id` |
 | `open_webui.models.users` | `Users.get_user_by_id`, `Users.get_users` (Filter `roles`) |
 | `open_webui.routers.knowledge` | `create_new_knowledge` (Guard), `embed_knowledge_base_metadata` |
+| `open_webui.routers.skills` | `create_new_skill` (Skill-Freigabe) |
 | `open_webui.routers.tools` | `create_new_tools` (Tool-Freigabe) |
 | `open_webui.utils.auth` | `bearer_security`, `get_current_user`, `get_verified_user` |
 | `open_webui.utils.plugin` | `extract_frontmatter` (reiner Textparser, optional) |
+| `open_webui.utils.skill_files` | `frontmatter` (YAML-Frontmatter per `safe_load`, optional, sonst eigener Parser) |
 
 ## Upgrade-Checkliste
 
 Vor jedem Upgrade von Open WebUI:
 
 1. **Create-Endpunkt Wissensdatenbanken:** Heißt er noch `POST /api/v1/knowledge/create`, und ist er weiterhin der einzige Weg für Nicht-Admins, eine Wissensdatenbank anzulegen? (`grep -rn "insert_new_knowledge\|create_new_knowledge" backend/open_webui`, auch in `tools/builtin.py`)
-2. **Berechtigungen:** Gibt es inzwischen eigene „Anlegen“-Rechte? Hängt das Anlegen von Tools weiterhin an `workspace.tools`/`workspace.tools_import`? Gelten die Sharing-Rechte weiterhin beim Anlegen, Importieren und Ändern von Modellen und Skills?
-3. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_tools` und `AccessGrants.set_access_grants`.
-4. **Event-Namen:** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
-5. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
-6. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
-7. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Warnung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
+2. **Berechtigungen:** Gibt es inzwischen eigene „Anlegen“-Rechte? Hängt das Anlegen von Tools und Skills weiterhin an `workspace.tools`/`workspace.tools_import` bzw. `workspace.skills`/`workspace.skills_import`, auch in den Chat-Built-ins? Gelten die Sharing-Rechte weiterhin beim Anlegen, Importieren und Ändern von Modellen?
+3. **Skills:** Werden Skills weiterhin automatisch im Systemprompt angeboten (`utils/middleware.py`)? Hat sich das Dateiformat (`SkillFile`: `path`, `content`, `encoding`) oder die Eindeutigkeit von ID und Name geändert?
+4. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_tools`, `create_new_skill` und `AccessGrants.set_access_grants`.
+5. **Event-Namen:** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
+6. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
+7. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
+8. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Warnung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
