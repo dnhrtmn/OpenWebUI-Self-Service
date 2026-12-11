@@ -1,4 +1,4 @@
-"""Smoke-Test für functions/kb_self_service.py gegen nachgebaute Open-WebUI-Schnittstellen.
+"""Smoke-Test für functions/workspace_self_service.py gegen nachgebaute Open-WebUI-Schnittstellen.
 
 Aufruf (aus dem Repo-Root):
     python tests/smoke_test.py --profile 0.13   # FastAPI 0.136.3, ohne Teams, function.enable_started
@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FUNCTION = ROOT / "functions" / "kb_self_service.py"
+FUNCTION = ROOT / "functions" / "workspace_self_service.py"
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--profile", choices=["0.13", "0.14"], default="0.14")
@@ -25,7 +25,7 @@ args = parser.parse_args()
 WITH_TEAMS = args.profile == "0.14"
 ENABLE_EVENT = "function.enabling" if WITH_TEAMS else "function.enable_started"
 
-os.environ["TEST_DB"] = str(Path(tempfile.mkdtemp()) / "kbss_test.db")
+os.environ["TEST_DB"] = str(Path(tempfile.mkdtemp()) / "selfservice_test.db")
 sys.path.insert(0, str(ROOT / "tests" / "stubs"))
 if not WITH_TEAMS:
     sys.modules["open_webui.models.teams"] = None  # Import schlägt fehl wie in 0.13
@@ -33,14 +33,52 @@ if not WITH_TEAMS:
 import fastapi  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import inspect, text  # noqa: E402
 
+from open_webui.internal.db import engine  # noqa: E402
+from open_webui.models import access_grants as AG  # noqa: E402
 from open_webui.models import functions as F  # noqa: E402
 from open_webui.models import groups as G  # noqa: E402
 from open_webui.models import knowledge as K  # noqa: E402
+from open_webui.models import models as M  # noqa: E402
 from open_webui.models import notifications as N  # noqa: E402
+from open_webui.models import skills as S  # noqa: E402
 from open_webui.routers import knowledge as core  # noqa: E402
+from open_webui.routers import tools as core_tools  # noqa: E402
 
 print(f"Profil {args.profile} | FastAPI {fastapi.__version__} | Teams: {WITH_TEAMS} | Enable-Event: {ENABLE_EVENT}")
+
+ok = 0
+
+
+def check(name, cond, extra=""):
+    global ok
+    print(("PASS " if cond else "FAIL ") + name, "" if cond else extra)
+    if not cond:
+        sys.exit(1)
+    ok += 1
+
+
+def H(user_id):
+    return {"Authorization": f"Bearer {user_id}"}
+
+
+def ids(items):
+    return {(a["type"], a["id"]) for a in items}
+
+
+# ---------------------------------------------------------------------------
+# Altbestand aus 0.3.x: Tabelle ohne neue Spalten, ein offener KB-Antrag
+# ---------------------------------------------------------------------------
+with engine.begin() as conn:
+    conn.execute(text(
+        "CREATE TABLE kb_selfservice_request (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, "
+        "description TEXT NOT NULL, justification TEXT NOT NULL, audience JSON NOT NULL, status TEXT NOT NULL, "
+        "source TEXT NOT NULL, decided_by TEXT, decision_comment TEXT, knowledge_id TEXT, "
+        "created_at BIGINT NOT NULL, decided_at BIGINT)"))
+    conn.execute(text(
+        "INSERT INTO kb_selfservice_request VALUES ('alt-1','u-3','Altantrag','','vor dem Update','[]','pending',"
+        "'portal',NULL,NULL,NULL,1700000000,NULL)"))
 
 # App wie in Open WebUI: Core-Router + SPA-Catch-all
 app = FastAPI()
@@ -52,122 +90,211 @@ async def spa(path: str):
     return {"spa": path}
 
 
-spec = importlib.util.spec_from_file_location("function_kb_self_service", FUNCTION)
+spec = importlib.util.spec_from_file_location("function_workspace_self_service", FUNCTION)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 ev = mod.Event()
-F.VALVES.update(approver_group_ids="g-approve", maintainer_group_id="g-pflege", guard_mode="capture")
+F.VALVES.update(approver_group_ids="g-approve", maintainer_group_id="g-pflege", guard_mode="capture",
+                max_open_requests_per_user=50)
 ev.valves = ev.Valves(**F.VALVES)
-asyncio.run(ev.event({}, __event_name__="system.startup.completed", __app__=app, __id__="kb_self_service"))
-
+asyncio.run(ev.event({}, __event_name__="system.startup.completed", __app__=app, __id__="workspace_self_service"))
 c = TestClient(app)
-ok = 0
+P = "/self-service"
 
 
-def H(user_id):
-    return {"Authorization": f"Bearer {user_id}"}
+def mine(user_id):
+    return c.get(f"{P}/api/requests?scope=mine", headers=H(user_id)).json()["items"]
 
 
-def check(name, cond, extra=""):
-    global ok
-    print(("PASS " if cond else "FAIL ") + name, "" if cond else extra)
-    if not cond:
-        sys.exit(1)
-    ok += 1
-
-
-def ids(items):
-    return {(a["type"], a["id"]) for a in items}
-
-
-exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
+# ---------------------------------------------------------------------------
+# Grundfunktionen, Migration
+# ---------------------------------------------------------------------------
+cols = {col["name"] for col in inspect(engine).get_columns("kb_selfservice_request")}
+check("Migration: neue Spalten ergänzt", {"kind", "target_type", "target_id", "payload"} <= cols, cols)
+alt = mine("u-3")
+check("Migration: Altantrag lesbar, Art = Wissensdatenbank", len(alt) == 1 and alt[0]["kind"] == "knowledge", alt)
 
 check("Teams-Modul erkannt" if WITH_TEAMS else "Ohne Teams-Modul lauffähig", (mod.Teams is not None) == WITH_TEAMS)
+r = c.get(P, follow_redirects=False)
+check("Portal ohne Login -> Redirect", r.status_code == 302)
+r = c.get(P, headers=H("u-1"))
+check("Portal mit Login -> HTML", r.status_code == 200 and f"const P='{P}'" in r.text)
 r = c.get("/kb-antrag", follow_redirects=False)
-check("Seite ohne Login -> Redirect", r.status_code == 302)
-r = c.get("/kb-antrag", headers=H("u-1"))
-check("Seite mit Login -> HTML", r.status_code == 200 and "const P='/kb-antrag'" in r.text)
+check("Alter Pfad /kb-antrag leitet aufs Portal", r.status_code == 302 and r.headers["location"] == P)
 r = c.get("/irgendwas")
 check("SPA-Catch-all weiter erreichbar", r.json() == {"spa": "irgendwas"})
 
-me = c.get("/kb-antrag/api/me", headers=H("u-1")).json()
-check("me: Zielgruppen", ids(me["audiences"]) == exp, me)
-aud = [
-    {"type": "group", "id": "g-sales"},
-    {"type": "group", "id": "g-approve"},  # nicht Mitglied -> wird verworfen
-    {"type": "team", "id": "t-proj"},
-    {"type": "team", "id": "t-fremd"},  # existiert nicht -> wird verworfen
-]
-r = c.post("/kb-antrag/api/requests", headers=H("u-1"),
+me = c.get(f"{P}/api/me", headers=H("u-1")).json()
+exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
+check("me: Zielgruppen und aktive Antragsarten",
+      ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True}, me)
+check("me: Rollen User", me["is_approver"] is False and me["is_tool_reviewer"] is False)
+
+# ---------------------------------------------------------------------------
+# Wissensdatenbank (Verhalten wie 0.3)
+# ---------------------------------------------------------------------------
+aud = [{"type": "group", "id": "g-sales"}, {"type": "group", "id": "g-approve"},
+       {"type": "team", "id": "t-proj"}, {"type": "team", "id": "t-fremd"}]
+r = c.post(f"{P}/api/requests", headers=H("u-1"),
            json={"name": "Vertrieb FAQ", "description": "FAQ", "justification": "Kundenanfragen", "audience": aud})
-check("Antrag anlegen", r.status_code == 200, r.text)
+check("KB: Antrag ohne 'kind' = Wissensdatenbank", r.status_code == 200, r.text)
 rid = r.json()["id"]
-check("Approver per Inbox benachrichtigt", N.SENT and "u-appr" in N.SENT[-1][0])
+check("KB: Approver per Inbox benachrichtigt", "u-appr" in N.SENT[-1][0] and "#review" in N.SENT[-1][2]["message"])
 
-grants = [
-    {"principal_type": "group", "principal_id": "g-sales", "permission": "read"},
-    {"principal_type": "team", "principal_id": "t-proj", "permission": "read"},
-]
+grants = [{"principal_type": "group", "principal_id": "g-sales", "permission": "read"},
+          {"principal_type": "team", "principal_id": "t-proj", "permission": "read"}]
 r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "Nativ", "description": "x", "access_grants": grants})
-check("Guard fängt nativen Create ab (capture)", r.status_code == 403 and "zur Freigabe eingereicht" in r.json()["detail"], r.text)
+check("KB: Guard fängt nativen Create ab (capture)", r.status_code == 403 and "zur Freigabe eingereicht" in r.json()["detail"], r.text)
 r = c.post("/api/v1/knowledge/create", headers=H("u-appr"), json={"name": "Direkt", "description": "x"})
-check("Approver darf nativ anlegen", r.json().get("core") is True, r.text)
+check("KB: Approver legt nativ an", r.json().get("core") is True, r.text)
+r = c.post("/api/v1/knowledge/create", headers=H("u-adm"), json={"name": "Admin", "description": "x"})
+check("KB: Admin legt nativ an", r.json().get("core") is True, r.text)
 
-mine = c.get("/kb-antrag/api/requests?scope=mine", headers=H("u-1")).json()["items"]
-check("Meine Anträge: Portal + nativ", len(mine) == 2 and {m["source"] for m in mine} == {"portal", "native"})
-portal = next(m for m in mine if m["id"] == rid)
-native = next(m for m in mine if m["source"] == "native")
-check("Zielgruppen gefiltert (nur eigene)", ids(portal["audience"]) == exp, portal["audience"])
-check("Nativer Dialog: Zielgruppen übernommen", ids(native["audience"]) == exp, native["audience"])
-r = c.get("/kb-antrag/api/requests?scope=pending", headers=H("u-1"))
-check("Offene Anträge für User gesperrt", r.status_code == 403)
-pend = c.get("/kb-antrag/api/requests?scope=pending", headers=H("u-appr")).json()["items"]
-check("Offene Anträge für Approver", len(pend) == 2)
-
-r = c.post(f"/kb-antrag/api/requests/{rid}/approve", headers=H("u-1"), json={})
-check("User kann nicht freigeben", r.status_code == 403)
-r = c.post(f"/kb-antrag/api/requests/{rid}/approve", headers=H("u-appr"), json={"comment": "ok"})
-check("Freigabe", r.status_code == 200, r.text)
+items = mine("u-1")
+portal = next(m for m in items if m["id"] == rid)
+native = next(m for m in items if m["source"] == "native")
+check("KB: Zielgruppen gefiltert (nur eigene)", ids(portal["audience"]) == exp, portal["audience"])
+check("KB: nativer Dialog übernimmt Zielgruppen", ids(native["audience"]) == exp, native["audience"])
+r = c.post(f"{P}/api/requests/{rid}/approve", headers=H("u-1"), json={})
+check("KB: User kann nicht freigeben", r.status_code == 403)
+r = c.post(f"{P}/api/requests/{rid}/approve", headers=H("u-appr"), json={"comment": "ok"})
+check("KB: Freigabe", r.status_code == 200 and r.json()["knowledge_id"], r.text)
 kb = K.CREATED[-1]
 check("KB: Owner = Antragsteller, Grants je Zielgruppe",
-      kb.user_id == "u-1" and {(g["principal_type"], g["principal_id"]) for g in kb.access_grants} == exp, kb.access_grants)
-check("Antragsteller in Pflege-Gruppe", "u-1" in G.GROUPS["g-pflege"][1])
-r = c.post(f"/kb-antrag/api/requests/{rid}/approve", headers=H("u-appr"), json={})
-check("Doppelte Freigabe -> 409", r.status_code == 409)
-
-r = c.post(f"/kb-antrag/api/requests/{native['id']}/approve", headers=H("u-adm"),
-           json={"audience": [{"type": "group", "id": "g-approve"}, {"type": "group", "id": "gibtsnicht"}]})
-check("Approver passt Zielgruppe an (unbekannte verworfen)",
-      r.status_code == 200 and K.CREATED[-1].access_grants == [{"principal_type": "group", "principal_id": "g-approve", "permission": "read"}],
-      K.CREATED[-1].access_grants)
-
-rj = c.post("/kb-antrag/api/requests", headers=H("u-1"), json={"name": "abzulehnen", "justification": "x"}).json()["id"]
-r = c.post(f"/kb-antrag/api/requests/{rj}/reject", headers=H("u-adm"), json={"comment": "Zweck fehlt"})
-check("Ablehnung", r.status_code == 200)
-check("Antragsteller über Ablehnung informiert",
-      N.SENT[-1][0] == {"u-1": "system.announcement"} and "abgelehnt" in N.SENT[-1][2]["message"])
-
-own = c.post("/kb-antrag/api/requests", headers=H("u-appr"), json={"name": "Eigen", "justification": "x"}).json()["id"]
-r = c.post(f"/kb-antrag/api/requests/{own}/approve", headers=H("u-appr"), json={})
+      kb.user_id == "u-1" and {(g["principal_type"], g["principal_id"]) for g in kb.access_grants} == exp)
+check("KB: Antragsteller in Pflege-Gruppe", "u-1" in G.GROUPS["g-pflege"][1])
+r = c.post(f"{P}/api/requests/{rid}/approve", headers=H("u-appr"), json={})
+check("KB: doppelte Freigabe -> 409", r.status_code == 409)
+r = c.post(f"{P}/api/requests/{native['id']}/reject", headers=H("u-adm"), json={"comment": "Zweck fehlt"})
+check("KB: Ablehnung + Inbox an Antragsteller",
+      r.status_code == 200 and N.SENT[-1][0] == {"u-1": "system.announcement"} and "abgelehnt" in N.SENT[-1][2]["message"])
+own = c.post(f"{P}/api/requests", headers=H("u-appr"), json={"name": "Eigen", "justification": "x"}).json()["id"]
+r = c.post(f"{P}/api/requests/{own}/approve", headers=H("u-appr"), json={})
 check("Vier-Augen: Selbstfreigabe blockiert", r.status_code == 403)
-r = c.post("/kb-antrag/api/requests", headers=H("u-1"),
+r = c.post(f"{P}/api/requests", headers=H("u-1"),
            json={"name": "bad", "justification": "x", "audience": [{"type": "anyone", "id": "*"}]})
 check("Ungültiger Principal-Typ -> 422", r.status_code == 422)
 
-for i in range(3):
-    c.post("/kb-antrag/api/requests", headers=H("u-1"), json={"name": f"n{i}", "justification": "x"})
-r = c.post("/kb-antrag/api/requests", headers=H("u-1"), json={"name": "zuviel", "justification": "x"})
-check("Limit offener Anträge -> 429", r.status_code == 429)
+# ---------------------------------------------------------------------------
+# Freigabe-Anträge für Modelle und Skills
+# ---------------------------------------------------------------------------
+its = c.get(f"{P}/api/my-items", headers=H("u-1")).json()["items"]
+check("Share: eigene Modelle und Skills gelistet", {(i["type"], i["id"]) for i in its} == {("model", "m-1"), ("skill", "s-1")}, its)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"kind": "share", "target_type": "model", "target_id": "m-2",
+                                                       "justification": "x", "audience": [{"type": "group", "id": "g-sales"}]})
+check("Share: fremdes Modell -> 404", r.status_code == 404, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"kind": "share", "target_type": "model", "target_id": "m-1",
+                                                       "justification": "x", "audience": []})
+check("Share: ohne Zielgruppe -> 400", r.status_code == 400, r.text)
+body = {"kind": "share", "target_type": "model", "target_id": "m-1", "justification": "Team nutzt es",
+        "audience": [{"type": "group", "id": "g-sales"}]}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=body)
+check("Share: Antrag für Modell", r.status_code == 200, r.text)
+sid = r.json()["id"]
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=body)
+check("Share: zweiter offener Antrag für dasselbe Modell -> 409", r.status_code == 409, r.text)
+pend = c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"]
+check("Share: Approver sieht Antrag, aber keine Tools", any(p["id"] == sid for p in pend) and all(p["kind"] != "tool" for p in pend))
+r = c.post(f"{P}/api/requests/{sid}/approve", headers=H("u-appr"), json={"comment": "passt"})
+check("Share: Freigabe", r.status_code == 200, r.text)
+g_m1 = {(g.principal_type, g.principal_id, g.permission) for g in M.MODELS["m-1"].access_grants}
+check("Share: Lesezugriff ergänzt, bestehender Schreibzugriff bleibt",
+      g_m1 == {("user", "u-3", "write"), ("group", "g-sales", "read")}, g_m1)
+check("Share: updated_at gesetzt", "m-1" in M.UPDATED)
+check("Share: Inbox an Antragsteller", N.SENT[-1][0] == {"u-1": "system.announcement"} and "freigegeben" in N.SENT[-1][2]["message"])
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"kind": "share", "target_type": "skill", "target_id": "s-1",
+                                                       "justification": "x", "audience": [{"type": "group", "id": "g-sales"}]})
+sk = r.json()["id"]
+S.SKILLS["s-1"].user_id = "u-2"  # Owner hat zwischenzeitlich gewechselt
+r = c.post(f"{P}/api/requests/{sk}/approve", headers=H("u-appr"), json={})
+check("Share: Owner-Wechsel vor Freigabe -> 409, Status Fehler",
+      r.status_code == 409 and next(m for m in mine("u-1") if m["id"] == sk)["status"] == "failed", r.text)
+S.SKILLS["s-1"].user_id = "u-1"
+r = c.post(f"{P}/api/requests/{sk}/approve", headers=H("u-appr"), json={})
+check("Share: erneute Freigabe nach Fehler", r.status_code == 200 and AG.SET_CALLS[-1][0] == "skill", r.text)
+
+# ---------------------------------------------------------------------------
+# Tool-Einreichung
+# ---------------------------------------------------------------------------
+GOOD = ('"""\ntitle: Wetter\nrequirements: pyowm\n"""\nimport subprocess\n\n\nclass Tools:\n'
+        '    def wetter(self, ort: str) -> str:\n        return subprocess.run(["echo", ort]).stdout\n\n'
+        '    def _intern(self):\n        pass\n')
+a = c.post(f"{P}/api/tools/analyze", headers=H("u-1"), json={"content": "def x(:\n"}).json()
+check("Tool-Analyse: Syntaxfehler erkannt", a["ok"] is False and "Syntaxfehler" in a["error"], a)
+a = c.post(f"{P}/api/tools/analyze", headers=H("u-1"), json={"content": "x = 1\n"}).json()
+check("Tool-Analyse: fehlende Klasse Tools erkannt", a["ok"] is False and "Tools" in a["error"], a)
+a = c.post(f"{P}/api/tools/analyze", headers=H("u-1"), json={"content": GOOD}).json()
+check("Tool-Analyse: Methoden, Import-Hinweis, requirements",
+      a["ok"] and a["methods"] == ["wetter"] and any("subprocess" in f["text"] for f in a["flags"])
+      and a["frontmatter"].get("requirements") == "pyowm", a)
+
+tbody = {"kind": "tool", "tool_id": "Wetter_Abfrage", "name": "Wetter", "justification": "Außendienst",
+         "content": GOOD, "audience": [{"type": "group", "id": "g-sales"}]}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "1wetter"})
+check("Tool: ungültige ID -> 400", r.status_code == 400, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "vorhanden"})
+check("Tool: vergebene ID -> 409", r.status_code == 409, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "content": "def x(:"})
+check("Tool: Syntaxfehler nicht einreichbar", r.status_code == 400, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=tbody)
+check("Tool: Einreichung", r.status_code == 200, r.text)
+tid = r.json()["id"]
+check("Tool: Inbox an alle Admins", set(N.SENT[-1][0]) == {"u-adm", "u-adm2"}, N.SENT[-1][0])
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=tbody)
+check("Tool: gleiche ID doppelt eingereicht -> 409", r.status_code == 409, r.text)
+mt = next(m for m in mine("u-1") if m["id"] == tid)
+check("Tool: 'Meine Anträge' ohne Code, mit Analyse, ID kleingeschrieben",
+      "content" not in mt and mt["analysis"]["ok"] and mt["target_id"] == "wetter_abfrage", mt)
+r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-appr"), json={})
+check("Tool: Approver (kein Admin) darf nicht freigeben", r.status_code == 403, r.text)
+pend = c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"]
+check("Tool: Admin sieht Code zur Prüfung", next(p for p in pend if p["id"] == tid)["content"] == GOOD)
+r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-adm"), json={"comment": "geprüft"})
+check("Tool: Admin-Freigabe", r.status_code == 200 and r.json()["target_id"] == "wetter_abfrage", r.text)
+tool = core_tools.CREATED[-1]
+check("Tool: Owner = Admin, Antragsteller und Gruppe lesen",
+      tool.user_id == "u-adm" and {(g["principal_type"], g["principal_id"], g["permission"]) for g in tool.access_grants}
+      == {("user", "u-1", "read"), ("group", "g-sales", "read")}, tool.access_grants)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "kaputt", "content": GOOD + "# FAIL_ON_LOAD\n"})
+kid = r.json()["id"]
+r = c.post(f"{P}/api/requests/{kid}/approve", headers=H("u-adm"), json={})
+check("Tool: Ladefehler -> 400, Status Fehler",
+      r.status_code == 400 and "module could not be loaded" in r.json()["detail"]
+      and next(m for m in mine("u-1") if m["id"] == kid)["status"] == "failed", r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-adm"), json={**tbody, "tool_id": "admin_tool"})
+r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={})
+check("Tool: Vier-Augen auch für Admins", r.status_code == 403, r.text)
+
+# ---------------------------------------------------------------------------
+# Valves, Limit, Deaktivierung, Remount
+# ---------------------------------------------------------------------------
+F.VALVES["enable_tool"] = False
+mod._STATE["cache"] = {}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "aus"})
+check("Antragsart deaktiviert -> 403",
+      r.status_code == 403 and c.get(f"{P}/api/me", headers=H("u-1")).json()["enabled"]["tool"] is False)
+F.VALVES["enable_tool"] = True
+F.VALVES["max_open_requests_per_user"] = 2
+mod._STATE["cache"] = {}
+c.post(f"{P}/api/requests", headers=H("u-3"), json={"name": "n1", "justification": "x"})  # + Altantrag = 2 offen
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"name": "zuviel", "justification": "x"})
+check("Limit offener Anträge (alle Arten) -> 429", r.status_code == 429, r.text)
+F.VALVES["max_open_requests_per_user"] = 50
 
 F.VALVES["admins_can_approve"] = False
 mod._STATE["cache"] = {}
+me_adm = c.get(f"{P}/api/me", headers=H("u-adm")).json()
+pend = c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"]
+check("admins_can_approve aus: Admin prüft nur noch Tools",
+      me_adm["is_approver"] is False and me_adm["is_tool_reviewer"] is True and all(p["kind"] == "tool" for p in pend),
+      [p["kind"] for p in pend])
 r = c.post("/api/v1/knowledge/create", headers=H("u-adm"), json={"name": "Admin", "description": "x"})
-check("Admin passiert Guard auch ohne admins_can_approve", r.json().get("core") is True, r.text)
+check("Guard lässt Admin trotzdem nativ anlegen", r.json().get("core") is True, r.text)
 F.VALVES["admins_can_approve"] = True
 
 F.ACTIVE["v"] = False
 mod._STATE["cache"] = {}
-r = c.get("/kb-antrag/api/me", headers=H("u-1"))
+r = c.get(f"{P}/api/me", headers=H("u-1"))
 check("Function deaktiviert -> API 404", r.status_code == 404)
 r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "x", "description": "y"})
 check("Function deaktiviert -> Guard durchlässig", r.json().get("core") is True)
@@ -177,12 +304,12 @@ mod._STATE["cache"] = {}
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten
 mod2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod2)
-asyncio.run(mod2.Event().event({"subject": {"id": "kb_self_service"}}, __event_name__=ENABLE_EVENT,
-                               __app__=app, __id__="kb_self_service"))
+asyncio.run(mod2.Event().event({"subject": {"id": "workspace_self_service"}}, __event_name__=ENABLE_EVENT,
+                               __app__=app, __id__="workspace_self_service"))
 n = sum(1 for r in mod2._iter_routes(app.router.routes)
         if getattr(getattr(r, "endpoint", None), "__name__", "") == "guarded_create")
 check(f"Remount über {ENABLE_EVENT}: genau 1 Guard", n == 1, n)
 r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "nach Remount", "description": "y"})
-check("Guard nach Remount aktiv", r.status_code in (403, 429), r.text)
+check("Guard nach Remount aktiv", r.status_code == 403, r.text)
 
 print(f"ALL PASS ({ok} Checks)")

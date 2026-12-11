@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 – 2026-12-11 (Entwurf Self-Service-Portal)
+
+- Aus dem KB Self-Service wird ein Portal mit drei Antragsarten: Wissensdatenbank, Freigabe für eigene Modelle/Skills, Tool-Einreichung.
+- **Freigabe-Anträge:** Owner beantragen Lesezugriff für Gruppen/Teams. Approver genehmigen, die Function ergänzt die Access Grants und lässt bestehende stehen. Voraussetzung: `sharing.models`/`sharing.skills` aus.
+- **Tool-Einreichung:** Prüfung des Codes ohne Ausführung (Syntax, Klasse `Tools`, Methoden, auffällige Imports/Aufrufe, `requirements`). Nur Admins geben frei. Installation über den nativen Handler, Owner = freigebende Admin-Person, Antragsteller:in liest.
+- Neue Oberfläche mit Reitern, Code-Ansicht mit Zeilennummern, Direktlink `#review` aus der Inbox.
+- Neue Valves `enable_knowledge`, `enable_share`, `enable_tool`, `tool_max_kb`. Standard-`route_prefix` jetzt `/self-service`, `/kb-antrag` leitet weiter.
+- Tabelle bekommt die Spalten `kind`, `target_type`, `target_id`, `payload`. Die Function ergänzt sie beim Start, Altanträge gelten als Wissensdatenbank-Anträge.
+- Datei umbenannt in `functions/workspace_self_service.py`, Logger und Audit-Komponente heißen `workspace_self_service`.
+- Vier-Augen-Prinzip und Limit offener Anträge gelten für alle Arten.
+
 ## 0.3.1 – 2026-12-11
 
 - Guard lässt Admins immer zum nativen Endpunkt durch, auch wenn `admins_can_approve` aus ist.

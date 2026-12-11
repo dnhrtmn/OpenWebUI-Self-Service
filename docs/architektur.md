@@ -1,15 +1,27 @@
-# Architektur und Entscheidung
+# Architektur und Entscheidungen
 
 ## Ausgangslage
 
-Nutzer:innen sollen Wissensdatenbanken (Knowledge Bases) in Open WebUI selbst beantragen können. Angelegt wird erst nach einer Freigabe. Rahmenbedingungen:
+Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene Modelle und Skills teilen und Tools einreichen können. Wirksam wird ein Antrag erst nach einer Prüfung. Rahmenbedingungen:
 
 - nur Open WebUI, keine externen Dienste (kein n8n, keine Mail-Gateways)
 - air-gapped Betrieb, keine Ressourcen aus dem Internet
 - mehrere Open-WebUI-Replicas, PostgreSQL als Datenbank
 - nachvollziehbare Entscheidungen (wer hat was wann beantragt und freigegeben)
 
-## Das eigentliche Problem
+## Antragsarten im Überblick
+
+| | Wissensdatenbank | Freigabe Modell/Skill | Tool |
+|---|---|---|---|
+| Was wird genehmigt | das Anlegen | das Teilen mit Gruppen/Teams | Code und Installation |
+| Natives Recht für Nutzer:innen | `workspace.knowledge` über Pflege-Gruppe, Anlegen per Guard gesperrt | `workspace.models`/`workspace.skills` nach Bedarf, `sharing.*` aus | `workspace.tools` aus |
+| Prüfende | Approver-Gruppe | Approver-Gruppe | nur Admins |
+| Owner nach Freigabe | Antragsteller:in | unverändert (Antragsteller:in) | freigebende Admin-Person |
+| Eingriff in Core-Routen | Guard auf `POST /api/v1/knowledge/create` | keiner | keiner |
+
+Functions sind bewusst keine Antragsart: Sie lassen sich nur von Admins anlegen und wirken für alle Nutzer:innen. Für Code ist ein Pull Request im Plugin-Repository der bessere Freigabeschritt.
+
+## Wissensdatenbanken: Anlegen genehmigen
 
 Open WebUI kennt für Wissensdatenbanken keine eigene „Anlegen“-Berechtigung. `workspace.knowledge` steuert zwei Dinge gleichzeitig:
 
@@ -18,70 +30,103 @@ Open WebUI kennt für Wissensdatenbanken keine eigene „Anlegen“-Berechtigung
 | Backend: `POST /api/v1/knowledge/create` verlangt `workspace.knowledge` (oder Admin) | `routers/knowledge.py`, `create_new_knowledge` |
 | Frontend: ohne `workspace.knowledge` leitet `/workspace/knowledge/...` auf `/` um, der Menüpunkt fehlt | `workspace/+layout.svelte` (0.13) bzw. `Workspace.svelte` (0.14) |
 
-Das Hochladen von Dateien, Umbenennen oder Löschen einer bestehenden Wissensdatenbank prüft das Backend dagegen nur über Owner- bzw. Schreibrecht. Entzieht man `workspace.knowledge`, ist das Anlegen gesperrt, aber auch die Pflege über die Oberfläche. Die Lösung braucht deshalb zwei Teile: einen eigenen Antragsweg **und** einen Guard vor dem nativen Endpunkt.
+Hochladen, Entfernen, Verschieben und Ordner in einer bestehenden Wissensdatenbank prüft das Backend nur über Owner- bzw. Schreibrecht. Die Lösung hat deshalb zwei Teile: einen eigenen Antragsweg **und** einen Guard vor dem nativen Endpunkt. Andere Wege, als Nicht-Admin eine Wissensdatenbank anzulegen, gibt es in 0.13.0 und 0.14.0 nicht, auch kein Chat-Built-in.
 
-## Bewertete Optionen
+### Bewertete Optionen
 
 | Option | Bewertung |
 |---|---|
 | **Event-Function mit eigener Seite und Guard** (gewählt) | Volle Kontrolle über Formular und Freigabeansicht, echte Sperre vor der Anlage, mehrere Replicas, keine Abhängigkeiten. Nachteil: Der Guard überdeckt eine Core-Route und muss bei Upgrades geprüft werden. |
-| Pipe als „virtuelles Modell“ mit `__event_call__` (input/confirmation) | Schnell gebaut, nur Standard-Primitive. Dialoge haben aber nur ein Eingabefeld, Approver bekommen keine Übersicht. Allein keine echte Sperre, da der native Endpunkt offen bleibt. |
-| Event-Function, die auf `knowledge.created` reagiert und nachträglich sperrt | Kein echter Freigabeschritt: Die Wissensdatenbank existiert sofort, der Owner hat Zugriff. Events werden ohne Retry zugestellt. Verworfen. |
-| Externer Workflow (z. B. n8n-Formular mit Admin-API-Key) | Freigabe außerhalb von Open WebUI, Admin-Schlüssel in einem Fremdsystem. Widerspricht der Vorgabe „nur Open WebUI“. Verworfen. |
+| Pipe als „virtuelles Modell“ mit `__event_call__` | Schnell gebaut, aber Dialoge mit nur einem Eingabefeld und keine Übersicht für Approver. Keine Sperre, der native Endpunkt bleibt offen. |
+| Event-Function, die auf `knowledge.created` reagiert und nachträglich sperrt | Kein echter Freigabeschritt: Die Wissensdatenbank existiert sofort. Events werden ohne Retry zugestellt. Verworfen. |
+| Externer Workflow (z. B. n8n mit Admin-API-Key) | Freigabe außerhalb von Open WebUI, Admin-Schlüssel in einem Fremdsystem. Verworfen. |
 
-## Vorbild Prune (Classic298)
+### Guard
 
-Prune zeigt, wie eine Event-Function eine eigene Seite samt API in Open WebUI einhängt. Übernommen:
+Die Function hängt eine eigene Route `POST /api/v1/knowledge/create` **vor** den Core-Router. Starlette nimmt die erste passende Route:
 
-- Routen über `__app__` registrieren, sobald `system.startup.completed` bzw. das Aktivieren der Function eintrifft
-- eigene Routen vor den SPA-Catch-all stellen, sonst liefert Open WebUI seine eigene Seite aus
-- Seite nur nach Sitzungsprüfung ausliefern, sonst Redirect auf `/`
-- bei jedem API-Aufruf prüfen, ob die Function noch aktiv ist (Routen überleben das Deaktivieren bis zum Neustart)
-- veraltete eigene Routen nach einem Code-Update entfernen und neu einhängen
-- zustandsändernde Aufrufe nur mit `Authorization: Bearer` (CSRF-Härtung)
+| Wer | Ergebnis |
+|---|---|
+| Admin (immer), Mitglied einer Approver-Gruppe | Weiter an den Original-Handler, native Anlage wie gewohnt |
+| Function deaktiviert oder `guard_native_create` aus | Weiter an den Original-Handler (Verhalten wie ohne Plugin) |
+| alle anderen, Modus `capture` | Antrag aus Name, Beschreibung und Gruppen/Teams des nativen Dialogs, Antwort `403` mit Hinweistext (das Frontend zeigt ihn als Toast) |
+| alle anderen, Modus `block` | `403` mit Verweis auf das Portal |
 
-Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordination zwischen Replicas erledigen hier atomare Statuswechsel in der Datenbank, siehe [betrieb.md](betrieb.md).
+Mitglieder einer **Untergruppe** einer Approver-Gruppe gelten ebenfalls als Approver (Open WebUI vererbt Mitgliedschaften nach oben). KB-Pflege darf deshalb nicht unter KB-Freigabe hängen.
+
+## Modelle und Skills: Teilen genehmigen, nicht Anlegen
+
+Auch hier schaltet `workspace.models` bzw. `workspace.skills` Oberfläche und Anlegen gleichzeitig frei. Ein Guard wie bei Wissensdatenbanken wäre aber aufwendig und brüchig:
+
+- Neben `/create` legen auch `/models/import`, `/skills/import` und `/skills/id/{id}/clone` Objekte an.
+- In 0.14 legen die Chat-Built-ins Modelle, Skills und Tools direkt im Chat an. Sie rufen die Anlage-Funktionen in Python auf (`tools/builtin.py`) und laufen an jedem Routen-Guard vorbei. Abfangen ließe sich das nur, indem man `Models.insert_new_model` und `Skills.insert_new_skill` zur Laufzeit ersetzt.
+
+Gleichzeitig ist ein privates Modell oder ein privater Skill weitgehend unkritisch: Es ist nur für die Person selbst sichtbar. Kritisch wird es erst beim Teilen. Dafür hat Open WebUI eigene Rechte (`sharing.models`, `sharing.public_models`, `sharing.skills`, `sharing.public_skills`). Sind sie aus, entfernt Open WebUI beim Anlegen und Importieren alle Freigaben (`filter_allowed_access_grants`), und beim Ändern lässt es nur das vollständige Entfernen zu (`validate_access_grants`).
+
+**Entscheidung:** Privates Anlegen bleibt nativ, das Teilen läuft über einen Freigabe-Antrag im Portal. Nach der Freigabe setzt die Function die Lesezugriffe über `AccessGrants.set_access_grants`. Bestehende Freigaben bleiben erhalten. Ein Eingriff in Core-Routen ist nicht nötig.
+
+**Grenze:** Die Freigabe regelt die Sichtbarkeit, nicht den Inhalt. Owner können Systemprompt, Tools und Wissen eines geteilten Modells danach weiter ändern. Eine inhaltliche Prüfung hieße, auch jede Änderung zu genehmigen. Das ist bewusst nicht Teil dieses Entwurfs.
+
+## Tools: Einreichung mit Code-Prüfung
+
+Tools sind Python-Code, der im Open-WebUI-Prozess läuft:
+
+- Beim Anlegen lädt `create_new_tools` das Modul (`load_tool_module_by_id`), um die Specs zu lesen. Der Code wird also schon dabei ausgeführt, nicht erst beim ersten Aufruf.
+- Ändern (`/tools/id/{id}/update`) verlangt nur Owner- oder Schreibrecht, nicht `workspace.tools`. Würde die antragstellende Person nach der Freigabe Owner, könnte sie den Code später per API austauschen, an jeder Prüfung vorbei.
+- Mit `ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=True` (Standard) installiert Open WebUI beim Laden die `requirements` aus dem Frontmatter per pip.
+
+**Entscheidung:**
+
+- Nutzer:innen haben kein `workspace.tools`. Damit scheitern auch die 0.14-Chat-Built-ins für Tools.
+- Im Portal reichen sie ID, Name, Beschreibung, Begründung und Code ein. Die Function prüft den Code **ohne ihn auszuführen** (`ast.parse`): Syntax, Klasse `Tools`, öffentliche Methoden, Imports, auffällige Aufrufe (z. B. `subprocess`, `eval`, `open`, Netzwerkmodule) und `requirements`. Das Ergebnis ist ein Hinweis für die Prüfung, kein Sicherheitsurteil.
+- Nur Admins prüfen und geben frei. Die Freigabe ruft den nativen Handler `create_new_tools` auf, wie es auch das Chat-Built-in tut. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff.
+- Änderungen an einem installierten Tool sind im Entwurf nicht als Antrag vorgesehen. Sie laufen über Admins oder eine neue Einreichung unter neuer ID.
 
 ## Komponenten
 
 ```mermaid
 flowchart LR
-    U[Nutzer:in] -->|/kb-antrag| P[Antragsseite]
-    A[Approver] -->|/kb-antrag| P
+    U[Nutzer:in] -->|/self-service| P[Portal]
+    A[Approver / Admin] -->|/self-service#review| P
     U -->|nativer Dialog| G[Guard<br/>POST /api/v1/knowledge/create]
-    subgraph EF[Event-Function kb_self_service]
-        P --> API[JSON-API<br/>/kb-antrag/api/*]
+    subgraph EF[Event-Function workspace_self_service]
+        P --> API[JSON-API<br/>/self-service/api/*]
         G -->|capture| API
-        API --> T[(Tabelle<br/>kb_selfservice_request)]
+        API --> T[(kb_selfservice_request)]
+        API --> AN[Code-Analyse<br/>ast, ohne Ausführung]
     end
     G -->|Admin / Approver| CORE[nativer Handler<br/>create_new_knowledge]
-    API -->|Freigabe| KB[Knowledges.insert_new_knowledge<br/>+ Access Grants]
+    API -->|Wissensdatenbank| KB[Knowledges.insert_new_knowledge]
+    API -->|Freigabe| AGR[AccessGrants.set_access_grants]
+    API -->|Tool| TL[create_new_tools<br/>Owner = Admin]
     API --> IN[Inbox<br/>system.announcement]
     API --> LOG[Audit-Log stdout]
 ```
 
-## Ablauf
+## Ablauf (am Beispiel Tool)
 
 ```mermaid
 sequenceDiagram
     actor N as Nutzer:in
-    participant S as /kb-antrag
+    participant S as Portal
     participant DB as kb_selfservice_request
     participant I as Inbox
-    actor A as Approver
+    actor A as Admin
     participant OW as Open WebUI (intern)
 
-    N->>S: Antrag (Name, Beschreibung, Begründung, Zielgruppen)
-    S->>DB: INSERT status=pending
-    S->>I: Nachricht an Approver-Gruppen
-    A->>S: Freigeben (Kommentar)
+    N->>S: Code prüfen
+    S-->>N: Analyse (Syntax, Methoden, Hinweise)
+    N->>S: Einreichen
+    S->>DB: INSERT kind=tool, status=pending, payload=Code+Analyse
+    S->>I: Nachricht an alle Admins
+    A->>S: Code ansehen, freigeben
     S->>DB: UPDATE pending→approving (atomar)
-    S->>OW: insert_new_knowledge(owner = Antragsteller:in, Lesezugriff Zielgruppen)
-    S->>OW: Metadaten-Embedding, Event knowledge.created
-    S->>OW: Antragsteller:in → Pflege-Gruppe
-    S->>DB: UPDATE approving→approved, knowledge_id
-    S->>I: Nachricht an Antragsteller:in (Link zur Wissensdatenbank)
+    S->>OW: create_new_tools(Owner = Admin, Lesezugriff Antragsteller:in + Zielgruppen)
+    S->>DB: UPDATE approving→approved
+    S->>I: Nachricht an Antragsteller:in
 ```
+
+Wissensdatenbanken und Freigaben laufen genauso, nur mit der Approver-Gruppe statt der Admins und mit `insert_new_knowledge` bzw. `set_access_grants` als letztem Schritt.
 
 ## Statusmodell
 
@@ -91,62 +136,62 @@ stateDiagram-v2
     pending --> approving: Freigabe
     pending --> rejected: Ablehnung
     pending --> withdrawn: Zurückziehen
-    approving --> approved: Anlage erfolgreich
-    approving --> failed: Anlage fehlgeschlagen
+    approving --> approved: erfolgreich
+    approving --> failed: fehlgeschlagen
     failed --> approving: erneute Freigabe
     failed --> rejected: Ablehnung
 ```
 
-Jeder Übergang ist ein `UPDATE … WHERE status IN (…) RETURNING`. Nur ein Aufruf gewinnt. Ein zweiter Klick auf „freigeben“, auch auf einer anderen Replica, erhält `409`.
+Jeder Übergang ist ein `UPDATE … WHERE status IN (…) RETURNING`. Nur ein Aufruf gewinnt. Ein zweiter Klick auf „freigeben“, auch auf einer anderen Replica, erhält `409`. Ein Fehler bei der Freigabe (z. B. Tool lädt nicht, Owner hat gewechselt) setzt den Antrag auf `failed`, die Ursache steht in der Antwort und im Log.
 
 ## Datenmodell
 
-Tabelle `kb_selfservice_request` in der Open-WebUI-Datenbank (Schema aus `DATABASE_SCHEMA`). Sie wird beim Start mit `create_all(checkfirst=True)` angelegt und liegt bewusst nicht in Open WebUIs Alembic-Metadaten.
+Tabelle `kb_selfservice_request` in der Open-WebUI-Datenbank (Schema aus `DATABASE_SCHEMA`). Der Name stammt aus 0.1 und bleibt für bestehende Installationen. Die Tabelle wird beim Start mit `create_all(checkfirst=True)` angelegt, fehlende Spalten ergänzt die Function per `ALTER TABLE … ADD COLUMN`. Sie liegt bewusst nicht in Open WebUIs Alembic-Metadaten.
 
 | Spalte | Typ | Inhalt |
 |---|---|---|
 | `id` | Text, PK | UUID des Antrags |
 | `user_id` | Text, Index | Antragsteller:in |
-| `name` | Text | Name der Wissensdatenbank (max. 120 Zeichen) |
+| `kind` | Text | `knowledge`, `share`, `tool` (leer = `knowledge`, Altbestand) |
+| `name` | Text | Name der Wissensdatenbank, des Modells/Skills bzw. des Tools (max. 120) |
 | `description` | Text | Beschreibung (max. 2000) |
 | `justification` | Text | Begründung (max. 2000) |
 | `audience` | JSON | `[{"type": "group"\|"team", "id": "…"}]`, erhalten Lesezugriff |
 | `status` | Text, Index | `pending`, `approving`, `approved`, `rejected`, `failed`, `withdrawn` |
-| `source` | Text | `portal` (Antragsseite) oder `native` (abgefangener nativer Dialog) |
+| `source` | Text | `portal` oder `native` (abgefangener nativer Dialog) |
+| `target_type` | Text | `model`, `skill` (Freigabe) bzw. `tool` |
+| `target_id` | Text | ID des Modells/Skills bzw. die beantragte Tool-ID |
+| `payload` | JSON | Tool: `{"content": Code, "analysis": Ergebnis der Prüfung}` |
 | `decided_by` | Text | Entscheider:in |
 | `decision_comment` | Text | Kommentar zur Entscheidung |
 | `knowledge_id` | Text | ID der angelegten Wissensdatenbank |
 | `created_at`, `decided_at` | BigInteger | Unix-Zeit |
 
-## Guard
+## Vorbild Prune (Classic298)
 
-Die Function hängt eine eigene Route `POST /api/v1/knowledge/create` **vor** den Core-Router. Starlette nimmt die erste passende Route, also landet jeder Aufruf zuerst im Guard:
+Übernommen: Routen über `__app__` bei `system.startup.completed` bzw. beim Aktivieren registrieren, eigene Routen vor den SPA-Catch-all stellen, Seite nur nach Sitzungsprüfung ausliefern, bei jedem Aufruf den Aktiv-Status prüfen, veraltete Routen nach Code-Updates entfernen, zustandsändernde Aufrufe nur mit `Authorization: Bearer`.
 
-| Wer | Ergebnis |
-|---|---|
-| Admin, Mitglied einer Approver-Gruppe | Weiter an den Original-Handler, native Anlage wie gewohnt |
-| Function deaktiviert oder `guard_native_create` aus | Weiter an den Original-Handler (Verhalten wie ohne Plugin) |
-| alle anderen, Modus `capture` | Antrag aus Name, Beschreibung und Gruppen/Teams des nativen Dialogs, Antwort `403` mit Hinweistext (das Frontend zeigt ihn als Toast) |
-| alle anderen, Modus `block` | `403` mit Verweis auf die Antragsseite |
-
-Andere Wege, als Nicht-Admin eine Wissensdatenbank anzulegen, gibt es in 0.13.0 und 0.14.0 nicht. Die beiden Endpunkte für externe Wissensdatenbanken verlangen Admin-Rechte.
+Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordination zwischen Replicas erledigen atomare Statuswechsel in der Datenbank, siehe [betrieb.md](betrieb.md).
 
 ## Sicherheitskonzept
 
 - **Authentifizierung:** Seite über die Open-WebUI-Sitzung (`get_current_user`), API über `get_verified_user`. Gesperrte Rollen (z. B. `pending`) werden abgewiesen.
-- **CSRF:** Anlegen, Freigeben, Ablehnen und Zurückziehen nur mit `Authorization: Bearer`, nie allein per Cookie.
-- **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Freigabelisten sehen nur Approver.
-- **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden (abschaltbar über `allow_self_approval`).
-- **Zielgruppen:** Antragsteller:innen können nur Gruppen und Teams wählen, in denen sie selbst Mitglied sind. Approver können beim Freigeben über die API jede existierende Gruppe oder jedes Team setzen. Öffentliche Freigaben (`anyone`) sind nicht möglich.
-- **Rechte-Bypass mit Absicht:** Die Anlage läuft direkt über `Knowledges.insert_new_knowledge`. Die Sharing-Rechte der antragstellenden Person greifen dabei nicht. Über die Zielgruppe entscheidet der Approver.
-- **Nach der Freigabe:** Ohne `sharing.knowledge` können Owner die Freigabe in der nativen Oberfläche nur vollständig entfernen, aber nicht erweitern oder umbauen (`validate_access_grants`).
-- **XSS:** Alle Nutzereingaben werden auf der Seite per `textContent` ausgegeben, nie als HTML.
-- **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person.
+- **CSRF:** Alle `POST`-Aufrufe nur mit `Authorization: Bearer`, nie allein per Cookie.
+- **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Tool-Anträge entscheiden ausschließlich Admins. Die Liste „Zu prüfen“ zeigt nur die Arten, die die Person entscheiden darf.
+- **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden, auch nicht von Admins (abschaltbar über `allow_self_approval`).
+- **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Approver können beim Freigeben über die API jede existierende Gruppe oder jedes Team setzen. Öffentliche Freigaben (`anyone`) sind nicht möglich.
+- **Freigaben:** Nur Owner können eine Freigabe beantragen. Vor dem Setzen prüft die Function erneut, ob das Objekt noch existiert und der Owner unverändert ist.
+- **Tools:** Code wird bis zur Admin-Freigabe nicht ausgeführt, nur geparst. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit, Belegung und laufende Einreichungen geprüft.
+- **Rechte-Bypass mit Absicht:** Anlage und Freigabe laufen über interne Funktionen. Die Sharing-Rechte der antragstellenden Person greifen dabei nicht, über die Zielgruppe entscheiden die Prüfenden.
+- **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML.
+- **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person über alle Arten.
 - **Vertrauenswürdiger Code:** Event-Functions laufen im Open-WebUI-Prozess mit vollen Rechten. Installation nur durch Admins, Code vor dem Einspielen prüfen.
-- **Nachvollziehbarkeit:** Jede Aktion erzeugt eine JSON-Zeile im Log, und die Tabelle hält Antrag und Entscheidung dauerhaft fest (siehe [betrieb.md](betrieb.md)).
+- **Nachvollziehbarkeit:** Jede Aktion erzeugt eine JSON-Zeile im Log, die Tabelle hält Antrag, Code und Entscheidung dauerhaft fest.
 
 ## Bewusste Grenzen
 
-- Eigene Event-Namen (z. B. `kb_request.submitted`) lehnt Open WebUI ab (`event_name()` prüft gegen den Katalog). Benachrichtigt wird deshalb direkt über die Inbox.
-- Die Freigabeansicht übernimmt die beantragten Zielgruppen unverändert. Anpassen ist nur über die API möglich (`audience` im Freigabe-Aufruf).
-- Admins werden nur dann per Inbox benachrichtigt, wenn sie Mitglied einer Approver-Gruppe sind.
+- Eigene Event-Namen lehnt Open WebUI ab (`event_name()` prüft gegen den Katalog). Benachrichtigt wird deshalb direkt über die Inbox.
+- Die Prüfansicht übernimmt die beantragten Zielgruppen unverändert. Anpassen geht nur über die API (`audience` im Freigabe-Aufruf).
+- Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool-Einreichungen gehen an alle Admins.
+- „Meine Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
+- Änderungen an geteilten Modellen und Skills sowie an installierten Tools sind nicht antragspflichtig.
