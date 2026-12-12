@@ -1,0 +1,57 @@
+# Integrationstests
+
+`tests/integration/run_integration.py` prüft die Function gegen echte Open-WebUI-Instanzen: zwei Replicas mit gemeinsamer PostgreSQL-Datenbank und Redis. Die Smoke-Tests (`tests/smoke_test.py`) bleiben für schnelle Prüfungen ohne Instanz.
+
+## Stand
+
+| Open WebUI | Umgebung | Ergebnis |
+|---|---|---|
+| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 58 von 58 Prüfungen bestanden (Function 0.8.0 und 0.9.0, 12.12.2026) |
+| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 58 von 58 Prüfungen bestanden (Function 0.8.0 und 0.9.0, 12.12.2026) |
+
+In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
+
+## Was geprüft wird
+
+- **Aufbau über die echte API:** Admin, fünf Personen, vier Gruppen mit Rechten, Standardrechte nach Policy, Function einspielen und aktivieren, Valves setzen.
+- **Beide Replicas:** Health als JSON mit Version und Code-Hash, Portal mit CSP-Nonce, `/api/me` auf B.
+- **Guard:** nativer Dialog auf B wird zum Antrag, Freigabe auf A, Owner und Lesezugriff der Wissensdatenbank, Approver legen nativ an.
+- **Gleichzeitigkeit:** 8 parallele Anträge über A und B gegen das Limit (Advisory Lock), gleiche Tool-ID von zwei Personen gleichzeitig (Unique-Index).
+- **Echte Core-Handler:** Tool über `create_new_tools` (Modul wird geladen), Skill über `create_new_skill`, Bestätigungspflicht.
+- **Modelle:** eigenes Modell anlegen, teilen, Kopie mit Versionen 1 und 2, Diff mit echten `ModelMeta`/`ModelParams`, Historien-Eintrag in Open WebUI, Änderung am Original wirkt nicht.
+- **Konnektoren:** echte Verbindung, Katalog ohne Schlüssel, Antrag, Freigabe, Prüfung mit `has_connection_access`.
+- **Phase 2:** Zuständigkeit Zielgruppe → Fachbereich über beide Replicas, Rezertifizierung entfernt den Grant aus der echten Verbindung, Wartung über die API.
+- **Mit `--db-url`:** unterbrochene Freigabe (Status direkt in der Datenbank gesetzt) wird abgeglichen, Retention löscht den Code eines alten Antrags.
+- **Betrieb:** Compliance-Check findet `workspace.tools` in einer Gruppe, Rate-Limit über Redis replica-übergreifend, deaktivierte Function: Guard blockiert weiter, Health-Warnung, API `404`.
+
+Nicht abgedeckt: Laden in die Oberfläche von Open WebUI selbst (Toast beim nativen Dialog), echte MCP-Server, Keycloak-Gruppensynchronisation.
+
+## Ausführen in der eigenen Umgebung (Podman)
+
+Die Tests legen Personen, Gruppen, Modelle und Verbindungen an und ändern Standardrechte. **Nur gegen eine Testumgebung laufen lassen.**
+
+```bash
+OWUI_IMAGE=registry.intern/open-webui:v0.14.0 \
+POSTGRES_IMAGE=registry.intern/postgres:16 REDIS_IMAGE=registry.intern/redis:7 \
+tests/integration/podman_env.sh up
+
+pip install httpx "psycopg[binary]"
+python tests/integration/run_integration.py \
+    --a http://127.0.0.1:18081 --b http://127.0.0.1:18082 \
+    --db-url postgresql://owui:owui@127.0.0.1:15432/owui
+
+tests/integration/podman_env.sh down
+```
+
+`podman_env.sh` startet einen Pod mit PostgreSQL, Redis und zwei Replicas aus demselben Image. Der erste Lauf legt den Admin `admin@example.org` an, das Passwort lässt sich mit `--admin-password` setzen. Mehrere Läufe hintereinander sind möglich, jeder Lauf benutzt eigene Namen.
+
+## Ausführen ohne Container
+
+`tests/integration/local_env.sh up` installiert Open WebUI per pip (Python 3.12), startet ein lokales PostgreSQL, Redis und zwei Replicas. So sind die Läufe oben entstanden. `OWUI_VERSION=0.13.0` wählt die Version.
+
+## Vor jedem Upgrade
+
+1. Neues Image in der Testumgebung starten (`podman_env.sh up` mit dem neuen `OWUI_IMAGE`).
+2. Integrationstest laufen lassen. Ein Fehlschlag zeigt, welche interne Schnittstelle sich geändert hat.
+3. `podman_env.sh logs a` und `logs b` auf Tracebacks prüfen.
+4. Erst dann die [Upgrade-Checkliste](kompatibilitaet.md#upgrade-checkliste) abschließen.

@@ -21,9 +21,13 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
 | GET | `/self-service/api/connectors` | angemeldete Nutzer:innen | Konnektor-Katalog mit Status je Person (ohne Zugangsdaten) |
 | PUT | `/self-service/api/connectors/meta` | Admins | Katalogangaben eines Konnektors speichern |
 | POST | `/self-service/api/requests` | angemeldete Nutzer:innen | Antrag stellen (`kind`: `knowledge`, `share`, `tool`, `skill`, `connector`) |
-| POST | `/self-service/api/requests/{id}/approve` | Approver (Wissensdatenbank, Freigabe), Admins (Tool, Skill), Konnektor je nach `connector_reviewers` | freigeben und ausführen |
+| POST | `/self-service/api/requests/{id}/approve` | Zuständige: zentrale oder Fachbereichs-Approver (Wissensdatenbank, Freigabe), Admins (Tool, Skill), Datenverantwortliche bzw. `connector_reviewers` (Konnektor) | freigeben und ausführen |
 | POST | `/self-service/api/requests/{id}/reject` | wie `approve` | ablehnen |
 | POST | `/self-service/api/requests/{id}/withdraw` | Antragsteller:in | offenen oder fehlgeschlagenen Antrag zurückziehen |
+| GET, PUT | `/self-service/api/admin/responsibilities` | Admins | Zuständigkeiten lesen bzw. eine setzen (ab 0.8) |
+| POST | `/self-service/api/admin/maintenance` | Admins | Wartung sofort: Abgleich, Drift, Konnektoren, Rezertifizierung, Policy, Retention (ab 0.8) |
+| GET | `/self-service/api/recert` | Datenverantwortliche, Admins | aktive Konnektor-Zugriffe über den Self-Service (ab 0.8) |
+| POST | `/self-service/api/recert/{id}/revoke` | Datenverantwortliche, Admins | Zugriff entziehen (ab 0.8) |
 | POST | `/api/v1/knowledge/create` | alle | Guard vor dem nativen Endpunkt, siehe [architektur.md](architektur.md#guard) |
 
 ## `GET /self-service/api/me`
@@ -214,6 +218,35 @@ Neueste zuerst, `per_page` höchstens 100. Listen enthalten nie Tool-Code oder S
 
 Ein Antrag wie oben, dazu `content` (Tool) bzw. `files` (Skill, `[{path, content, encoding?}]`). Nur für die antragstellende Person und für Personen, die die Antragsart entscheiden dürfen, sonst `404`.
 
+Bei Freigaben im Kopie-Modus (ab 0.8) zusätzlich:
+
+```json
+"release": {"published_id": "vertriebsassistent-freigabe", "exists": true, "version": 2,
+            "audience_now": [{"type": "group", "id": "…", "name": "Vertrieb"}],
+            "changes": [{"field": "Systemprompt", "before": "…", "after": "…"}]}
+```
+
+`changes` vergleicht die veröffentlichte Fassung mit dem Schnappschuss des Antrags je Feld (`Name`, `Basismodell`, `Systemprompt`, `Parameter …`, `meta.…`). Ist die Ziel-ID fremd belegt, steht der Grund in `release_error`.
+
+## `PUT /self-service/api/admin/responsibilities`
+
+```json
+{"scope_type": "group", "scope_id": "<Gruppen-ID>", "approver_group_id": "<Gruppen-ID>"}
+{"scope_type": "connector", "scope_id": "mcp:crm", "approver_group_id": ""}
+```
+
+Leere `approver_group_id` entfernt die Zuordnung (zentrale Regel). `404` für unbekannte Gruppen.
+
+## `GET /self-service/api/recert`
+
+```json
+{"items": [{"key": "mcp:crm", "name": "CRM", "grants": [
+  {"request_id": "…", "requester": {"id": "…", "name": "…", "email": "…"}, "personal": true, "audience": [],
+   "approved_at": 1765530000, "decided_by": {"id": "…", "name": "…", "email": "…"}}]}]}
+```
+
+`POST /self-service/api/recert/{id}/revoke` mit `{"comment": "…"}` entfernt die damals gesetzten Grants aus der Verbindung und setzt den Antrag auf `revoked`. `409`, wenn der Zugriff nicht mehr aktiv ist.
+
 ## `GET /self-service/api/health`
 
 Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`.
@@ -242,9 +275,9 @@ Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunk
 |---|---|
 | 400 | Pflichtfeld fehlt, ungültige Tool- oder Skill-ID, Code bzw. Skill nicht einreichbar, Anlage bei der Freigabe fehlgeschlagen (Antrag dann `failed`) |
 | 401 | nicht angemeldet oder Rolle nicht freigeschaltet |
-| 403 | keine Berechtigung für diese Antragsart, Bearer-Header fehlt, Vier-Augen-Prinzip, Antragsart oder Freigabetyp deaktiviert (auch bei der Freigabe), Approver erweitert Zielgruppen, Guard hat den nativen Aufruf abgefangen |
+| 403 | nicht zuständig für eine Zielgruppe oder den Konnektor (ab 0.8), keine Berechtigung für diese Antragsart, Bearer-Header fehlt, Vier-Augen-Prinzip, Antragsart oder Freigabetyp deaktiviert (auch bei der Freigabe), Approver erweitert Zielgruppen, Guard hat den nativen Aufruf abgefangen |
 | 404 | Antrag nicht gefunden, fremdes Modell/Skill (auch als Skill-Quelle), Function deaktiviert oder `portal_enabled` aus |
-| 409 | Prüfung zum Freigabezeitpunkt: Person gesperrt, nicht mehr Mitglied einer Zielgruppe, Zielgruppe gelöscht, Inhalt verändert, Skill verletzt die Regeln (Antrag bleibt offen); Konnektor bei der Freigabe nicht mehr vorhanden oder Config nicht persistent (Antrag dann `failed`), schon Zugriff, eigener Konnektor-Antrag offen, Antrag nicht mehr offen, Tool- oder Skill-ID vergeben oder schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
+| 409 | Ziel-ID der Modellkopie fremd belegt oder Schnappschuss verändert (ab 0.8); Prüfung zum Freigabezeitpunkt: Person gesperrt, nicht mehr Mitglied einer Zielgruppe, Zielgruppe gelöscht, Inhalt verändert, Skill verletzt die Regeln (Antrag bleibt offen); Konnektor bei der Freigabe nicht mehr vorhanden oder Config nicht persistent (Antrag dann `failed`), schon Zugriff, eigener Konnektor-Antrag offen, Antrag nicht mehr offen, Tool- oder Skill-ID vergeben oder schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
 | 413 | Tool-Code größer als `tool_max_kb`, Skill größer als `skill_max_kb` oder mit mehr als `skill_max_files` Dateien |
 | 422 | ungültige Eingabe, z. B. unbekannter Zielgruppen-Typ |
 | 429 | zu viele offene Anträge (inklusive fehlgeschlagener) oder Rate-Limit `rate_limit_per_minute` |

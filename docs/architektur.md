@@ -63,9 +63,22 @@ Auch hier schaltet `workspace.models` Oberfläche und Anlegen gleichzeitig frei 
 
 Gleichzeitig ist ein privates Modell weitgehend unkritisch: Es ist nur für die Person selbst sichtbar. Kritisch wird es erst beim Teilen. Dafür hat Open WebUI eigene Rechte (`sharing.models`, `sharing.public_models`). Sind sie aus, entfernt Open WebUI beim Anlegen und Importieren alle Freigaben (`filter_allowed_access_grants`), und beim Ändern lässt es nur das vollständige Entfernen zu (`validate_access_grants`).
 
-**Entscheidung:** Eigene Modelle bauen nur Mitglieder einer Autorengruppe (`workspace.models` an). Privates Anlegen bleibt nativ, das Teilen läuft über einen Freigabe-Antrag im Portal. Nach der Freigabe setzt die Function die Lesezugriffe über `AccessGrants.set_access_grants`. Bestehende Freigaben bleiben erhalten. Ein Eingriff in Core-Routen ist nicht nötig.
+**Entscheidung:** Eigene Modelle bauen nur Mitglieder einer Autorengruppe (`workspace.models` an). Privates Anlegen bleibt nativ, das Teilen läuft über einen Freigabe-Antrag im Portal. Ein Eingriff in Core-Routen ist nicht nötig.
 
-**Grenze:** Die Freigabe regelt die Sichtbarkeit, nicht den Inhalt. Owner können Systemprompt, Tools und Wissen eines geteilten Modells danach weiter ändern, und die Änderung wirkt sofort bei allen. Vertretbar ist das, weil man ein Modell bewusst auswählt und nur ausgewählte Personen Modelle bauen. Soll auch der Inhalt geprüft werden, lässt sich das Skill-Muster (geprüfte Fassung mit Admin als Owner) übertragen.
+### Versionierte Freigabe (ab 0.8, `share_mode = copy`)
+
+Geprüft und veröffentlicht wird ein Stand, nicht das Modell selbst:
+
+1. Beim Antrag speichert die Function einen Schnappschuss des Originals: Name, Basismodell, `params` (inklusive Systemprompt) und `meta` (Tools, Wissensdatenbanken, Filter, Fähigkeiten), dazu einen SHA-256.
+2. Die Prüfkarte zeigt die Unterschiede zwischen veröffentlichter Fassung und Schnappschuss je Feld, bei der ersten Veröffentlichung alle Felder.
+3. Die Freigabe schreibt genau diesen Schnappschuss in eine eigene Kopie mit der ID `<Original-ID>-freigabe`. Owner ist `publisher_user_id` (empfohlen: ein Service-Konto), sonst die freigebende Person. Die Zielgruppen bekommen Lesezugriff auf die Kopie.
+4. Jede weitere Freigabe aktualisiert dieselbe Kopie (`Models.update_model_by_id`). Die ID bleibt, Chats und Favoriten funktionieren weiter. Open WebUI legt dabei einen Historien-Eintrag mit „Self-Service: Version n, Antrag …“ an; ein Rollback geht über die Modell-Historie von Open WebUI.
+
+Das Original bleibt privat. Owner arbeiten daran weiter, ohne dass Änderungen wirken. Ändert jemand die Kopie außerhalb des Self-Service (z. B. ein Admin im Workspace), greift die Drift-Erkennung.
+
+### Freigabe des Originals (`share_mode = grant`, bis 0.7 Standard)
+
+Die Function setzt die Lesezugriffe direkt auf dem Original (`AccessGrants.grant_access`). Ändert der Owner danach etwas, entzieht die Drift-Erkennung die Freigabe (`share_drift_action = revoke`) oder meldet es (`notify`). Gilt weiter für Skills, wenn `share_types` sie enthält.
 
 ## Skills: Einreichung mit Admin-Prüfung
 
@@ -124,6 +137,28 @@ LiteLLM ist bewusst nicht angebunden. Ob ein Konnektor über LiteLLM läuft, tra
 
 **Restrisiko.** Open WebUI speichert die Verbindungsliste als Ganzes. Speichert eine Admin-Person in den Einstellungen im selben Moment eine ältere Ansicht der Liste, überschreibt sie die Freigabe. Das Fenster ist klein, weil die Function direkt vor dem Schreiben neu liest. Abhilfe ist erneutes Freigeben, der Audit-Log zeigt die Freigabe.
 
+## Zuständigkeiten (ab 0.8)
+
+Ohne weitere Angaben entscheiden die zentralen Approver (`approver_group_ids`) über Wissensdatenbanken und Freigaben und Admins über Konnektoren. Im Reiter „Betrieb“ lassen sich Zuständigkeiten festlegen, gespeichert in `selfservice_responsibility`:
+
+| Zuordnung | Wirkung |
+|---|---|
+| Zielgruppe → Approver-Gruppe | Anträge, die diese Gruppe als Zielgruppe nennen, entscheidet die Approver-Gruppe des Fachbereichs. Zentrale Approver dürfen diese Zielgruppe nicht mehr freigeben. |
+| Konnektor → Gruppe der Datenverantwortlichen | Zugriffsanträge auf diesen Konnektor entscheiden die Datenverantwortlichen. Sie sehen die aktiven Zugriffe im Reiter „Rezertifizierung“ und können sie entziehen. |
+
+Regeln:
+
+- Ein Antrag mit mehreren Zielgruppen kann mehrere Zuständige haben. Freigeben darf jede Person nur die Zielgruppen, für die sie zuständig ist; die übrigen wählt sie in der Prüfkarte ab. Für die abgewählten Gruppen braucht es einen neuen Antrag.
+- Admins (mit `admins_can_approve`) dürfen alles freigeben.
+- Tools und Skills entscheiden weiter ausschließlich Admins.
+- Die Inbox-Nachricht zu einem neuen Antrag geht an die Zuständigen der Zielgruppen bzw. des Konnektors.
+
+## Rezertifizierung von Konnektor-Zugriffen (ab 0.8)
+
+Datenverantwortliche sehen je Konnektor die aktiven Zugriffe, die über den Self-Service freigegeben wurden. „Entziehen“ entfernt genau die damals gesetzten Grants aus der Verbindung (neu lesen, nur diese Einträge ändern, Audit-Zeile `connector_write` mit alten Grants und Listen-Hash) und setzt den Antrag auf `revoked`. Mit `recertify_days` erinnert die Function die Datenverantwortlichen in diesem Abstand per Inbox.
+
+Hat ein Admin dieselbe Person oder Gruppe zusätzlich von Hand eingetragen, lässt sich das nicht unterscheiden: Der Eintrag wird ebenfalls entfernt.
+
 ## Komponenten
 
 ```mermaid
@@ -147,6 +182,8 @@ flowchart LR
     BG[Hintergrund-Task je Replica<br/>Abgleich, Drift, Policy] --> T
     API --> H[/self-service/api/health/]
 ```
+
+Im Quellcode (ab 0.9) liegen die Teile in eigenen Modulen: Portal und JSON-API unter `src/wss/web/`, der Guard in `web/guard.py`, die Prüfung unter `analysis/`, die Fachlogik je Antragsart unter `kinds/`, der Hintergrund-Task und Health unter `ops/`. Eingespielt wird daraus eine gebaute Datei, siehe [entwicklung.md](entwicklung.md).
 
 ## Ablauf (am Beispiel Tool)
 
@@ -188,7 +225,7 @@ stateDiagram-v2
     failed --> approving: erneute Freigabe
     failed --> rejected: Ablehnung
     failed --> withdrawn: Zurückziehen
-    approved --> revoked: Objekt geändert / Grant extern entfernt
+    approved --> revoked: Objekt geändert / Grant extern entfernt / Rezertifizierung
 ```
 
 Jeder Übergang ist ein `UPDATE … WHERE status IN (…) RETURNING`. Nur ein Aufruf gewinnt. Ein zweiter Klick auf „freigeben“, auch auf einer anderen Replica, erhält `409`. Ein Fehler bei der Freigabe (z. B. Tool lädt nicht, Owner hat gewechselt) setzt den Antrag auf `failed`, die Ursache steht in der Antwort und im Log.
@@ -226,11 +263,17 @@ Tabelle `selfservice_connector_meta` (ab 0.6.0) für die Katalogangaben:
 | `data` | JSON | `route` (`direct`, `litellm`, `other`), `owner`, `data_class`, `notes`, `requestable`, `hidden` |
 | `updated_by`, `updated_at` | Text, BigInteger | letzte Änderung |
 
-Tabelle `selfservice_state` (ab 0.7.0): Schlüssel-Wert-Speicher, damit nur eine Replica eine Meldung verschickt (z. B. `policy` mit dem Fingerabdruck der letzten Abweichungen).
+Tabelle `selfservice_state` (ab 0.7.0): Schlüssel-Wert-Speicher, damit nur eine Replica eine Meldung verschickt (z. B. `policy` mit dem Fingerabdruck der letzten Abweichungen, `recert:<Konnektor>` mit dem Zeitpunkt der letzten Erinnerung).
+
+Tabelle `selfservice_responsibility` (ab 0.8.0): `scope_type` (`group` oder `connector`), `scope_id` (Gruppen-ID bzw. Katalog-Schlüssel), `approver_group_id`, `updated_by`, `updated_at`. Primärschlüssel `scope_type` + `scope_id`.
+
+Alle Tabellen und Indizes stehen auch als SQL in `sql/postgresql/schema.sql` (mit `auto_migrate` aus spielt man es vorab ein).
 
 Partielle Unique-Indizes (ab 0.7.0) auf offene Anträge (`pending`, `failed`, `approving`): `uq_wss_open_target` auf Art, Zieltyp und Ziel-ID für Tools, Skills und Freigaben, `uq_wss_open_connector` auf Konnektor und Person.
 
 `payload` ab 0.7.0 zusätzlich: Tool und Skill `sha256` (Hash des eingereichten Inhalts). Freigabe `granted` (die gesetzten Grants), `baseline` (Fingerabdruck des Objekts bei Freigabe), ggf. `drift`. Konnektor `granted`, ggf. `missing`.
+
+Ab 0.8.0: Freigabe im Kopie-Modus `mode = copy`, `published_id`, `snapshot`, `snapshot_sha256`, `version`. Konnektor ggf. `recert` (Entzug bei der Rezertifizierung). Nach Ablauf von `retention_days` bleiben nur Hashes, Zählungen, Grants und Entscheidung, dazu `purged_at`; die Begründung wird geleert.
 
 ## Vorbild Prune (Classic298)
 
@@ -262,9 +305,10 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 
 - Eigene Event-Namen lehnt Open WebUI ab (`event_name()` prüft gegen den Katalog). Benachrichtigt wird deshalb direkt über die Inbox.
 - In der Prüfansicht lassen sich Zielgruppen nur abwählen. Erweitern geht nur für Admins über die API (`audience` im Freigabe-Aufruf).
+- Offene Anträge für „Zu prüfen“ werden je Person nach Zuständigkeit gefiltert (bis 2000 offene Anträge, darüber werden ältere nicht mehr angezeigt).
 - Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool- und Skill-Einreichungen gehen an alle Admins.
 - „Eigene Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
-- Änderungen an geteilten Modellen erkennt die Drift-Erkennung und entzieht die Freigabe. Eine versionierte Kopie wie bei Skills folgt in Phase 2. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
+- Änderungen an geteilten Modellen wirken im Kopie-Modus erst nach einer neuen Freigabe. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
 - Konnektoren: Zugriff entziehen geht nur nativ in den Admin-Einstellungen. Eine Anfrage nach einem neuen Konnektor ist noch keine Antragsart.
 - Konnektoren: Für Konnektoren mit eigener OAuth-Anmeldung regelt die Freigabe nur, wer den Konnektor sehen darf. Die Anmeldung beim Dienst selbst bleibt persönlich.
 - Admins können veröffentlichte Skills und Tools nativ bearbeiten. Das umgeht die Prüfung bewusst und ist nur über das Rollenkonzept abgesichert.

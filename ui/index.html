@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Self-Service</title>
+<link rel="stylesheet" href="style.css"></head><body><main>
+<p><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
+<h1>Self-Service</h1>
+<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle, Tool- und Skill-Einreichungen sowie Zugriff auf Konnektoren. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
+<nav id="tabs"></nav>
+<div id="msg"></div>
+
+<section data-tab="knowledge" hidden><h2>Neue Wissensdatenbank beantragen</h2>
+<p class="muted small">Nach der Freigabe wird die Wissensdatenbank angelegt. Sie werden Eigent&uuml;mer:in und k&ouml;nnen Dokumente hochladen.</p>
+<form id="f-knowledge">
+<label for="kb-name">Name *</label><input id="kb-name" type="text" maxlength="120" required>
+<label for="kb-desc">Beschreibung (wof&uuml;r wird die Wissensdatenbank im Chat genutzt?)</label><textarea id="kb-desc" maxlength="2000"></textarea>
+<label for="kb-just">Begr&uuml;ndung / Zweck *</label><textarea id="kb-just" maxlength="2000" required></textarea>
+<label>Lesezugriff f&uuml;r Gruppen / Teams</label><div class="groups" data-aud="knowledge"></div>
+<p><button type="submit">Antrag einreichen</button></p></form></section>
+
+<section data-tab="share" hidden><h2 id="sh-title">Modell freigeben</h2>
+<p class="muted small" id="sh-intro">Eigene Modelle sind zun&auml;chst nur f&uuml;r Sie sichtbar. Hier beantragen Sie, dass Gruppen oder Teams sie lesen und nutzen d&uuml;rfen.</p>
+<form id="f-share">
+<label for="sh-item">Objekt *</label><select id="sh-item" required></select>
+<div id="sh-current" class="muted small"></div>
+<label>Freigeben f&uuml;r *</label><div class="groups" data-aud="share"></div>
+<label for="sh-just">Begr&uuml;ndung *</label><textarea id="sh-just" maxlength="2000" required></textarea>
+<p><button type="submit">Freigabe beantragen</button></p></form></section>
+
+<section data-tab="tool" hidden><h2>Tool einreichen</h2>
+<p class="muted small">Tools sind Python-Code, der auf dem Server l&auml;uft. Ein Admin pr&uuml;ft den Code und installiert das Tool. Sie erhalten danach Lesezugriff, &Auml;nderungen laufen &uuml;ber eine neue Einreichung.</p>
+<form id="f-tool">
+<div class="row"><div><label for="tl-id">Tool-ID *</label><input id="tl-id" type="text" maxlength="64" placeholder="z. B. wetter_abfrage" required></div>
+<div><label for="tl-name">Name *</label><input id="tl-name" type="text" maxlength="120" required></div></div>
+<label for="tl-desc">Beschreibung</label><textarea id="tl-desc" maxlength="2000"></textarea>
+<label for="tl-just">Begr&uuml;ndung / Einsatzzweck *</label><textarea id="tl-just" maxlength="2000" required></textarea>
+<label>Lesezugriff f&uuml;r Gruppen / Teams</label><div class="groups" data-aud="tool"></div>
+<label for="tl-code">Code *</label><textarea id="tl-code" class="code" spellcheck="false" required></textarea>
+<div id="tl-analysis" class="small"></div>
+<p><button type="button" class="sec" id="tl-check">Code pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>
+
+<section data-tab="skill" hidden><h2>Skill einreichen</h2>
+<p class="muted small">Skills werden in Chats automatisch angeboten und k&ouml;nnen das Modell anleiten, Skripte oder Befehle auszuf&uuml;hren. Ein Admin pr&uuml;ft den Inhalt und ver&ouml;ffentlicht den Skill. Sie erhalten danach Lesezugriff, &Auml;nderungen laufen &uuml;ber eine neue Einreichung.</p>
+<form id="f-skill">
+<label>Quelle</label>
+<div class="groups"><label><input type="radio" name="sk-src" value="own" id="sk-src-own"> eigener Skill</label>
+<label><input type="radio" name="sk-src" value="paste" id="sk-src-paste" checked> SKILL.md einf&uuml;gen</label></div>
+<div id="sk-own-box" hidden><label for="sk-source">Eigener Skill *</label><select id="sk-source"></select></div>
+<div class="row"><div><label for="sk-id">Skill-ID der Ver&ouml;ffentlichung *</label><input id="sk-id" type="text" maxlength="64" placeholder="z. B. angebotsvorlage" required></div>
+<div><label for="sk-name">Name *</label><input id="sk-name" type="text" maxlength="120" required></div></div>
+<label for="sk-desc">Beschreibung (leer = aus dem Frontmatter)</label><textarea id="sk-desc" maxlength="2000"></textarea>
+<label for="sk-just">Begr&uuml;ndung / Einsatzzweck *</label><textarea id="sk-just" maxlength="2000" required></textarea>
+<label>Lesezugriff f&uuml;r Gruppen / Teams</label><div class="groups" data-aud="skill"></div>
+<div id="sk-paste-box"><label for="sk-content">SKILL.md *</label><textarea id="sk-content" class="code" spellcheck="false" placeholder="---&#10;name: angebotsvorlage&#10;description: ...&#10;---&#10;# Angebotsvorlage"></textarea></div>
+<div id="sk-analysis" class="small"></div>
+<p><button type="button" class="sec" id="sk-check">Inhalt pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>
+
+<section data-tab="connectors" hidden><h2>Konnektoren</h2>
+<p class="muted small">Alle in Open WebUI angebundenen Tool-Server (MCP und OpenAPI): wie man sich anmeldet, wer Zugriff hat und in welchen Modellen sie hinterlegt sind. Zugangsdaten werden nicht angezeigt.</p>
+<div class="toolbar"><input type="text" id="cn-q" placeholder="Suchen (Name, Beschreibung, Modell)">
+<label><input type="checkbox" id="cn-mine"> nur nutzbare</label><label><input type="checkbox" id="cn-models"> nur in Modellen hinterlegte</label></div>
+<div id="cn-list" class="muted">l&auml;dt&hellip;</div></section>
+
+<section data-tab="mine" hidden><h2>Meine Antr&auml;ge</h2><div id="mine" class="muted">l&auml;dt&hellip;</div></section>
+<section data-tab="review" hidden><h2>Zu pr&uuml;fen</h2><div id="pending" class="muted">l&auml;dt&hellip;</div></section>
+<section data-tab="recert" hidden><h2>Rezertifizierung</h2>
+<p class="muted small">Zugriffe auf Konnektoren, die &uuml;ber den Self-Service freigegeben wurden. Pr&uuml;fen Sie, ob sie noch n&ouml;tig sind, und entziehen Sie nicht mehr ben&ouml;tigte.</p>
+<div id="rc-box" class="muted">l&auml;dt&hellip;</div></section>
+<section data-tab="status" hidden><h2>Betrieb</h2>
+<p class="muted small">Zustand dieser Replica und Abgleich der Open-WebUI-Rechte mit der Policy des Self-Service. Der Health-Endpunkt f&uuml;r Load Balancer und Monitoring liegt unter <code id="st-health"></code>.</p>
+<div id="st-box" class="muted">l&auml;dt&hellip;</div>
+<h2>Zust&auml;ndigkeiten</h2>
+<p class="muted small">Ohne Eintrag entscheiden die zentralen Approver (Zielgruppen) bzw. die Standardregel (Konnektoren). Mit Eintrag entscheidet nur die gew&auml;hlte Gruppe, dazu Admins.</p>
+<div id="rs-box" class="muted">l&auml;dt&hellip;</div></section>
+</main><script src="app.js"></script></body></html>

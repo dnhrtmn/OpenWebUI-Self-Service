@@ -46,6 +46,35 @@ Health-Endpunkt, Readiness und Podman-Healthcheck: siehe [sicherheit.md](sicherh
 - `author_group_ids` setzen, sonst meldet der Compliance-Check jede Gruppe mit `workspace.models` oder `workspace.skills`.
 - Healthcheck nach [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness) einrichten.
 
+### Update auf 0.8.0
+
+- **Modelle teilen ändert sich:** `share_mode` ist jetzt `copy`. Neue Freigaben veröffentlichen eine Kopie `<ID>-freigabe`, das Original bleibt privat. Bestehende Freigaben des Originals bleiben, wie sie sind (mit Drift-Erkennung). Wer erst später umstellen will, setzt vor dem Update `share_mode = grant`.
+- **Service-Konto:** Für `publisher_user_id` ein Konto anlegen (z. B. `self-service@…`, Rolle `user`), dessen ID eintragen. Leer = die freigebende Person wird Owner der Kopie.
+- Beim ersten Start legt die Function die Tabelle `selfservice_responsibility` an. Mit `auto_migrate` aus vorher `sql/postgresql/schema.sql` einspielen.
+- Zuständigkeiten, `retention_days` und `recertify_days` sind aus, bis sie gesetzt werden.
+
+### Update auf 0.9.0
+
+Reiner Umbau des Quellcodes, kein geändertes Verhalten, keine neuen Tabellen oder Valves. Eingespielt wird wie bisher `functions/workspace_self_service.py`. Die Datei ist jetzt gebaut (aus `src/wss/` und `ui/`, siehe [entwicklung.md](entwicklung.md)), deshalb ändert sich `code_sha256`.
+
+## Migrationen ohne DDL zur Laufzeit
+
+Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:
+
+1. `sql/postgresql/schema.sql` mit einem Datenbankkonto einspielen, das DDL darf. Das Skript ist idempotent, bei gesetztem `DATABASE_SCHEMA` vorher `SET search_path TO <schema>;`.
+2. Valve `auto_migrate` ausschalten und alle Replicas neu starten.
+3. Die Function prüft beim Start nur noch Tabellen, Spalten und Indizes. Fehlt etwas, meldet Health `schema_missing` (HTTP 503), die Function bleibt inaktiv.
+
+Bei jedem Update der Function das Skript aus der neuen Version erneut einspielen, bevor die neue Version startet.
+
+## Wartung
+
+Jede Replica führt die Wartung selbst aus (alle 10 Minuten Abgleich, stündlich der Rest). Sofort ausführen: Reiter „Betrieb“ → „Wartung jetzt ausführen“ oder `POST /self-service/api/admin/maintenance`. Die Antwort zählt, was passiert ist:
+
+```json
+{"reconciled": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0, "purged": 12}
+```
+
 ## Upgrades von Open WebUI
 
 Der Guard überdeckt eine Core-Route, und die Function nutzt interne Schnittstellen. Vor jedem Upgrade die [Upgrade-Checkliste](kompatibilitaet.md#upgrade-checkliste) abarbeiten. Nach dem Start der neuen Version im Log nach dieser Warnung suchen:
@@ -80,6 +109,9 @@ AUDIT {"component": "workspace_self_service", "action": "approved", "kind": "too
 | `revoked_drift` | Freigabe nach Änderung des Objekts entzogen (`revoked` = entzogene Grants) |
 | `drift_notified` | Änderung gemeldet (`share_drift_action = notify`) |
 | `revoked_externally` | Konnektor-Grant nicht mehr in den Verbindungen (`missing`) |
+| `revoked_recert` | Zugriff bei der Rezertifizierung entzogen (`comment`) |
+| `responsibility` | Admin hat eine Zuständigkeit gesetzt oder entfernt |
+| `purged` | Inhalte nach `retention_days` gelöscht (`count`) |
 
 Ab 0.7 enthält jede Zeile `sha256` (Tool-Code bzw. Skill-Dateien, sonst `null`). Bei `approved` mit geänderter Zielgruppe steht die beantragte Fassung in `audience_requested`.
 
@@ -130,6 +162,8 @@ Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 
 ## Fehlersuche
 
+Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<string>", line 1563, in _do_share`). `python tools/build.py --where 1563` nennt Quelldatei und Zeile unter `src/wss/`, siehe [entwicklung.md](entwicklung.md#fehlersuche-vom-traceback-zur-quelle).
+
 | Symptom | Ursache | Lösung |
 |---|---|---|
 | Portal zeigt die normale Open-WebUI-Oberfläche oder „Seite nicht gefunden“ | Routen auf dieser Replica noch nicht eingehängt | Log auf `bereit unter` prüfen, Replica neu starten |
@@ -166,6 +200,11 @@ Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 | Konnektor-Zugriff steht auf „entzogen“ | Grant in den Verbindungen entfernt oder überschrieben | absichtlich: nichts tun; versehentlich: neu beantragen |
 | Portalseite bleibt leer, Konsole meldet CSP-Verstoß | Open WebUI setzt per `CONTENT_SECURITY_POLICY` eine eigene CSP, die Inline-Skripte verbietet | CSP für das Portal lockern oder Variable entfernen |
 | `429 Zu viele Aufrufe` | Rate-Limit `rate_limit_per_minute` erreicht | eine Minute warten oder Valve erhöhen |
+| Freigabe endet mit `403` „anderer Fachbereich“ | Zielgruppe ist einem Fachbereich zugeordnet | Fachbereich gibt frei, oder Zielgruppe abwählen |
+| Approver sieht einen Antrag nicht | Zielgruppen gehören einem Fachbereich | gewollt; Zuständigkeiten im Reiter „Betrieb“ prüfen |
+| Modell-Antrag endet mit `409` „von einem anderen Modell belegt“ | ID `<ID>-freigabe` existiert und gehört nicht zum Original | fremdes Modell umbenennen oder löschen |
+| Kopie zeigt den alten Stand | Änderungen am Original wirken erst mit einem neuen Antrag | neuen Freigabe-Antrag stellen |
+| Health meldet `schema_missing` | `auto_migrate` aus und `sql/postgresql/schema.sql` nicht (vollständig) eingespielt | Skript einspielen, Replicas neu starten |
 | Owner kann die Zielgruppe nicht ändern | gewollt: ohne Sharing-Recht nur vollständiges Entfernen möglich | neuen Antrag stellen oder Admin ändert die Freigabe |
 
 ## Rückbau
@@ -174,5 +213,5 @@ Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 2. Function deaktivieren. Die API antwortet ab sofort `404`.
 3. Healthcheck auf `/self-service/api/health` aus Load Balancer und Quadlet entfernen.
 4. Function löschen und alle Replicas neu starten, damit die Routen verschwinden.
-5. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`, `DROP TABLE selfservice_connector_meta;` und `DROP TABLE selfservice_state;`.
+5. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`, `DROP TABLE selfservice_connector_meta;`, `DROP TABLE selfservice_state;` und `DROP TABLE selfservice_responsibility;`. Veröffentlichte Modellkopien (`…-freigabe`) bleiben als normale Modelle bestehen.
 6. Angelegte Wissensdatenbanken, gesetzte Freigaben, installierte Tools, veröffentlichte Skills und Konnektor-Zugriffe bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.

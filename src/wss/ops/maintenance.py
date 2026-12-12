@@ -1,0 +1,56 @@
+"""Hintergrund-Task je Replica.
+
+Abgleich hängender Freigaben alle MAINT_INTERVAL Sekunden, stündlich zusätzlich Drift,
+Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check und Aufbewahrung."""
+
+import asyncio
+import time
+
+from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, _STATE, log, _now
+from ..settings import _kind_enabled, _settings
+from ..recert import _recert_remind
+from .recovery import _reconcile
+from .drift import _check_connector_grants, _sweep_share_drift
+from .policy import _policy_check
+from .retention import _purge
+
+
+async def _maintenance_once(v: dict, hourly: bool) -> dict:
+    out = {"reconciled": await _reconcile(v)}
+    if hourly:
+        out["drift"] = await _sweep_share_drift(v)
+        if _kind_enabled("connector", v):
+            out["connector_missing"] = await _check_connector_grants(v)
+            out["recert_reminders"] = await _recert_remind(v)
+        if v.get("policy_check", True):
+            out["policy_violations"] = len((await _policy_check(v))["violations"])
+        out["purged"] = await _purge(v)
+    _STATE["maintenance"] = {"at": _now(), **out}
+    return out
+
+
+async def _maintenance_loop() -> None:
+    await asyncio.sleep(MAINT_START_DELAY)
+    last_hourly = 0.0
+    while True:
+        try:
+            v, active = await _settings()
+            if active:
+                hourly = time.monotonic() - last_hourly >= MAINT_HOURLY
+                await _maintenance_once(v, hourly)
+                if hourly:
+                    last_hourly = time.monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("self-service: Wartung fehlgeschlagen: %s", e)
+        await asyncio.sleep(MAINT_INTERVAL)
+
+
+def _start_maintenance(app) -> None:
+    # Der Task hängt an app.state, damit ein Code-Update (neues Modul) den alten Task beendet.
+    old = getattr(app.state, "_wss_maintenance", None)
+    if old is not None and not old.done():
+        old.cancel()
+    if MAINTENANCE_ENABLED:
+        app.state._wss_maintenance = asyncio.create_task(_maintenance_loop())

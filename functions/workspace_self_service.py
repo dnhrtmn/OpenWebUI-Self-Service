@@ -1,12 +1,16 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 0.7.0
+version: 0.9.0
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
 # ---------------------------------------------------------------------------
+# Diese Datei wird gebaut. Quellen: src/wss/ und ui/ im Repository OpenWebUI-Self-Service,
+# Build: python tools/build.py. Bitte dort ändern, nicht hier (docs/entwicklung.md).
+# Eine Bundle-Zeile aus einem Traceback ordnet python tools/build.py --where <zeile> zu.
+#
 # Antragsarten
 #   knowledge  Neue Wissensdatenbank. Anlage nach Freigabe, Owner = Antragsteller:in.
 #              Guard auf POST /api/v1/knowledge/create.
@@ -29,43 +33,47 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 # Freigabezeitpunkt, atomare Anträge, Grants einzeln, Recovery, Drift-Erkennung für
 # geteilte Modelle und Konnektoren, Compliance-Check der Open-WebUI-Rechte.
 #
-# Aufbau
-#   1. Persistenz (Tabelle kb_selfservice_request, Name aus Kompatibilität)
-#   2. Einstellungen, Rollen, Hilfsfunktionen
-#   3. Statische Prüfung von Tools und Skills (ohne Ausführung)
-#   4. Benachrichtigung über die Open-WebUI-Inbox
-#   5. Fachlogik je Antragsart
-#   6. Routen (Seite, JSON-API, Guard)
-#   7. Event-Function
+# Ab 0.8 (Phase 2): versionierte Modellfreigaben (veröffentlichte Kopie), Zuständigkeiten
+# je Zielgruppe und Konnektor, Rezertifizierung von Konnektor-Zugriffen, Aufbewahrungsfristen,
+# trennbare Datenbankmigrationen (sql/).
 #
-# Gegen den Quellcode von Open WebUI v0.13.0 und v0.14.0 geprüft, nicht gegen
-# eine laufende Instanz. Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
+# Aufbau (src/wss/, Reihenfolge im Bundle)
+#   core.py         Konstanten, Labels, Zustand je Replica
+#   db.py           Tabellen, Migration, atomare Zustandswechsel
+#   settings.py     Valves, Präfix, Antragsarten an/aus
+#   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
+#   security.py     Bearer-Pflicht, Audit, Hashes, Rate-Limit
+#   items.py        eigene Modelle und Skills
+#   connectors.py   Konnektoren und Katalog
+#   analysis/       statische Prüfung von Tools und Skills (ohne Ausführung)
+#   notify.py       Open-WebUI-Inbox
+#   submit.py       Anträge anlegen
+#   fingerprint.py  Fingerabdruck für die Drift-Erkennung
+#   kinds/          Fachlogik je Antragsart
+#   approval.py     Freigeben und Ablehnen
+#   recert.py       Rezertifizierung von Konnektor-Zugriffen
+#   ops/            Recovery, Drift, Compliance, Aufbewahrung, Hintergrund-Task, Health
+#   web/            Seite, JSON-API, Guard, Einhängen der Routen
+#   event.py        Event-Function
+#   ui/             Portal-Seite (index.html, style.css, app.js)
+#
+# Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
+# Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
 # ---------------------------------------------------------------------------
 
-import ast
-import asyncio
-import hashlib
-import json
+
+# ===========================================================================
+# src/wss/core.py
+# ===========================================================================
+# Gemeinsame Konstanten, Labels und der Zustand je Replica.
+#
+# _STATE und _RATE gelten je Replica und Prozess. Was über Replicas hinweg gelten muss, liegt in
+# der Datenbank (db.py) oder in Redis (security._rate_limit).
+
 import logging
 import re
 import time
-import uuid
-from typing import Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import JSON, BigInteger, Column, Index, MetaData, Table, Text, and_, func, insert, or_, select, text, update
-from sqlalchemy.exc import IntegrityError
-
-from open_webui.env import DATABASE_SCHEMA
-from open_webui.events import EVENTS, publish_event
-from open_webui.internal.db import get_async_db_context
-from open_webui.models.functions import Functions
-from open_webui.models.groups import Groups
-from open_webui.models.knowledge import KnowledgeForm, Knowledges
-from open_webui.models.users import Users
-from open_webui.utils.auth import bearer_security, get_current_user, get_verified_user
 
 try:  # Teams gibt es erst ab Open WebUI 0.14 (Access-Grant-Principal "team")
     from open_webui.models.teams import Teams
@@ -80,9 +88,13 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "0.7.0"
+VERSION = "0.9.0"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
+FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
+RELEASE_SUFFIX = "-freigabe"  # ID der veröffentlichten Modellkopie: <Original-ID>-freigabe
+PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "granted", "baseline", "baseline_at",
+              "baseline_source", "drift", "missing", "personal", "type", "source_skill_id", "source_version_id", "recert")
 RECOVERY_AFTER = 600  # Sekunden in "approving", danach gilt eine Freigabe als unterbrochen
 MAINT_INTERVAL = 600  # Abgleich hängender Freigaben
 MAINT_HOURLY = 3600  # Drift-Erkennung und Compliance-Check
@@ -109,13 +121,45 @@ TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 
 _STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": {}, "table_ready": False,
                 "valves_error": None, "prefix_error": None, "core_handler": None, "code_sha256": None,
-                "names": {}, "policy": None, "unique_indexes": None}
+                "names": {}, "policy": None, "unique_indexes": None, "schema_error": None, "resp": {},
+                "maintenance": None}
 _RATE: dict = {}  # Rate-Limit ohne Redis: {(bucket, user, minute): count} je Replica
 _FALLBACK_ID = re.sub(r"^function_(.+?)(_[0-9a-f]{32})?$", r"\1", __name__)
 
+
+def _csv(value: str) -> list[str]:
+    return [x.strip() for x in (value or "").split(",") if x.strip()]
+
+
+def _now() -> int:
+    return int(time.time())
+
+
 # ===========================================================================
-# 1. Persistenz
+# src/wss/db.py
 # ===========================================================================
+# Persistenz: Tabellen, Migration und atomare Zustandswechsel.
+#
+# Die Antragstabelle heißt aus Kompatibilität kb_selfservice_request. Ab 0.7 sichern partielle
+# Unique-Indizes die Eindeutigkeit offener Anträge über Replicas ab, Statuswechsel laufen als
+# Compare-and-Swap (_transition). sql/generate_schema.py erzeugt aus diesen Tabellen das SQL-Skript
+# für Umgebungen ohne DDL-Rechte (auto_migrate aus).
+
+import asyncio
+from typing import Optional
+
+from fastapi import HTTPException
+from sqlalchemy import (
+    JSON, BigInteger, Column, Index, MetaData, Table, Text, and_, func, insert, select, text, update,
+)
+from sqlalchemy.exc import IntegrityError
+
+from open_webui.env import DATABASE_SCHEMA
+from open_webui.internal.db import get_async_db_context
+
+# from .core import LIMIT_STATES, _STATE, log, _now
+
+
 _META = MetaData(schema=DATABASE_SCHEMA)  # eigenes MetaData: nicht in Open WebUIs Alembic-Base
 T = Table(
     "kb_selfservice_request",  # Name seit 0.1 unverändert (bestehende Installationen)
@@ -163,6 +207,18 @@ T_STATE = Table(
     Column("updated_at", BigInteger, nullable=True),
 )
 
+# Ab 0.8: Zuständigkeiten. Zielgruppe -> Approver-Gruppe des Fachbereichs (S15),
+# Konnektor -> Gruppe der Datenverantwortlichen (K5). Ohne Eintrag gilt die zentrale Regel.
+T_RESP = Table(
+    "selfservice_responsibility",
+    _META,
+    Column("scope_type", Text, primary_key=True),  # group | connector
+    Column("scope_id", Text, primary_key=True),  # Gruppen-ID bzw. Katalog-Schlüssel
+    Column("approver_group_id", Text, nullable=False),
+    Column("updated_by", Text, nullable=True),
+    Column("updated_at", BigInteger, nullable=True),
+)
+
 # Katalogangaben zu Konnektoren (ab 0.6.0). Bewusst nicht in tool_server.connections,
 # damit die Function die Verbindungsdaten nur für Freigaben anfasst.
 T_CONN = Table(
@@ -175,13 +231,28 @@ T_CONN = Table(
 )
 
 
-async def _ensure_table() -> None:
+async def _ensure_table(auto_migrate: bool = True) -> None:
     if _STATE["table_ready"]:
         return
     from open_webui.internal.db import engine  # sync engine, nur für DDL
     from sqlalchemy import inspect, text
 
+    def _verify():
+        # auto_migrate aus (Phase 2): keine DDL zur Laufzeit, nur prüfen, ob sql/ eingespielt ist.
+        insp = inspect(engine)
+        tables = set(insp.get_table_names(schema=DATABASE_SCHEMA))
+        missing = [t.name for t in _META.sorted_tables if t.name not in tables]
+        if not missing:
+            cols = {c["name"] for c in insp.get_columns(T.name, schema=DATABASE_SCHEMA)}
+            missing = [f"{T.name}.{c}" for c in _ADDED_COLUMNS if c not in cols]
+        idx = {i["name"] for i in insp.get_indexes(T.name, schema=DATABASE_SCHEMA)} if T.name in tables else set()
+        _STATE["unique_indexes"] = all(i.name in idx for i in UNIQUE_INDEXES)
+        _STATE["schema_error"] = f"fehlt: {', '.join(missing)}" if missing else None
+        if missing:
+            log.error("self-service: Datenbankschema unvollständig (auto_migrate aus), %s – sql/ einspielen", _STATE["schema_error"])
+
     def _create():
+        _STATE["schema_error"] = None
         try:
             _META.create_all(engine, checkfirst=True)
         except Exception as e:  # zwei Replicas starten gleichzeitig
@@ -219,8 +290,8 @@ async def _ensure_table() -> None:
                 log.warning("self-service: Index %s nicht angelegt (Duplikate offener Anträge?): %s", idx.name, e)
         _STATE["unique_indexes"] = ok
 
-    await asyncio.to_thread(_create)
-    _STATE["table_ready"] = True
+    await asyncio.to_thread(_create if auto_migrate else _verify)
+    _STATE["table_ready"] = _STATE["schema_error"] is None
 
 
 def _row(r) -> Optional[dict]:
@@ -276,6 +347,27 @@ async def _insert_checked(values: dict, limit: int, conflicts: list) -> None:
             raise HTTPException(status_code=409, detail=conflicts[0][1] if conflicts else "Antrag existiert bereits.")
 
 
+async def _state_claim(key: str, interval: int) -> bool:
+    """True, wenn seit dem letzten Claim mindestens `interval` Sekunden vergangen sind (genau eine Replica)."""
+    now = _now()
+    async with get_async_db_context() as db:
+        row = (await db.execute(select(T_STATE.c.updated_at).where(T_STATE.c.key == key))).first()
+        if row is None:
+            try:
+                await db.execute(insert(T_STATE).values(key=key, value=None, updated_at=now))
+                await db.commit()
+                return True
+            except IntegrityError:
+                await db.rollback()
+                return False
+        if now - (row[0] or 0) < interval:
+            return False
+        res = await db.execute(update(T_STATE).where(T_STATE.c.key == key, T_STATE.c.updated_at == row[0])
+                               .values(updated_at=now))
+        await db.commit()
+        return bool(res.rowcount)
+
+
 async def _set_values(req_id: str, values: dict) -> None:
     async with get_async_db_context() as db:
         await db.execute(update(T).where(T.c.id == req_id).values(**values))
@@ -318,14 +410,17 @@ async def _transition(req_id: str, from_states: tuple, values: dict) -> Optional
 
 
 # ===========================================================================
-# 2. Einstellungen, Rollen, Hilfsfunktionen
+# src/wss/settings.py
 # ===========================================================================
-def _csv(value: str) -> list[str]:
-    return [x.strip() for x in (value or "").split(",") if x.strip()]
+# Valves lesen (mit Cache je Replica), Routen-Präfix prüfen, Antragsarten an oder aus.
 
+import hashlib
+# import time
 
-def _now() -> int:
-    return int(time.time())
+from open_webui.models.functions import Functions
+
+# from .core import CACHE_TTL, _FALLBACK_ID, PREFIX_RE, RESERVED_PREFIXES, _STATE, log
+# from .event import Event
 
 
 def _clean_prefix(p: str) -> str:
@@ -368,6 +463,27 @@ def _kind_enabled(kind: str, v: dict) -> bool:
     return bool(v.get(f"enable_{kind}", True))
 
 
+# ===========================================================================
+# src/wss/access.py
+# ===========================================================================
+# Rollen, Zuständigkeiten und Zielgruppen.
+#
+# Wer beantragen und wer entscheiden darf: zentrale Approver, Admins, ab 0.8 Fachbereiche je
+# Zielgruppe (S15) und Datenverantwortliche je Konnektor (K5). Dazu Hilfen für access_grants.
+
+# import time
+
+from pydantic import BaseModel
+from sqlalchemy import select
+
+# from open_webui.internal.db import get_async_db_context
+from open_webui.models.groups import Groups
+from open_webui.models.users import Users
+
+# from .core import ADMIN_KINDS, CACHE_TTL, _STATE, Teams, _csv, log
+# from .db import T_RESP
+
+
 async def _is_approver(user, v: dict) -> bool:
     """Approver für Wissensdatenbanken und Freigaben (Teilen)."""
     if user.role == "admin" and v["admins_can_approve"]:
@@ -389,8 +505,75 @@ def _admin_kinds(v: dict) -> tuple:
     return ADMIN_KINDS + (("connector",) if v.get("connector_reviewers", "admins") == "admins" else ())
 
 
+async def _responsibilities() -> dict[tuple, str]:
+    c = _STATE["resp"]
+    if c and time.monotonic() - c["at"] < CACHE_TTL:
+        return c["map"]
+    async with get_async_db_context() as db:
+        rows = (await db.execute(select(T_RESP))).all()
+    m = {(r._mapping["scope_type"], r._mapping["scope_id"]): r._mapping["approver_group_id"] for r in rows}
+    _STATE["resp"] = {"at": time.monotonic(), "map": m}
+    return m
+
+
+async def _member_ids(user) -> set[str]:
+    return {g.id for g in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
+
+
+async def _decide_ctx(user, v: dict) -> dict:
+    """Was eine Person entscheiden darf, einmal je Aufruf berechnet."""
+    return {"admin": user.role == "admin", "central": await _is_approver(user, v),
+            "member": await _member_ids(user), "resp": await _responsibilities()}
+
+
+def _can_decide_ctx(ctx: dict, rec: dict, v: dict) -> bool:
+    kind = rec["kind"]
+    if kind in ADMIN_KINDS:
+        return ctx["admin"]
+    resp = ctx["resp"]
+    if kind == "connector":
+        owners = resp.get(("connector", rec.get("target_id")))
+        if owners:  # Datenverantwortliche des Konnektors (K5) und Admins
+            return ctx["admin"] or owners in ctx["member"]
+        return ctx["admin"] if "connector" in _admin_kinds(v) else ctx["central"]
+    if ctx["central"]:
+        return True
+    # Fachbereichs-Approver: zuständig für mindestens eine beantragte Zielgruppe
+    return any(resp.get(("group", a["id"])) in ctx["member"] for a in rec.get("audience") or [] if a["type"] == "group")
+
+
 async def _can_decide(user, rec: dict, v: dict) -> bool:
-    return _is_admin_reviewer(user) if rec["kind"] in _admin_kinds(v) else await _is_approver(user, v)
+    return _can_decide_ctx(await _decide_ctx(user, v), rec, v)
+
+
+async def _group_member_ids(gid: str) -> set[str]:
+    try:
+        return set(await Groups.get_group_user_ids_by_id(gid))
+    except Exception:
+        log.warning("self-service: Gruppe %s nicht lesbar", gid)
+        return set()
+
+
+async def _reviewers_for(rec: dict, v: dict) -> set[str]:
+    """Empfänger der Inbox-Nachricht zu einem neuen Antrag."""
+    kind, resp = rec["kind"], await _responsibilities()
+    if kind in ADMIN_KINDS:
+        return await _admin_user_ids()
+    if kind == "connector":
+        owners = resp.get(("connector", rec.get("target_id")))
+        if owners:
+            return await _group_member_ids(owners) or await _admin_user_ids()
+        return await _admin_user_ids() if "connector" in _admin_kinds(v) else await _approver_user_ids(v)
+    out, central = set(), False
+    for a in rec.get("audience") or []:
+        gid = resp.get(("group", a["id"])) if a["type"] == "group" else None
+        if gid:
+            out |= await _group_member_ids(gid)
+        else:
+            central = True
+    if central or not rec.get("audience"):
+        out |= await _approver_user_ids(v)
+    return out
 
 
 def _share_types(v: dict) -> list[str]:
@@ -470,6 +653,35 @@ def _grant_tuples(grants) -> list[tuple]:
     return out
 
 
+async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], current: set) -> list[dict]:
+    """Grants einzeln und idempotent ergänzen (S10); liefert die tatsächlich neu gesetzten."""
+    from open_webui.models.access_grants import AccessGrants
+
+    added = []
+    for g in grants:
+        key = (g["principal_type"], g["principal_id"], g.get("permission", "read"))
+        if key in current:
+            continue
+        await AccessGrants.grant_access(resource_type, resource_id, key[0], key[1], key[2])
+        added.append({"principal_type": key[0], "principal_id": key[1], "permission": key[2]})
+    return added
+
+
+# ===========================================================================
+# src/wss/security.py
+# ===========================================================================
+# Bearer-Pflicht für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit.
+
+# import hashlib
+import json
+# import time
+# from typing import Optional
+
+from fastapi import HTTPException, Request
+
+# from .core import _RATE, SOURCE, log, _now
+
+
 def _require_bearer(request: Request) -> None:
     # CSRF-Härtung wie bei Prune: zustandsändernde Aufrufe nie nur per Cookie.
     if not request.headers.get("authorization", "").lower().startswith("bearer "):
@@ -543,7 +755,15 @@ async def _rate_limit(request: Request, user, bucket: str, v: dict) -> None:
         raise HTTPException(status_code=429, detail="Zu viele Aufrufe. Bitte eine Minute warten.")
 
 
-# ---- eigene Modelle und Skills (für Freigabe-Anträge) ----
+# ===========================================================================
+# src/wss/items.py
+# ===========================================================================
+# Eigene Modelle und Skills der Antragsteller:innen (Grundlage für Freigabe-Anträge).
+
+# from .core import log
+# from .access import _grant_tuples
+
+
 async def _get_item(target_type: str, target_id: str):
     if target_type == "model":
         from open_webui.models.models import Models
@@ -578,7 +798,30 @@ async def _owned_items(user) -> list[dict]:
     return out
 
 
-# ---- Konnektoren (tool_server.connections) ----
+# ===========================================================================
+# src/wss/connectors.py
+# ===========================================================================
+# Konnektoren aus tool_server.connections und der Katalog dazu.
+#
+# Katalogangaben der Admins liegen in einer eigenen Tabelle (db.T_CONN), damit die Function die
+# Verbindungsdaten nur für Freigaben anfasst. Der Katalog gibt keine Geheimnisse aus (key, headers,
+# OAuth-Daten).
+
+# import hashlib
+# import re
+
+# from pydantic import BaseModel
+from sqlalchemy import insert, select, update
+
+# from open_webui.internal.db import get_async_db_context
+# from open_webui.models.groups import Groups
+
+# from .core import AUTH_LABEL, ROUTE_LABEL, log, _now
+# from .db import T, T_CONN, _list
+# from .settings import _kind_enabled
+# from .access import _audience_names, _grant_tuples
+
+
 async def _connections() -> list[dict]:
     from open_webui.models.config import Config
 
@@ -751,8 +994,15 @@ async def _catalog(user, v: dict) -> list[dict]:
 
 
 # ===========================================================================
-# 3. Statische Code-Analyse für Tools (ast.parse, keine Ausführung)
+# src/wss/analysis/tool.py
 # ===========================================================================
+# Statische Prüfung eingereichten Tool-Codes mit ast.parse, ohne Ausführung.
+#
+# Hinweise mit hohem Risiko (HIGH_RISK) verlangen bei der Freigabe eine ausdrückliche Bestätigung (S02).
+
+import ast
+
+
 RISKY_MODULES = {
     "subprocess": "startet Prozesse",
     "os": "Betriebssystem-Zugriff",
@@ -844,8 +1094,20 @@ def _analyze_tool(content: str) -> dict:
     return result
 
 
-# ---- Skills: SKILL.md + Dateien, Prüfung per Textmuster (Skills werden nicht ausgeführt,
-#      können das Modell aber anleiten, Befehle mit den Werkzeugen der Nutzer:innen auszuführen)
+# ===========================================================================
+# src/wss/analysis/skill.py
+# ===========================================================================
+# Prüfung eingereichter Skills (SKILL.md und Dateien) per Textmuster.
+#
+# Skills werden nicht ausgeführt, können das Modell aber anleiten, Befehle mit den Werkzeugen der
+# Nutzer:innen auszuführen.
+
+# import re
+# from typing import Optional
+
+# from .tool import _analyze_tool
+
+
 SCRIPT_EXTENSIONS = (".py", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".js", ".mjs", ".ts",
                      ".rb", ".pl", ".php", ".lua", ".go", ".rs")
 SKILL_PATTERNS = [
@@ -961,6 +1223,18 @@ def _analyze_skill(files: list[dict], v: Optional[dict] = None) -> dict:
     return result
 
 
+# ===========================================================================
+# src/wss/analysis/run.py
+# ===========================================================================
+# Prüfungen im Thread-Pool mit Zeitlimit ausführen, damit der Event-Loop frei bleibt (S05).
+
+# import asyncio
+
+# from fastapi import HTTPException
+
+# from ..core import ANALYZE_TIMEOUT
+
+
 async def _run_analysis(fn, *args):
     """Statische Prüfung im Thread-Pool mit Zeitlimit, damit der Event-Loop frei bleibt (S05)."""
     try:
@@ -970,8 +1244,15 @@ async def _run_analysis(fn, *args):
 
 
 # ===========================================================================
-# 4. Benachrichtigung (nur Open-WebUI-Inbox)
+# src/wss/notify.py
 # ===========================================================================
+# Benachrichtigungen, nur über die Open-WebUI-Inbox.
+
+# from open_webui.internal.db import get_async_db_context
+
+# from .core import TARGET_LABEL, log
+
+
 async def _inbox(user_ids: set[str], message: str, key: str, v: dict) -> None:
     if not v["notify_inbox"] or not user_ids:
         return
@@ -1004,8 +1285,22 @@ def _describe(rec: dict) -> str:
 
 
 # ===========================================================================
-# 5. Fachlogik
+# src/wss/submit.py
 # ===========================================================================
+# Anträge anlegen: Limits, Konflikte mit offenen Anträgen, Benachrichtigung der Prüfenden.
+
+import uuid
+# from typing import Optional
+
+# from fastapi import HTTPException
+
+# from .core import ADMIN_KINDS, _STATE, _now
+# from .db import _insert_checked
+# from .access import _clean_audience, _reviewers_for, _user_audiences
+# from .security import _audit, _sha256_of
+# from .notify import _describe, _inbox
+
+
 async def _create_request(
     user,
     *,
@@ -1046,7 +1341,7 @@ async def _create_request(
     }
     await _insert_checked(rec, int(v["max_open_requests_per_user"]), list(conflicts))
     _audit("submitted", rec, user)
-    recipients = await _admin_user_ids() if kind in _admin_kinds(v) else await _approver_user_ids(v)
+    recipients = await _reviewers_for(rec, v)
     recipients.discard(user.id)
     await _inbox(
         recipients,
@@ -1057,13 +1352,17 @@ async def _create_request(
     return rec
 
 
-async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
-    failed = await _transition(req_id, ("approving",), {"status": "failed"})
-    _audit("failed", failed or claimed, approver, detail=detail)
-    raise HTTPException(status_code=status_code, detail=f"{detail} Der Antrag steht auf „Fehler“ und kann erneut freigegeben werden.")
+# ===========================================================================
+# src/wss/fingerprint.py
+# ===========================================================================
+# Fingerabdruck freigegebener Objekte für die Drift-Erkennung (S03).
+
+# import hashlib
+# import json
+
+# from pydantic import BaseModel
 
 
-# ---- Fingerabdruck freigegebener Objekte (Drift-Erkennung, S03) ----
 DRIFT_IGNORE_META = {"profile_image_url", "description", "tags"}
 
 
@@ -1083,6 +1382,22 @@ def _item_hash(target_type: str, item) -> str:
     else:  # skill
         data = {"content": getattr(item, "content", None), "files": (getattr(item, "data", None) or {}).get("files")}
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+# ===========================================================================
+# src/wss/kinds/knowledge.py
+# ===========================================================================
+# Wissensdatenbank anlegen, Owner ist die antragstellende Person.
+
+from fastapi import Request
+
+from open_webui.events import EVENTS, publish_event
+# from open_webui.models.groups import Groups
+from open_webui.models.knowledge import KnowledgeForm, Knowledges
+
+# from ..core import SOURCE, log
+# from ..db import _set_values
+# from ..access import _grants
 
 
 async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
@@ -1118,21 +1433,139 @@ async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v
     }
 
 
-async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], current: set) -> list[dict]:
-    """Grants einzeln und idempotent ergänzen (S10); liefert die tatsächlich neu gesetzten."""
-    from open_webui.models.access_grants import AccessGrants
+# ===========================================================================
+# src/wss/kinds/share.py
+# ===========================================================================
+# Eigene Modelle und Skills mit Gruppen oder Teams teilen.
+#
+# share_mode copy (Standard ab 0.8): versionierte, geprüfte Kopie mit der ID <Original-ID>-freigabe,
+# das Original bleibt privat. share_mode grant: das Original selbst freigeben (Verhalten bis 0.7).
 
-    added = []
-    for g in grants:
-        key = (g["principal_type"], g["principal_id"], g.get("permission", "read"))
-        if key in current:
-            continue
-        await AccessGrants.grant_access(resource_type, resource_id, key[0], key[1], key[2])
-        added.append({"principal_type": key[0], "principal_id": key[1], "permission": key[2]})
-    return added
+# import hashlib
+# import json
+# from typing import Optional
+
+# from fastapi import Request
+
+# from open_webui.events import EVENTS, publish_event
+
+# from ..core import RELEASE_SUFFIX, SOURCE, TARGET_LABEL, log, _now
+# from ..db import T, _list, _set_values
+# from ..access import _grant_each, _grant_tuples, _grants
+# from ..items import _get_item
+# from ..notify import _describe
+# from ..fingerprint import _dump, _item_hash
+
+
+def _snapshot(item) -> dict:
+    """Stand des Originals beim Einreichen. Veröffentlicht wird genau dieser Stand."""
+    meta = {k: val for k, val in _dump(getattr(item, "meta", None)).items() if k != "self_service"}
+    return {"name": item.name, "base_model_id": getattr(item, "base_model_id", None),
+            "params": _dump(getattr(item, "params", None)), "meta": meta}
+
+
+def _snapshot_sha(snap: dict) -> str:
+    return hashlib.sha256(json.dumps(snap, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def _release_id(model_id: str) -> str:
+    return f"{model_id}{RELEASE_SUFFIX}"
+
+
+def _release_meta(model) -> dict:
+    return (_dump(getattr(model, "meta", None)) or {}).get("self_service") or {}
+
+
+async def _release_of(model_id: str):
+    """Veröffentlichte Kopie zu einem Original, None wenn es keine gibt. LookupError, wenn die ID fremd belegt ist."""
+    from open_webui.models.models import Models
+
+    pub = await Models.get_model_by_id(_release_id(model_id))
+    if pub is None:
+        return None
+    if _release_meta(pub).get("source_model_id") != model_id:
+        raise LookupError(f"Die ID {_release_id(model_id)} ist von einem anderen Modell belegt.")
+    return pub
+
+
+def _changes(before: Optional[dict], after: dict) -> list[dict]:
+    """Unterschiede zwischen veröffentlichtem Stand und neuem Stand, je Feld, für die Prüfung."""
+    def flat(snap: Optional[dict]) -> dict:
+        if not snap:
+            return {}
+        out = {"Name": snap.get("name"), "Basismodell": snap.get("base_model_id")}
+        for k, val in (snap.get("params") or {}).items():
+            out["Systemprompt" if k == "system" else f"Parameter {k}"] = val
+        for k, val in (snap.get("meta") or {}).items():
+            if k not in ("profile_image_url", "self_service"):
+                out[f"meta.{k}"] = val
+        return out
+
+    def show(val) -> str:
+        txt = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)
+        return txt if len(txt) <= 4000 else txt[:4000] + " …"
+
+    b, a = flat(before), flat(after)
+    return [{"field": k, "before": None if k not in b else show(b[k]), "after": None if k not in a else show(a[k])}
+            for k in sorted(set(b) | set(a)) if b.get(k) != a.get(k)]
+
+
+async def _publish_copy(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
+    from open_webui.models.models import ModelForm, Models
+
+    p = rec.get("payload") or {}
+    snap = p["snapshot"]
+    pid = p["published_id"]
+    existing = await _release_of(rec["target_id"])
+    version = int(_release_meta(existing).get("version") or 0) + 1 if existing else 1
+    meta = dict(snap["meta"])
+    meta["self_service"] = {"source_model_id": rec["target_id"], "request_id": rec["id"], "version": version,
+                            "released_at": _now()}
+    message = f"Self-Service: Version {version}, Antrag {rec['id']}"
+    if existing is None:
+        owner = v.get("publisher_user_id") or approver.id
+        form = ModelForm(id=pid, base_model_id=snap["base_model_id"], name=snap["name"], meta=meta, params=snap["params"],
+                         access_grants=_grants(audience), commit_message=message)
+        model = await Models.insert_new_model(form, owner)
+        added = _grants(audience)
+        event = getattr(EVENTS, "MODEL_CREATED", None)
+    else:
+        form = ModelForm(id=pid, base_model_id=snap["base_model_id"], name=snap["name"], meta=meta, params=snap["params"],
+                         commit_message=message)
+        model = await Models.update_model_by_id(pid, form)  # Owner bleibt; Open WebUI legt einen Historien-Eintrag an
+        added = await _grant_each("model", pid, _grants(audience), set(_grant_tuples(existing.access_grants)))
+        event = getattr(EVENTS, "MODEL_ACCESS_UPDATED", None)
+    if model is None:
+        raise RuntimeError("Modellkopie konnte nicht geschrieben werden")
+    baseline = _item_hash("model", model)
+    # Frühere Freigaben derselben Kopie gelten jetzt für den neuen, geprüften Stand.
+    for old in await _list(T.c.kind == "share", T.c.status == "approved", T.c.target_id == rec["target_id"], limit=1000):
+        op = dict(old.get("payload") or {})
+        if op.get("published_id") == pid:
+            op.update(baseline=baseline, baseline_at=_now(), version=version)
+            await _set_values(old["id"], {"payload": op})
+    if event is not None:
+        try:
+            await publish_event(request, event, actor=approver, subject_id=pid, source=SOURCE,
+                                data={"name": snap["name"], "request_id": rec["id"], "version": version})
+        except Exception as e:
+            log.warning("self-service: Event nicht publiziert: %s", e)
+    payload = {**p, "granted": added, "baseline": baseline, "baseline_at": _now(), "version": version}
+    return {
+        "values": {"payload": payload},
+        "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. Veröffentlicht ist Version {version} als eigenes "
+                   f"Modell; Ihr Original bleibt privat. Änderungen veröffentlichen Sie mit einem neuen Antrag.",
+    }
 
 
 async def _do_share(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
+    if (rec.get("payload") or {}).get("mode") == "copy":
+        item = await _get_item("model", rec["target_id"])
+        if item is None:
+            raise LookupError("Modell existiert nicht mehr.")
+        if item.user_id != rec["user_id"]:
+            raise PermissionError("Antragsteller:in ist nicht mehr Owner.")
+        return await _publish_copy(request, approver, rec, audience, v)
     item = await _get_item(rec["target_type"], rec["target_id"])
     if item is None:
         raise LookupError(f"{TARGET_LABEL.get(rec['target_type'], 'Objekt')} existiert nicht mehr.")
@@ -1163,6 +1596,18 @@ async def _do_share(request: Request, approver, rec: dict, audience: list, v: di
     }
 
 
+# ===========================================================================
+# src/wss/kinds/tool.py
+# ===========================================================================
+# Eingereichtes Tool anlegen. Owner wird die freigebende Admin-Person, die antragstellende
+# Person erhält Lesezugriff.
+
+# from fastapi import Request
+
+# from ..access import _grant_each, _grant_tuples, _grants
+# from ..notify import _describe
+
+
 async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
     from open_webui.models.tools import ToolForm, Tools
     from open_webui.routers import tools as core_tools
@@ -1188,6 +1633,17 @@ async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dic
     }
 
 
+# ===========================================================================
+# src/wss/kinds/skill.py
+# ===========================================================================
+# Eingereichten Skill anlegen. Wie bei Tools wird die freigebende Admin-Person Owner.
+
+# from fastapi import Request
+
+# from ..access import _grant_each, _grant_tuples, _grants
+# from ..notify import _describe
+
+
 async def _do_skill(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
     from open_webui.models.skills import SkillForm, Skills
     from open_webui.routers import skills as core_skills
@@ -1211,6 +1667,27 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
         "values": {"target_id": getattr(skill, "id", rec["target_id"])},
         "message": f"Ihr {_describe(rec)} wurde geprüft und freigegeben. Er steht im Chat zur Verfügung.",
     }
+
+
+# ===========================================================================
+# src/wss/kinds/connector.py
+# ===========================================================================
+# Zugriff auf einen Konnektor: ergänzt die access_grants der Verbindung in
+# tool_server.connections.
+
+# import hashlib
+# import json
+# from typing import Optional
+
+# from fastapi import Request
+
+# from open_webui.events import EVENTS, publish_event
+
+# from ..core import SOURCE, log
+# from ..access import _grants
+# from ..security import _audit
+# from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _persistent_connections
+# from ..notify import _describe
 
 
 def _list_sha(conns: list) -> str:
@@ -1280,6 +1757,41 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
             "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. {who} können ihn jetzt im Chat nutzen."}
 
 
+# ===========================================================================
+# src/wss/approval.py
+# ===========================================================================
+# Freigeben und Ablehnen.
+#
+# Prüfung zum Freigabezeitpunkt (_precheck), atomarer Wechsel nach approving, Ausführung über
+# HANDLERS, bei Fehlern Status failed (erneut freigebbar).
+
+# from typing import Optional
+
+# from fastapi import HTTPException, Request
+
+# from open_webui.models.users import Users
+
+# from .core import ADMIN_KINDS, OPEN_STATES, VERIFIED_ROLES, log, _now
+# from .db import _get, _transition
+# from .settings import _kind_enabled
+# from .access import _audience_names, _clean_audience, _decide_ctx, _share_types, _user_audiences
+# from .security import _audit, _sha256_of
+# from .analysis.skill import _analyze_skill
+# from .analysis.run import _run_analysis
+# from .notify import _describe, _inbox
+# from .kinds.knowledge import _do_knowledge
+# from .kinds.share import _do_share, _snapshot_sha
+# from .kinds.tool import _do_tool
+# from .kinds.skill import _do_skill
+# from .kinds.connector import _connector_status, _do_connector
+
+
+async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
+    failed = await _transition(req_id, ("approving",), {"status": "failed"})
+    _audit("failed", failed or claimed, approver, detail=detail)
+    raise HTTPException(status_code=status_code, detail=f"{detail} Der Antrag steht auf „Fehler“ und kann erneut freigegeben werden.")
+
+
 HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill,
             "connector": _do_connector}
 
@@ -1319,9 +1831,29 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
         raise HTTPException(status_code=409, detail=f"Antragsteller:in ist nicht mehr Mitglied in: {', '.join(lost)}. "
                                                      "Zielgruppe abwählen oder Antrag ablehnen.")
 
+    if kind in ("knowledge", "share") and not (approver.role == "admin" and v["admins_can_approve"]):
+        # Zuständigkeit je Zielgruppe (S15, ab 0.8): zugeordnete Gruppen entscheidet der Fachbereich,
+        # alle anderen die zentralen Approver.
+        ctx = await _decide_ctx(approver, v)
+        foreign = []
+        for a in final:
+            owners = ctx["resp"].get(("group", a["id"])) if a["type"] == "group" else None
+            if not (owners in ctx["member"] if owners else ctx["central"]):
+                foreign.append(names.get((a["type"], a["id"]), a["id"]))
+        if foreign:
+            raise HTTPException(status_code=403, detail=f"Für {', '.join(foreign)} entscheidet ein anderer Fachbereich bzw. "
+                                                         "die zentrale Freigabe. Zielgruppe abwählen.")
+        if not final and not ctx["central"]:
+            raise HTTPException(status_code=403, detail="Anträge ohne Zielgruppe entscheidet die zentrale Freigabe.")
+
     payload = rec.get("payload") or {}
     if kind == "share" and not final:
         raise HTTPException(status_code=400, detail="Mindestens eine Zielgruppe nötig.")
+    if kind == "share" and payload.get("mode") == "copy":
+        if payload.get("snapshot_sha256") != _snapshot_sha(payload.get("snapshot") or {}):
+            raise HTTPException(status_code=409, detail="Stand wurde nach dem Einreichen verändert. Bitte ablehnen.")
+        if v.get("publisher_user_id") and await Users.get_user_by_id(v["publisher_user_id"]) is None:
+            raise HTTPException(status_code=409, detail="publisher_user_id verweist auf keine vorhandene Person.")
     if kind == "connector":
         _, reason = await _connector_status(rec["target_id"])
         if reason:
@@ -1393,7 +1925,139 @@ async def _reject(approver, rec: dict, comment: str, v: dict):
     return done
 
 
-# ---- Recovery unterbrochener Freigaben (S09) ----
+# ===========================================================================
+# src/wss/recert.py
+# ===========================================================================
+# Rezertifizierung von Konnektor-Zugriffen (K5, ab 0.8).
+#
+# Liste für Datenverantwortliche und Admins, Entziehen, Erinnerungen alle recertify_days.
+
+# from typing import Optional
+
+# from fastapi import HTTPException, Request
+
+# from .core import _STATE, log, _now
+# from .db import T, _list, _state_claim, _transition
+# from .access import _audience_names, _group_member_ids, _member_ids, _responsibilities
+# from .security import _audit
+# from .connectors import _conn_config, _conn_key, _connections
+# from .notify import _inbox
+# from .kinds.connector import _connector_wanted, _list_sha
+# from .web.common import _users_map
+
+
+async def _recert_scope(user) -> Optional[set[str]]:
+    """Katalog-Schlüssel, für die die Person Datenverantwortliche:r ist; None = alle (Admin)."""
+    if user.role == "admin":
+        return None
+    member = await _member_ids(user)
+    return {sid for (st, sid), gid in (await _responsibilities()).items() if st == "connector" and gid in member}
+
+
+async def _recert_list(user) -> list[dict]:
+    scope = await _recert_scope(user)
+    if scope is not None and not scope:
+        return []
+    recs = [r for r in await _list(T.c.kind == "connector", T.c.status == "approved", limit=5000)
+            if scope is None or r["target_id"] in scope]
+    names = await _audience_names()
+    users = await _users_map({r["user_id"] for r in recs} | {r.get("decided_by") for r in recs})
+    by_key: dict[str, dict] = {}
+    for r in recs:
+        p = r.get("payload") or {}
+        e = by_key.setdefault(r["target_id"], {"key": r["target_id"], "name": r["name"], "grants": []})
+        e["grants"].append({
+            "request_id": r["id"], "requester": users.get(r["user_id"]), "personal": bool(p.get("personal")),
+            "audience": [{**a, "name": names.get((a["type"], a["id"]), a["id"])} for a in r.get("audience") or []],
+            "approved_at": r.get("decided_at"), "decided_by": users.get(r.get("decided_by")),
+        })
+    return sorted(by_key.values(), key=lambda e: e["name"].lower())
+
+
+async def _recert_revoke(request: Request, actor, rec: dict, comment: str, v: dict) -> dict:
+    """Über den Self-Service gesetzten Konnektor-Grant wieder entziehen (nur diese Einträge der einen Verbindung)."""
+    from open_webui.models.config import Config
+
+    p = dict(rec.get("payload") or {})
+    granted = p.get("granted") or _connector_wanted(rec, rec.get("audience") or [])
+    # Erst den Status setzen (genau ein Aufruf gewinnt), dann die Verbindung ändern
+    p["recert"] = {"at": _now(), "by": actor.id, "comment": (comment or "")[:500]}
+    done = await _transition(rec["id"], ("approved",), {"status": "revoked", "payload": p})
+    if done is None:
+        raise HTTPException(status_code=409, detail="Zugriff ist nicht mehr aktiv.")
+    conns = await _connections()
+    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
+    if idx is not None:
+        before_sha = _list_sha(conns)
+        conn = dict(conns[idx])
+        config = _conn_config(conn)
+        before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
+        drop = {(g["principal_type"], g["principal_id"], g.get("permission", "read")) for g in granted}
+        config["access_grants"] = [g for g in before if (g.get("principal_type"), g.get("principal_id"),
+                                                         g.get("permission")) not in drop]
+        conn["config"] = config
+        conns[idx] = conn
+        _audit("connector_write", done, actor, grants_before=before, grants_removed=granted,
+               list_sha256_before=before_sha, list_sha256_after=_list_sha(conns))
+        try:
+            await Config.upsert({"tool_server.connections": conns})
+        except Exception as e:  # Status zurücksetzen, damit Anzeige und Verbindung übereinstimmen
+            await _transition(rec["id"], ("revoked",), {"status": "approved", "payload": rec.get("payload")})
+            log.exception("self-service: Entzug %s fehlgeschlagen: %s", rec["id"], e)
+            raise HTTPException(status_code=500, detail="Entzug fehlgeschlagen, Zugriff unverändert.")
+    _audit("revoked_recert", done, actor, comment=comment)
+    await _inbox({rec["user_id"]}, f"Ihr Zugriff auf Konnektor „{rec['name']}“ wurde bei der Überprüfung entzogen."
+                 + (f" Begründung: {comment}" if comment else ""), f"wss:{rec['id']}:recert", v)
+    return done
+
+
+async def _recert_remind(v: dict) -> int:
+    days = int(v.get("recertify_days") or 0)
+    if days <= 0:
+        return 0
+    resp = await _responsibilities()
+    counts: dict[str, tuple] = {}
+    for r in await _list(T.c.kind == "connector", T.c.status == "approved", limit=5000):
+        n, name = counts.get(r["target_id"], (0, r["name"]))
+        counts[r["target_id"]] = (n + 1, name)
+    sent = 0
+    for key, (n, name) in counts.items():
+        owners = resp.get(("connector", key))
+        if not owners or not await _state_claim(f"recert:{key}", days * 86400):
+            continue
+        await _inbox(await _group_member_ids(owners), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
+                     f"Bitte prüfen, ob sie noch nötig sind: {_STATE['prefix']}#recert", f"wss:recert:{key}:{_now()}", v)
+        sent += 1
+    return sent
+
+
+# ===========================================================================
+# src/wss/ops/recovery.py
+# ===========================================================================
+# Recovery unterbrochener Freigaben (S09).
+#
+# Anträge, die länger als RECOVERY_AFTER in approving stehen, werden gegen den Ist-Zustand in
+# Open WebUI abgeglichen.
+
+# from typing import Optional
+
+# from sqlalchemy import select
+
+# from open_webui.internal.db import get_async_db_context
+from open_webui.models.knowledge import Knowledges
+
+# from ..core import RECOVERY_AFTER, _STATE, log, _now
+# from ..db import T, _list, _transition
+# from ..access import _grant_tuples, _grants
+# from ..security import _audit
+# from ..items import _get_item
+# from ..connectors import _conn_config
+# from ..notify import _describe, _inbox
+# from ..fingerprint import _item_hash
+# from ..kinds.share import _release_meta, _release_of
+# from ..kinds.connector import _connector_status, _connector_wanted
+
+
 async def _find_knowledge(rec: dict) -> Optional[str]:
     try:
         from open_webui.models.knowledge import Knowledge
@@ -1417,6 +2081,15 @@ async def _probe(rec: dict) -> Optional[dict]:
             return {}
         kid = await _find_knowledge(rec)
         return {"knowledge_id": kid} if kid else None
+    if kind == "share" and p.get("mode") == "copy":
+        try:
+            pub = await _release_of(rec["target_id"])
+        except LookupError:
+            return None
+        if pub is None or _release_meta(pub).get("request_id") != rec["id"]:
+            return None
+        return {"payload": {**p, "granted": _grants(rec.get("audience") or []), "baseline": _item_hash("model", pub),
+                            "baseline_at": _now(), "version": _release_meta(pub).get("version")}}
     if kind == "share":
         item = await _get_item(rec["target_type"], rec["target_id"])
         if item is None or not rec.get("audience"):
@@ -1478,12 +2151,28 @@ async def _reconcile(v: dict) -> int:
     return n
 
 
-# ---- Drift-Erkennung: geteilte Modelle/Skills (S03) und Konnektor-Grants (K2) ----
+# ===========================================================================
+# src/wss/ops/drift.py
+# ===========================================================================
+# Drift-Erkennung: geteilte Modelle und Skills (S03) sowie Konnektor-Grants (K2).
+
+# from ..core import log, _now
+# from ..db import T, _list, _set_values, _transition
+# from ..access import _admin_user_ids, _approver_user_ids, _grants
+# from ..security import _audit
+# from ..items import _get_item
+# from ..connectors import _conn_config, _conn_key, _connections
+# from ..notify import _describe, _inbox
+# from ..fingerprint import _item_hash
+# from ..kinds.connector import _connector_wanted
+
+
 async def _check_share_drift(target_type: str, target_id: str, v: dict) -> int:
     from open_webui.models.access_grants import AccessGrants
 
-    recs = await _list(T.c.kind == "share", T.c.target_type == target_type, T.c.target_id == target_id,
-                       T.c.status == "approved", limit=1000)
+    # Freigaben im Kopie-Modus (ab 0.8) hängen an der veröffentlichten Kopie, nicht am Original.
+    recs = [r for r in await _list(T.c.kind == "share", T.c.target_type == target_type, T.c.status == "approved", limit=5000)
+            if ((r.get("payload") or {}).get("published_id") or r["target_id"]) == target_id]
     if not recs:
         return 0
     item = await _get_item(target_type, target_id)
@@ -1511,7 +2200,7 @@ async def _check_share_drift(target_type: str, target_id: str, v: dict) -> int:
             for g in granted:
                 try:
                     await AccessGrants.revoke_access(target_type, target_id, g["principal_type"], g["principal_id"],
-                                                     g.get("permission", "read"))
+                                                     g.get("permission", "read"))  # target_id = ggf. die Kopie
                 except Exception as e:
                     log.warning("self-service: Grant nicht entzogen: %s", e)
             _audit("revoked_drift", done, None, revoked=granted)
@@ -1531,7 +2220,7 @@ async def _check_share_drift(target_type: str, target_id: str, v: dict) -> int:
 
 
 async def _sweep_share_drift(v: dict) -> int:
-    targets = {(r["target_type"], r["target_id"]) for r in
+    targets = {(r["target_type"], (r.get("payload") or {}).get("published_id") or r["target_id"]) for r in
                await _list(T.c.kind == "share", T.c.status == "approved", limit=5000)}
     n = 0
     for tt, tid in targets:
@@ -1570,7 +2259,23 @@ async def _check_connector_grants(v: dict) -> int:
     return n
 
 
-# ---- Compliance-Check der Open-WebUI-Rechte (S12) ----
+# ===========================================================================
+# src/wss/ops/policy.py
+# ===========================================================================
+# Compliance-Check der Open-WebUI-Rechte gegen die Rechte-Policy (S12).
+
+# import hashlib
+# import json
+# from typing import Optional
+
+# from open_webui.models.groups import Groups
+
+# from ..core import _STATE, _csv, log, _now
+# from ..db import _state_swap
+# from ..access import _admin_user_ids
+# from ..notify import _inbox
+
+
 POLICY_FORBIDDEN = ("workspace.tools", "workspace.tools_import", "sharing.models", "sharing.public_models",
                     "sharing.knowledge", "sharing.public_knowledge", "sharing.tools", "sharing.public_tools",
                     "sharing.skills", "sharing.public_skills")
@@ -1635,15 +2340,75 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
     return result
 
 
-# ---- Hintergrund-Task je Replica ----
-async def _maintenance_once(v: dict, hourly: bool) -> None:
-    await _reconcile(v)
+# ===========================================================================
+# src/wss/ops/retention.py
+# ===========================================================================
+# Aufbewahrungsfristen (S13, ab 0.8).
+#
+# Inhalte entschiedener Anträge (Code, Dateien, Begründung) nach retention_days löschen; Hash und
+# Entscheidung bleiben (PURGE_KEEP).
+
+# import json
+
+# from ..core import FINAL_STATES, PURGE_KEEP, SOURCE, log, _now
+# from ..db import T, _list, _set_values
+
+
+async def _purge(v: dict) -> int:
+    """Inhalte entschiedener Anträge nach retention_days löschen; Hash, Metadaten und Entscheidung bleiben."""
+    days = int(v.get("retention_days") or 0)
+    if days <= 0:
+        return 0
+    # Marker: gelöschte Anträge haben eine leere Begründung (Pflichtfeld beim Einreichen)
+    rows = await _list(T.c.status.in_(FINAL_STATES), T.c.decided_at < _now() - days * 86400, T.c.justification != "",
+                       limit=1000)
+    for r in rows:
+        p = r.get("payload") or {}
+        keep = {k: p[k] for k in PURGE_KEEP if k in p}
+        a = p.get("analysis") or {}
+        if a:  # Zählungen behalten, Fundstellen (enthalten Code-Ausschnitte) löschen
+            keep["analysis"] = {"ok": a.get("ok"), "flag_count": a.get("flag_count", len(a.get("flags") or [])),
+                                "high_count": a.get("high_count")}
+        keep["purged_at"] = _now()
+        await _set_values(r["id"], {"payload": keep, "justification": ""})
+    if rows:
+        log.info("AUDIT %s", json.dumps({"component": SOURCE, "action": "purged", "count": len(rows),
+                                         "retention_days": days, "ts": _now()}))
+    return len(rows)
+
+
+# ===========================================================================
+# src/wss/ops/maintenance.py
+# ===========================================================================
+# Hintergrund-Task je Replica.
+#
+# Abgleich hängender Freigaben alle MAINT_INTERVAL Sekunden, stündlich zusätzlich Drift,
+# Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check und Aufbewahrung.
+
+# import asyncio
+# import time
+
+# from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, _STATE, log, _now
+# from ..settings import _kind_enabled, _settings
+# from ..recert import _recert_remind
+# from .recovery import _reconcile
+# from .drift import _check_connector_grants, _sweep_share_drift
+# from .policy import _policy_check
+# from .retention import _purge
+
+
+async def _maintenance_once(v: dict, hourly: bool) -> dict:
+    out = {"reconciled": await _reconcile(v)}
     if hourly:
-        await _sweep_share_drift(v)
+        out["drift"] = await _sweep_share_drift(v)
         if _kind_enabled("connector", v):
-            await _check_connector_grants(v)
+            out["connector_missing"] = await _check_connector_grants(v)
+            out["recert_reminders"] = await _recert_remind(v)
         if v.get("policy_check", True):
-            await _policy_check(v)
+            out["policy_violations"] = len((await _policy_check(v))["violations"])
+        out["purged"] = await _purge(v)
+    _STATE["maintenance"] = {"at": _now(), **out}
+    return out
 
 
 async def _maintenance_loop() -> None:
@@ -1673,7 +2438,15 @@ def _start_maintenance(app) -> None:
         app.state._wss_maintenance = asyncio.create_task(_maintenance_loop())
 
 
-# ---- Health ----
+# ===========================================================================
+# src/wss/ops/health.py
+# ===========================================================================
+# Zustand für /api/health und den Admin-Status, ohne personenbezogene Daten.
+
+# from ..core import _STATE, VERSION, log, _now
+# from ..settings import _settings
+
+
 async def _health() -> tuple[int, dict]:
     problems, warnings = [], []
     try:
@@ -1685,6 +2458,8 @@ async def _health() -> tuple[int, dict]:
         problems.append("valves_invalid")
     if _STATE["core_handler"] is False:
         problems.append("core_handler_missing")
+    if _STATE["schema_error"]:
+        problems.append("schema_missing")
     if _STATE["prefix_error"]:
         warnings.append("route_prefix_invalid")
     if not active:
@@ -1709,14 +2484,22 @@ async def _health() -> tuple[int, dict]:
         "warnings": warnings,
         "policy_violations": len(policy["violations"]) if policy else None,
         "policy_checked_at": policy["checked_at"] if policy else None,
+        "maintenance_at": (_STATE["maintenance"] or {}).get("at"),
         "ts": _now(),
     }
     return (503 if problems else 200), body
 
 
 # ===========================================================================
-# 6. Routen
+# src/wss/web/schemas.py
 # ===========================================================================
+# Request-Bodies der JSON-API.
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
 class AudienceRef(BaseModel):
     type: Literal["group", "team"]
     id: str
@@ -1747,6 +2530,12 @@ class ConnectorMetaBody(BaseModel):
     hidden: bool = False
 
 
+class ResponsibilityBody(BaseModel):
+    scope_type: Literal["group", "connector"]
+    scope_id: str = Field(max_length=300)
+    approver_group_id: str = Field(default="", max_length=300)  # leer = zentrale Regel
+
+
 class DecisionBody(BaseModel):
     comment: str = Field(default="", max_length=2000)
     audience: Optional[list[AudienceRef]] = None  # nur einschränken; erweitern nur Admins
@@ -1762,35 +2551,31 @@ class SkillAnalyzeBody(BaseModel):
     source_skill_id: Optional[str] = None
 
 
+# ===========================================================================
+# src/wss/web/common.py
+# ===========================================================================
+# Gemeinsame Hilfen der Routen: aktive Person, Ausgabe von Anträgen, ID-Prüfung, Skill-Dateien.
+
+# import re
+# from typing import Optional
+
+from fastapi import Depends, HTTPException
+
+# from open_webui.models.users import Users
+from open_webui.utils.auth import get_verified_user
+
+# from ..core import ADMIN_KINDS
+# from ..settings import _settings
+# from ..items import _get_item
+# from ..analysis.skill import _file_size
+
+
 async def _active_user(user=Depends(get_verified_user)):
     # Routen überleben Deaktivieren/Löschen bis zum Neustart -> bei jedem Aufruf prüfen.
     v, active = await _settings()
     if not active or not v.get("portal_enabled", True):
         raise HTTPException(status_code=404)
     return user
-
-
-def _page_headers(nonce: str) -> dict:
-    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce, keine Einbettung in fremde Frames.
-    return {
-        "Cache-Control": "no-store",
-        "Content-Security-Policy": (
-            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
-            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-        ),
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer",
-        "X-Frame-Options": "DENY",
-    }
-
-
-def _render_page(prefix: str) -> tuple[str, str]:
-    import secrets
-
-    nonce = secrets.token_urlsafe(16)
-    html = (_PAGE_HTML.replace("__PREFIX_JSON__", json.dumps(prefix))
-            .replace("<style>", f'<style nonce="{nonce}">', 1).replace("<script>", f'<script nonce="{nonce}">', 1))
-    return html, nonce
 
 
 def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_content: bool) -> dict:
@@ -1806,6 +2591,13 @@ def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_con
         out["sha256"] = payload.get("sha256")
     if rec["kind"] == "share":
         out["drift"] = payload.get("drift")
+        out["mode"] = payload.get("mode") or "grant"
+        out["published_id"] = payload.get("published_id")
+        out["version"] = payload.get("version")
+    if payload.get("purged_at"):
+        out["purged_at"] = payload["purged_at"]
+    if rec["kind"] == "connector" and payload.get("recert"):
+        out["recert"] = payload["recert"]
     if rec["kind"] == "connector" and payload.get("missing"):
         out["missing"] = payload.get("missing")
     if rec["kind"] == "tool" and with_content:
@@ -1867,11 +2659,50 @@ async def _skill_files_for(user, source_skill_id: Optional[str], content: Option
     return files, meta
 
 
-def _mount(app, prefix: str) -> None:
-    # Eigene, veraltete Routen entfernen (In-place-Code-Update), dann neu mounten.
-    app.router.routes[:] = [r for r in app.router.routes if not getattr(r, ROUTE_MARK, False)]
-    router = APIRouter()
+# ===========================================================================
+# src/wss/web/page.py
+# ===========================================================================
+# Portal-Seite mit strikter CSP (S14), Health-Endpunkt, Weiterleitung vom alten Pfad /kb-antrag.
+#
+# _PAGE_HTML erzeugt tools/build.py aus ui/index.html, ui/style.css und ui/app.js.
 
+# import json
+
+from fastapi import BackgroundTasks, Depends, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from open_webui.utils.auth import bearer_security, get_current_user
+
+# from ..core import LEGACY_PREFIX, VERIFIED_ROLES
+# from ..settings import _settings
+# from ..ops.health import _health
+
+
+def _page_headers(nonce: str) -> dict:
+    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce, keine Einbettung in fremde Frames.
+    return {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
+            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+    }
+
+
+def _render_page(prefix: str) -> tuple[str, str]:
+    import secrets
+
+    nonce = secrets.token_urlsafe(16)
+    html = (_PAGE_HTML.replace("__PREFIX_JSON__", json.dumps(prefix))  # noqa: F821, _PAGE_HTML baut tools/build.py
+            .replace("<style>", f'<style nonce="{nonce}">', 1).replace("<script>", f'<script nonce="{nonce}">', 1))
+    return html, nonce
+
+
+def _routes_page(router, prefix: str) -> None:
+    """Seite, Health und Weiterleitung vom alten Pfad."""
     # ---- Seite: Session-Prüfung, bevor HTML ausgeliefert wird ----
     @router.get(prefix, include_in_schema=False)
     async def page(request: Request, response: Response, background_tasks: BackgroundTasks,
@@ -1894,36 +2725,46 @@ def _mount(app, prefix: str) -> None:
         code, body = await _health()
         return JSONResponse(body, status_code=code, headers={"Cache-Control": "no-store"})
 
-    @router.get(f"{prefix}/api/admin/status", include_in_schema=False)
-    async def admin_status(user=Depends(_active_user)):
-        if user.role != "admin":
-            raise HTTPException(status_code=403)
-        v, _ = await _settings()
-        _, body = await _health()
-        return {**body, "valves_error": _STATE["valves_error"], "prefix_error": _STATE["prefix_error"],
-                "unique_indexes": _STATE["unique_indexes"],
-                "policy": _STATE["policy"],
-                "approving": await _count(T.c.status == "approving"),
-                "share_drift_action": v.get("share_drift_action")}
-
-    @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
-    async def admin_policy_check(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
-        if user.role != "admin":
-            raise HTTPException(status_code=403)
-        v, _ = await _settings()
-        return await _policy_check(v, notify=False)
-
     if prefix != LEGACY_PREFIX:  # alte Lesezeichen und Inbox-Links
         @router.get(LEGACY_PREFIX, include_in_schema=False)
         async def legacy():
             return RedirectResponse(url=prefix, status_code=302)
 
+
+# ===========================================================================
+# src/wss/web/api_portal.py
+# ===========================================================================
+# Grunddaten fürs Portal: Rollen der Person, Konnektor-Katalog, eigene Objekte.
+
+# import json
+
+from fastapi import Depends, HTTPException, Request
+
+# from ..core import ADMIN_KINDS, KINDS
+# from ..settings import _kind_enabled, _settings
+# from ..access import (
+#     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
+# )
+# from ..security import _audit, _require_bearer
+# from ..items import _owned_items
+# from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
+# from ..kinds.share import _release_id, _release_meta, _release_of
+# from ..recert import _recert_scope
+# from .schemas import ConnectorMetaBody
+# from .common import _active_user
+
+
+def _routes_portal(router, prefix: str) -> None:
+    """Grunddaten fürs Portal: Rollen der Person, Konnektor-Katalog, eigene Objekte."""
     @router.get(f"{prefix}/api/me", include_in_schema=False)
     async def me(user=Depends(_active_user)):
         v, _ = await _settings()
+        ctx = await _decide_ctx(user, v)
+        dept = any(st == "group" and gid in ctx["member"] for (st, _sid), gid in ctx["resp"].items())
         return {
-            "is_approver": await _is_approver(user, v),
+            "is_approver": ctx["central"] or dept,
+            "recert": user.role == "admin" or bool(await _recert_scope(user)),
+            "share_mode": v.get("share_mode", "copy"),
             "is_admin_reviewer": _is_admin_reviewer(user),
             "audiences": await _user_audiences(user),
             "max_open": v["max_open_requests_per_user"],
@@ -1967,29 +2808,71 @@ def _mount(app, prefix: str) -> None:
         for it in await _owned_items(user):
             shared = [{"type": t, "id": i, "name": names.get((t, i), i)} for t, i, _ in it["grants"] if t in ("group", "team")]
             public = any(i == "*" for _, i, _ in it["grants"])
-            items.append({"type": it["type"], "id": it["id"], "name": it["name"], "audience": shared, "public": public,
-                          "shareable": it["type"] in shareable})
+            entry = {"type": it["type"], "id": it["id"], "name": it["name"], "audience": shared, "public": public,
+                     "shareable": it["type"] in shareable}
+            if it["type"] == "model" and v.get("share_mode", "copy") == "copy":
+                try:
+                    pub = await _release_of(it["id"])
+                except LookupError:
+                    pub, entry["shareable"], entry["blocked"] = None, False, f"ID {_release_id(it['id'])} fremd belegt"
+                if pub is not None:
+                    entry["published"] = {
+                        "id": pub.id, "version": _release_meta(pub).get("version"),
+                        "audience": [{"type": t, "id": i, "name": names.get((t, i), i)}
+                                     for t, i, _ in _grant_tuples(pub.access_grants) if t in ("group", "team")]}
+            items.append(entry)
         return {"items": items}
 
+
+# ===========================================================================
+# src/wss/web/api_requests.py
+# ===========================================================================
+# Anträge: Liste, Detail, Vorabprüfung von Tools und Skills, Anlegen, Freigeben, Ablehnen,
+# Zurückziehen.
+
+# from fastapi import Depends, HTTPException, Request
+
+# from ..core import LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
+# from ..db import T, _count, _get, _list, _transition
+# from ..settings import _kind_enabled, _settings
+# from ..access import (
+#     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types, _user_audiences,
+# )
+# from ..security import _audit, _rate_limit, _require_bearer
+# from ..items import _get_item
+# from ..connectors import _catalog
+# from ..analysis.tool import _analyze_tool
+# from ..analysis.skill import _analyze_skill
+# from ..analysis.run import _run_analysis
+# from ..submit import _create_request
+# from ..kinds.share import _changes, _release_id, _release_meta, _release_of, _snapshot, _snapshot_sha
+# from ..approval import _approve, _reject
+# from .schemas import AnalyzeBody, DecisionBody, RequestBody, SkillAnalyzeBody
+# from .common import _active_user, _check_skill_id, _check_tool_id, _public, _skill_files_for, _users_map
+
+
+def _routes_requests(router, prefix: str) -> None:
+    """Anträge: Liste, Detail, Vorabprüfung, Anlegen, Freigeben, Ablehnen, Zurückziehen."""
     @router.get(f"{prefix}/api/requests", include_in_schema=False)
     async def list_requests(scope: str = "mine", page: int = 1, per_page: int = 20, user=Depends(_active_user)):
         # Listen ohne Code und Dateien, seitenweise und in SQL gefiltert (S05). Inhalt: Detail-Endpunkt.
         v, _ = await _settings()
         page, per_page = max(1, page), min(max(1, per_page), 100)
         if scope == "pending":
-            kinds = []
-            if await _is_approver(user, v):
-                kinds += ["knowledge", "share"] + (["connector"] if "connector" not in _admin_kinds(v) else [])
-            if _is_admin_reviewer(user):
-                kinds += list(_admin_kinds(v))
-            if not kinds:
+            # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche): offene Anträge sind
+            # wenige Hundert, daher in Python gefiltert und seitenweise ausgegeben.
+            ctx = await _decide_ctx(user, v)
+            candidates = await _list(T.c.status.in_(OPEN_STATES), limit=2000)
+            mine_ok = [r for r in candidates if _can_decide_ctx(ctx, r, v)]
+            if not mine_ok and not (ctx["central"] or ctx["admin"]) and not any(
+                    gid in ctx["member"] for gid in ctx["resp"].values()):
                 raise HTTPException(status_code=403)
-            kind_where = or_(T.c.kind.in_(kinds), T.c.kind.is_(None)) if "knowledge" in kinds else T.c.kind.in_(kinds)
-            where = (T.c.status.in_(OPEN_STATES), kind_where)
+            total = len(mine_ok)
+            rows = mine_ok[(page - 1) * per_page: page * per_page]
         else:
             where = (T.c.user_id == user.id,)
-        total = await _count(*where)
-        rows = await _list(*where, limit=per_page, offset=(page - 1) * per_page)
+            total = await _count(*where)
+            rows = await _list(*where, limit=per_page, offset=(page - 1) * per_page)
         names = await _audience_names()
         users = await _users_map({r["user_id"] for r in rows} | {r["decided_by"] for r in rows if r["decided_by"]})
         return {"items": [_public(r, names, users, with_content=False) for r in rows],
@@ -2003,7 +2886,22 @@ def _mount(app, prefix: str) -> None:
             raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
         names = await _audience_names()
         users = await _users_map({rec["user_id"], rec.get("decided_by")})
-        return _public(rec, names, users, with_content=True)
+        out = _public(rec, names, users, with_content=True)
+        p = rec.get("payload") or {}
+        if rec["kind"] == "share" and p.get("mode") == "copy" and p.get("snapshot"):
+            try:
+                pub = await _release_of(rec["target_id"])
+            except LookupError as e:
+                pub, out["release_error"] = None, str(e)
+            out["release"] = {
+                "published_id": p.get("published_id"),
+                "exists": pub is not None,
+                "version": _release_meta(pub).get("version") if pub else None,
+                "audience_now": [{"type": t, "id": i, "name": names.get((t, i), i)}
+                                 for t, i, _ in _grant_tuples(pub.access_grants)] if pub else [],
+                "changes": _changes(_snapshot(pub) if pub else None, p["snapshot"]),
+            }
+        return out
 
     @router.post(f"{prefix}/api/tools/analyze", include_in_schema=False)
     async def analyze(request: Request, body: AnalyzeBody, user=Depends(_active_user)):
@@ -2048,8 +2946,18 @@ def _mount(app, prefix: str) -> None:
                 raise HTTPException(status_code=404, detail="Nur eigene Modelle und Skills können freigegeben werden.")
             if not body.audience:
                 raise HTTPException(status_code=400, detail="Bitte mindestens eine Gruppe oder ein Team wählen.")
+            share_payload = None
+            if body.target_type == "model" and v.get("share_mode", "copy") == "copy":
+                try:  # ID der Kopie darf nicht fremd belegt sein
+                    await _release_of(item.id)
+                except LookupError as e:
+                    raise HTTPException(status_code=409, detail=str(e))
+                snap = _snapshot(item)
+                share_payload = {"mode": "copy", "published_id": _release_id(item.id), "snapshot": snap,
+                                 "snapshot_sha256": _snapshot_sha(snap)}
             rec = await _create_request(
                 user, kind="share", name=item.name, target_type=body.target_type, target_id=item.id,
+                payload=share_payload,
                 conflicts=[((T.c.kind == "share", T.c.target_type == body.target_type, T.c.target_id == item.id,
                              T.c.status.in_(LIMIT_STATES)), "Für dieses Objekt läuft bereits ein Freigabe-Antrag.")],
                 **common)
@@ -2154,6 +3062,158 @@ def _mount(app, prefix: str) -> None:
         _audit("withdrawn", done, user)
         return {"ok": True}
 
+
+# ===========================================================================
+# src/wss/web/api_admin.py
+# ===========================================================================
+# Admin-Endpunkte: Status, Policy-Check, Zuständigkeiten, Wartung.
+
+# from fastapi import Depends, HTTPException, Request
+from sqlalchemy import insert
+
+# from open_webui.internal.db import get_async_db_context
+# from open_webui.models.groups import Groups
+
+# from ..core import _STATE, _now
+# from ..db import T, T_RESP, _count
+# from ..settings import _kind_enabled, _settings
+# from ..access import _audience_names, _responsibilities
+# from ..security import _audit, _require_bearer
+# from ..connectors import _catalog
+# from ..ops.policy import _policy_check
+# from ..ops.maintenance import _maintenance_once
+# from ..ops.health import _health
+# from .schemas import ResponsibilityBody
+# from .common import _active_user
+
+
+def _routes_admin(router, prefix: str) -> None:
+    """Admin: Status, Policy-Check, Zuständigkeiten, Wartung."""
+    @router.get(f"{prefix}/api/admin/status", include_in_schema=False)
+    async def admin_status(user=Depends(_active_user)):
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        _, body = await _health()
+        return {**body, "valves_error": _STATE["valves_error"], "prefix_error": _STATE["prefix_error"],
+                "unique_indexes": _STATE["unique_indexes"],
+                "policy": _STATE["policy"],
+                "approving": await _count(T.c.status == "approving"),
+                "schema_error": _STATE["schema_error"], "maintenance": _STATE["maintenance"],
+                "share_mode": v.get("share_mode"), "retention_days": v.get("retention_days"),
+                "share_drift_action": v.get("share_drift_action")}
+
+    @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
+    async def admin_policy_check(request: Request, user=Depends(_active_user)):
+        _require_bearer(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        return await _policy_check(v, notify=False)
+
+    # ---- Zuständigkeiten (Admins) ----
+    @router.get(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
+    async def responsibilities(user=Depends(_active_user)):
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        resp = await _responsibilities()
+        groups = sorted(((g.id, g.name) for g in await Groups.get_all_groups()), key=lambda x: x[1].lower())
+        out = {"options": [{"id": i, "name": n} for i, n in groups],
+               "groups": [{"id": i, "name": n, "approver_group_id": resp.get(("group", i))} for i, n in groups],
+               "connectors": []}
+        if _kind_enabled("connector", v):
+            out["connectors"] = [{"key": c["key"], "name": c["name"], "approver_group_id": resp.get(("connector", c["key"]))}
+                                 for c in await _catalog(user, v)]
+        return out
+
+    @router.put(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
+    async def set_responsibility(request: Request, body: ResponsibilityBody, user=Depends(_active_user)):
+        _require_bearer(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        names = await _audience_names()
+        if body.approver_group_id and ("group", body.approver_group_id) not in names:
+            raise HTTPException(status_code=404, detail="Approver-Gruppe nicht gefunden.")
+        if body.scope_type == "group" and ("group", body.scope_id) not in names:
+            raise HTTPException(status_code=404, detail="Zielgruppe nicht gefunden.")
+        async with get_async_db_context() as db:
+            await db.execute(T_RESP.delete().where(T_RESP.c.scope_type == body.scope_type, T_RESP.c.scope_id == body.scope_id))
+            if body.approver_group_id:
+                await db.execute(insert(T_RESP).values(scope_type=body.scope_type, scope_id=body.scope_id,
+                                                       approver_group_id=body.approver_group_id,
+                                                       updated_by=user.id, updated_at=_now()))
+            await db.commit()
+        _STATE["resp"] = {}
+        _audit("responsibility", {"kind": body.scope_type, "target_id": body.scope_id,
+                                  "name": body.approver_group_id or "(zentral)"}, user)
+        return {"ok": True}
+
+    @router.post(f"{prefix}/api/admin/maintenance", include_in_schema=False)
+    async def admin_maintenance(request: Request, user=Depends(_active_user)):
+        _require_bearer(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        return await _maintenance_once(v, hourly=True)
+
+
+# ===========================================================================
+# src/wss/web/api_recert.py
+# ===========================================================================
+# Rezertifizierung: Liste und Entziehen von Konnektor-Zugriffen.
+
+# from fastapi import Depends, HTTPException, Request
+
+# from ..db import _get
+# from ..settings import _settings
+# from ..security import _require_bearer
+# from ..recert import _recert_list, _recert_revoke, _recert_scope
+# from .schemas import DecisionBody
+# from .common import _active_user
+
+
+def _routes_recert(router, prefix: str) -> None:
+    """Rezertifizierung von Konnektor-Zugriffen."""
+    # ---- Rezertifizierung (Datenverantwortliche, Admins) ----
+    @router.get(f"{prefix}/api/recert", include_in_schema=False)
+    async def recert_list(user=Depends(_active_user)):
+        return {"items": await _recert_list(user)}
+
+    @router.post(f"{prefix}/api/recert/{{req_id}}/revoke", include_in_schema=False)
+    async def recert_revoke(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
+        _require_bearer(request)
+        v, _ = await _settings()
+        rec = await _get(req_id)
+        if rec is None or rec["kind"] != "connector":
+            raise HTTPException(status_code=404, detail="Zugriff nicht gefunden.")
+        scope = await _recert_scope(user)
+        if scope is not None and rec["target_id"] not in scope:
+            raise HTTPException(status_code=403, detail="Nur Datenverantwortliche des Konnektors und Admins.")
+        await _recert_revoke(request, user, rec, body.comment, v)
+        return {"ok": True}
+
+
+# ===========================================================================
+# src/wss/web/guard.py
+# ===========================================================================
+# Guard auf POST /api/v1/knowledge/create, fail-closed (S04).
+#
+# Der Guard hängt nicht am Aktiv-Status der Function: Deaktivieren schaltet nur das Portal ab.
+
+# from fastapi import Depends, HTTPException, Request
+
+from open_webui.models.knowledge import KnowledgeForm
+# from open_webui.utils.auth import get_verified_user
+
+# from ..core import log
+# from ..settings import _kind_enabled, _settings
+# from ..access import _is_approver
+# from ..submit import _create_request
+
+
+def _routes_guard(router, prefix: str) -> None:
+    """Guard auf den nativen Create-Endpunkt für Wissensdatenbanken."""
     # ---- Guard: nativer Create-Endpunkt für Wissensdatenbanken ----
     from open_webui.routers import knowledge as core_knowledge
 
@@ -2190,6 +3250,40 @@ def _mount(app, prefix: str) -> None:
             )
         raise HTTPException(status_code=403, detail=f"Neue Wissensdatenbanken bitte unter {prefix} beantragen.")
 
+
+# ===========================================================================
+# src/wss/web/mount.py
+# ===========================================================================
+# Routen einhängen nach dem Prune-Muster (Classic298).
+#
+# Alte eigene Routen entfernen (In-place-Code-Update), die neuen an Index 0 vor den
+# SPA-Catch-all und den Core-Router setzen, danach prüfen, ob der Core-Handler hinter dem Guard
+# noch existiert.
+
+from fastapi import APIRouter
+
+# from ..core import ROUTE_MARK, _STATE, log
+# from .page import _routes_page
+# from .api_portal import _routes_portal
+# from .api_requests import _routes_requests
+# from .api_admin import _routes_admin
+# from .api_recert import _routes_recert
+# from .guard import _routes_guard
+
+
+def _mount(app, prefix: str) -> None:
+    # Eigene, veraltete Routen entfernen (In-place-Code-Update), dann neu mounten.
+    app.router.routes[:] = [r for r in app.router.routes if not getattr(r, ROUTE_MARK, False)]
+    router = APIRouter()
+    # Die Reihenfolge der Gruppen ist ohne Bedeutung: kein Pfad überschneidet sich mit einem
+    # anderen (Smoke-Test "Eigene Routen überschneiden sich nicht").
+    _routes_page(router, prefix)
+    _routes_portal(router, prefix)
+    _routes_requests(router, prefix)
+    _routes_admin(router, prefix)
+    _routes_recert(router, prefix)
+    _routes_guard(router, prefix)
+
     before = len(app.router.routes)
     app.include_router(router)
     added = app.router.routes[before:]
@@ -2200,6 +3294,7 @@ def _mount(app, prefix: str) -> None:
     app.router.routes[0:0] = added
 
     # Selbsttest nach Upgrades: existiert der Core-Handler noch, den der Guard abschirmt?
+    from open_webui.routers import knowledge as core_knowledge
     found = any(getattr(r, "endpoint", None) is core_knowledge.create_new_knowledge for r in _iter_routes(app.router.routes))
     _STATE["core_handler"] = found
     if not found:
@@ -2215,10 +3310,30 @@ def _iter_routes(routes):
             yield from _iter_routes(sub)
 
 
+# ===========================================================================
+# src/wss/event.py
+# ===========================================================================
+# Event-Function: Valves, Start und Neu-Mounten auf jeder Replica, Reaktion auf fremde Änderungen.
+
+# from typing import Literal, Optional
+
+# from pydantic import BaseModel, Field
+
+from open_webui.events import EVENTS
+
+# from .core import KINDS, _STATE, log
+# from .db import _ensure_table
+# from .settings import _clean_prefix, _kind_enabled, _settings
+# from .ops.drift import _check_connector_grants, _check_share_drift
+# from .ops.policy import _policy_check
+# from .ops.maintenance import _start_maintenance
+# from .web.mount import _mount
+
+
 async def _init(app, valves: dict, force: bool = False) -> None:
     if app is None or (_STATE["mounted"] and not force):
         return
-    await _ensure_table()
+    await _ensure_table(bool(valves.get("auto_migrate", True)))
     prefix = _clean_prefix(valves.get("route_prefix"))
     _mount(app, prefix)
     _STATE.update(mounted=True, prefix=prefix, cache={})
@@ -2227,9 +3342,6 @@ async def _init(app, valves: dict, force: bool = False) -> None:
              valves["guard_mode"], ",".join(k for k in KINDS if _kind_enabled(k, valves)))
 
 
-# ===========================================================================
-# 7. Event-Function
-# ===========================================================================
 class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
@@ -2261,6 +3373,11 @@ class Event:
         skill_max_files: int = Field(default=50, ge=1, description="Maximale Anzahl Dateien je Skill.")
         rate_limit_per_minute: int = Field(default=30, ge=0, description="Prüf- und Antragsaufrufe je Person und Minute, 0 = aus. Über Redis replica-übergreifend.")
         catalog_group_names: Literal["all", "members"] = Field(default="all", description="Konnektor-Katalog: Gruppennamen allen zeigen oder nur Mitgliedern (sonst nur die Anzahl).")
+        share_mode: Literal["copy", "grant"] = Field(default="copy", description="Modelle teilen: copy = geprüfte Kopie (Owner = publisher_user_id), Original bleibt privat; grant = Original freigeben (bis 0.7).")
+        publisher_user_id: str = Field(default="", description="Owner der veröffentlichten Modellkopien (z. B. ein Service-Konto). Leer = freigebende Person.")
+        retention_days: int = Field(default=0, ge=0, description="Inhalte entschiedener Anträge (Code, Dateien, Begründung) nach N Tagen löschen, 0 = nie. Hash und Entscheidung bleiben.")
+        recertify_days: int = Field(default=0, ge=0, description="Datenverantwortliche alle N Tage an aktive Konnektor-Zugriffe erinnern, 0 = aus.")
+        auto_migrate: bool = Field(default=True, description="Tabellen und Indizes beim Start selbst anlegen. Aus = sql/ vorab einspielen, die Function prüft nur.")
         notify_inbox: bool = Field(default=True, description="Inbox-Benachrichtigungen an Prüfende und Antragsteller:innen (benötigt aktivierte Notifications in Open WebUI).")
 
     def __init__(self):
@@ -2316,7 +3433,8 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
 
 
 # ===========================================================================
-# Seite (inline, keine externen Ressourcen -> air-gapped tauglich)
+# Seite aus ui/index.html, ui/style.css und ui/app.js (inline, keine externen
+# Ressourcen, air-gapped tauglich). Quellen bearbeiten, dann tools/build.py ausführen.
 # ===========================================================================
 _PAGE_HTML = """<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2371,7 +3489,7 @@ details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
 <p><button type="submit">Antrag einreichen</button></p></form></section>
 
 <section data-tab="share" hidden><h2 id="sh-title">Modell freigeben</h2>
-<p class="muted small">Eigene Modelle sind zun&auml;chst nur f&uuml;r Sie sichtbar. Hier beantragen Sie, dass Gruppen oder Teams sie lesen und nutzen d&uuml;rfen.</p>
+<p class="muted small" id="sh-intro">Eigene Modelle sind zun&auml;chst nur f&uuml;r Sie sichtbar. Hier beantragen Sie, dass Gruppen oder Teams sie lesen und nutzen d&uuml;rfen.</p>
 <form id="f-share">
 <label for="sh-item">Objekt *</label><select id="sh-item" required></select>
 <div id="sh-current" class="muted small"></div>
@@ -2415,16 +3533,22 @@ details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
 
 <section data-tab="mine" hidden><h2>Meine Antr&auml;ge</h2><div id="mine" class="muted">l&auml;dt&hellip;</div></section>
 <section data-tab="review" hidden><h2>Zu pr&uuml;fen</h2><div id="pending" class="muted">l&auml;dt&hellip;</div></section>
+<section data-tab="recert" hidden><h2>Rezertifizierung</h2>
+<p class="muted small">Zugriffe auf Konnektoren, die &uuml;ber den Self-Service freigegeben wurden. Pr&uuml;fen Sie, ob sie noch n&ouml;tig sind, und entziehen Sie nicht mehr ben&ouml;tigte.</p>
+<div id="rc-box" class="muted">l&auml;dt&hellip;</div></section>
 <section data-tab="status" hidden><h2>Betrieb</h2>
 <p class="muted small">Zustand dieser Replica und Abgleich der Open-WebUI-Rechte mit der Policy des Self-Service. Der Health-Endpunkt f&uuml;r Load Balancer und Monitoring liegt unter <code id="st-health"></code>.</p>
-<div id="st-box" class="muted">l&auml;dt&hellip;</div></section>
+<div id="st-box" class="muted">l&auml;dt&hellip;</div>
+<h2>Zust&auml;ndigkeiten</h2>
+<p class="muted small">Ohne Eintrag entscheiden die zentralen Approver (Zielgruppen) bzw. die Standardregel (Konnektoren). Mit Eintrag entscheidet nur die gew&auml;hlte Gruppe, dazu Admins.</p>
+<div id="rs-box" class="muted">l&auml;dt&hellip;</div></section>
 </main><script>
 (function(){
 const P=__PREFIX_JSON__;
 const token=localStorage.getItem('token');
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen'};
 const PER_PAGE=20;
-const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar'};
+const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
 const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff'};
 const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
@@ -2453,6 +3577,7 @@ function tabs(){
   if(me.enabled.connector)t.push(['connectors','Konnektoren']);
   t.push(['mine','Meine Antr\\u00e4ge']);
   if(reviewer())t.push(['review','Zu pr\\u00fcfen']);
+  if(me.recert)t.push(['recert','Rezertifizierung']);
   if(me.is_admin)t.push(['status','Betrieb']);
   const nav=document.getElementById('tabs');nav.textContent='';
   t.forEach(function(x){const b=el('button',x[1]);b.type='button';b.dataset.tab=x[0];b.onclick=function(){show(x[0]);};nav.appendChild(b);});
@@ -2461,7 +3586,7 @@ function show(name){
   current=name;msg('');
   document.querySelectorAll('section[data-tab]').forEach(function(s){s.hidden=s.dataset.tab!==name;});
   document.querySelectorAll('#tabs button').forEach(function(b){b.className=b.dataset.tab===name?'on':'';});
-  if(name==='mine')loadMine(1);if(name==='review')loadPending(1);if(name==='status')loadStatus();if(name==='share'||name==='skill')loadItems();if(name==='connectors')loadConnectors();
+  if(name==='mine')loadMine(1);if(name==='review')loadPending(1);if(name==='status'){loadStatus();loadResp();}if(name==='recert')loadRecert();if(name==='share'||name==='skill')loadItems();if(name==='connectors')loadConnectors();
 }
 function audiencePickers(){
   document.querySelectorAll('[data-aud]').forEach(function(g){
@@ -2521,10 +3646,13 @@ async function loadMine(page){
     ['Eingereicht',function(it){return fmt(it.created_at);}],
     ['Kommentar',function(it){
       if(it.status==='revoked'&&it.drift)return 'Objekt nach der Freigabe ge\\u00e4ndert, Freigabe entzogen. Bitte neu beantragen.';
+      if(it.status==='revoked'&&it.recert)return 'Bei der \\u00dcberpr\\u00fcfung entzogen'+(it.recert.comment?': '+it.recert.comment:'.');
+      if(it.purged_at&&!it.decision_comment)return 'Inhalt nach Aufbewahrungsfrist gel\\u00f6scht';
       if(it.status==='revoked'&&it.missing)return 'Zugriff in den Verbindungen entfernt. Bei Bedarf neu beantragen.';
       return it.decision_comment||'';}],
     ['',function(it){
       if(it.status==='approved'&&it.kind==='knowledge'&&it.knowledge_id){const a=el('a','\\u00f6ffnen');a.href='/workspace/knowledge/'+encodeURIComponent(it.knowledge_id);return a;}
+      if(it.status==='approved'&&it.kind==='share'&&it.published_id)return el('span','ver\\u00f6ffentlicht als Version '+(it.version||1),'muted');
       if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\\u00fcgbar','muted');
       if(it.status==='pending'||it.status==='failed'){const b=el('button','zur\\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine(1);}catch(e){msg(e.message,true);}};return b;}
       return '';}]
@@ -2554,6 +3682,10 @@ async function loadPending(page){
       if(cc&&cc.meta.data_class)c.appendChild(el('div','Datenklasse: '+cc.meta.data_class,'small'));
       c.appendChild(el('div','Freigeben erg\\u00e4nzt die Zugriffsrechte dieser Verbindung (Admin-Einstellungen \\u2192 Verbindungen). Es werden keine Zugangsdaten weitergegeben.','warn small'));}
     const aud=audiencePick(it);if(aud)c.appendChild(aud.node);
+    if(it.kind==='share'&&it.mode==='copy'){const rb=el('button','\\u00c4nderungen gegen\\u00fcber der ver\\u00f6ffentlichten Fassung','sec');const rh=el('div');
+      rb.onclick=async function(){rb.disabled=true;try{const full=await api('/requests/'+encodeURIComponent(it.id));rh.textContent='';rh.appendChild(releaseNode(full));rb.remove();}catch(e){msg(e.message,true);rb.disabled=false;}};
+      c.appendChild(rb);c.appendChild(rh);
+      c.appendChild(el('div','Freigeben ver\\u00f6ffentlicht diesen Stand als eigenes Modell. Sp\\u00e4tere \\u00c4nderungen am Original wirken erst nach einem neuen Antrag.','warn small'));}
     const needsConfirm=me.confirm_kinds.indexOf(it.kind)>=0;
     if(needsConfirm){c.appendChild(analysisNode(it.analysis));
       if(it.sha256){const h=el('div',null,'small muted');h.appendChild(document.createTextNode('SHA-256: '));h.appendChild(el('span',it.sha256,'hash'));c.appendChild(h);}
@@ -2579,6 +3711,42 @@ async function loadPending(page){
   });
   if(d.total>d.page*d.per_page){const b=el('button','Weitere laden ('+(d.total-d.page*d.per_page)+')','sec more');b.onclick=function(){loadPending(d.page+1);};box.appendChild(b);}
 }
+function releaseNode(full){
+  const w=el('div',null,'small');const r=full.release;
+  if(full.release_error){w.appendChild(el('div',full.release_error,'err'));return w;}
+  if(!r){w.appendChild(el('div','Keine Angaben zur Ver\\u00f6ffentlichung.','muted'));return w;}
+  w.appendChild(el('div',r.exists?('Ver\\u00f6ffentlicht als '+r.published_id+', Version '+r.version+' \\u2192 neu: Version '+(r.version+1)+'. Bisher freigegeben f\\u00fcr: '+(audText(r.audience_now)||'niemanden')):('Erste Ver\\u00f6ffentlichung als '+r.published_id),'muted'));
+  if(!r.changes.length){w.appendChild(el('div','Keine inhaltlichen \\u00c4nderungen.','ok'));return w;}
+  const t=el('div');render(t,r.changes,[['Feld',function(x){return x.field;}],['Bisher',function(x){return x.before==null?'\\u2013':el('pre',x.before,'code');}],['Neu',function(x){return x.after==null?'(entfernt)':el('pre',x.after,'code');}]]);
+  w.appendChild(t);return w;
+}
+async function loadResp(){
+  const box=document.getElementById('rs-box');
+  try{const d=await api('/admin/responsibilities');box.textContent='';box.className='';
+    const pick=function(scope,id,current){const s=el('select');const o0=el('option','\\u2013 zentral / Standard');o0.value='';s.appendChild(o0);
+      d.options.forEach(function(g){const o=el('option',g.name);o.value=g.id;o.selected=g.id===current;s.appendChild(o);});
+      s.addEventListener('change',async function(){try{await api('/admin/responsibilities',{method:'PUT',body:JSON.stringify({scope_type:scope,scope_id:id,approver_group_id:s.value})});msg('Zust\\u00e4ndigkeit gespeichert.');}catch(e){msg(e.message,true);}});return s;};
+    box.appendChild(el('div','Zielgruppen \\u2192 Approver-Gruppe des Fachbereichs','small'));
+    const t1=el('div');render(t1,d.groups,[['Zielgruppe',function(x){return x.name;}],['Entscheidet',function(x){return pick('group',x.id,x.approver_group_id);}]]);box.appendChild(t1);
+    if(d.connectors.length){box.appendChild(el('div','Konnektoren \\u2192 Datenverantwortliche','small'));
+      const t2=el('div');render(t2,d.connectors,[['Konnektor',function(x){return x.name;}],['Entscheidet',function(x){return pick('connector',x.key,x.approver_group_id);}]]);box.appendChild(t2);}
+  }catch(e){box.textContent=e.message;box.className='err';}
+}
+async function loadRecert(){
+  const box=document.getElementById('rc-box');
+  try{const d=await api('/recert');box.textContent='';box.className='';
+    if(!d.items.length){box.appendChild(el('p','Keine aktiven Zugriffe \\u00fcber den Self-Service.','muted'));return;}
+    d.items.forEach(function(cn){const card=el('div',null,'card');card.appendChild(el('strong',cn.name));card.appendChild(el('span',' '+cn.grants.length+' Zugriff(e)','muted small'));
+      const t=el('div');render(t,cn.grants,[
+        ['F\\u00fcr',function(g){return g.personal?((g.requester||{}).name||'?')+' (pers\\u00f6nlich)':audText(g.audience);}],
+        ['Beantragt von',function(g){return (g.requester||{}).name||'?';}],
+        ['Freigegeben',function(g){return fmt(g.approved_at)+((g.decided_by||{}).name?' von '+g.decided_by.name:'');}],
+        ['',function(g){const w=el('div');const cm=el('input');cm.type='text';cm.placeholder='Begr\\u00fcndung (optional)';const b=el('button','entziehen','danger');
+          b.onclick=async function(){b.disabled=true;try{await api('/recert/'+encodeURIComponent(g.request_id)+'/revoke',{method:'POST',body:JSON.stringify({comment:cm.value})});msg('Zugriff entzogen.');loadRecert();}catch(e){msg(e.message,true);b.disabled=false;}};
+          w.appendChild(cm);w.appendChild(b);return w;}]]);
+      card.appendChild(t);box.appendChild(card);});
+  }catch(e){box.textContent=e.message;box.className='err';}
+}
 function audiencePick(it){
   // Zielgruppen nur einschr\\u00e4nken (Haken entfernen); erweitern geht nur f\\u00fcr Admins \\u00fcber die API.
   if(it.kind==='connector'&&it.personal)return null;
@@ -2599,7 +3767,8 @@ async function loadStatus(){
     kv(dl,'Status',el('span',d.status,d.status==='ok'?'ok':d.status==='warning'?'warn':'err'));
     kv(dl,'Version',d.version);kv(dl,'Code (SHA-256)',el('span',d.code_sha256||'\\u2013','hash'));
     kv(dl,'Guard',d.guard);kv(dl,'Function aktiv',d.function_active?'ja':'nein');
-    kv(dl,'Freigaben in Bearbeitung',String(d.approving));kv(dl,'Ge\\u00e4nderte geteilte Objekte',d.share_drift_action==='revoke'?'Freigabe entziehen':'nur melden');
+    kv(dl,'Freigaben in Bearbeitung',String(d.approving));kv(dl,'Modelle teilen',d.share_mode==='copy'?'gepr\\u00fcfte Kopie':'Original freigeben');
+    kv(dl,'Aufbewahrung',d.retention_days?d.retention_days+' Tage':'unbegrenzt');if(d.schema_error)kv(dl,'Schema',el('span',d.schema_error,'err'));kv(dl,'Ge\\u00e4nderte geteilte Objekte',d.share_drift_action==='revoke'?'Freigabe entziehen':'nur melden');
     box.appendChild(dl);
     (d.problems||[]).forEach(function(p){box.appendChild(el('div',HEALTH[p]||p,'err small'));});
     (d.warnings||[]).forEach(function(p){box.appendChild(el('div',HEALTH[p]||p,'warn small'));});
@@ -2609,12 +3778,15 @@ async function loadStatus(){
     box.appendChild(el('p',pol?('Zuletzt gepr\\u00fcft: '+fmt(pol.checked_at)+' \\u2013 '+pol.violations.length+' Abweichung(en)'):'Noch nicht gepr\\u00fcft.','muted small'));
     if(pol&&pol.violations.length){const t=el('div');render(t,pol.violations,[['Bereich',function(x){return x.scope;}],['Recht',function(x){return x.permission;}],['Regel',function(x){return x.rule;}]]);box.appendChild(t);}
     const b=el('button','Rechte jetzt pr\\u00fcfen','sec');b.onclick=async function(){b.disabled=true;try{await api('/admin/policy-check',{method:'POST'});loadStatus();}catch(e){msg(e.message,true);b.disabled=false;}};
-    box.appendChild(b);
+    const mb=el('button','Wartung jetzt ausf\\u00fchren','sec');mb.style.marginLeft='6px';mb.onclick=async function(){mb.disabled=true;try{const r=await api('/admin/maintenance',{method:'POST'});msg('Wartung: '+JSON.stringify(r));loadStatus();}catch(e){msg(e.message,true);mb.disabled=false;}};
+    const pp=el('p');pp.appendChild(b);pp.appendChild(mb);box.appendChild(pp);
+    if(d.maintenance)box.appendChild(el('div','Letzte Wartung: '+fmt(d.maintenance.at),'muted small'));
   }catch(e){box.textContent=e.message;box.className='err';}
 }
 async function loadItems(){
   const d=await api('/my-items');items=d.items;const s=document.getElementById('sh-item');s.textContent='';
   document.getElementById('sh-title').textContent=(me.share_types.indexOf('skill')>=0?'Modell oder Skill':'Modell')+' freigeben';
+  if(me.share_mode==='copy')document.getElementById('sh-intro').textContent='Ver\\u00f6ffentlicht wird eine gepr\\u00fcfte Kopie Ihres Modells mit dem Stand beim Antrag. Ihr Original bleibt privat und Sie k\\u00f6nnen weiter daran arbeiten. \\u00c4nderungen ver\\u00f6ffentlichen Sie mit einem neuen Antrag.';
   const shareable=items.filter(function(i){return i.shareable;});
   if(!shareable.length){const o=el('option','Keine eigenen freigebbaren Objekte vorhanden');o.value='';s.appendChild(o);}
   ['model','skill'].forEach(function(t){const g=el('optgroup');g.label=t==='model'?'Modelle':'Skills';
@@ -2647,7 +3819,13 @@ document.getElementById('sk-src-paste').addEventListener('change',skillMode);
 document.getElementById('sk-source').addEventListener('change',prefillFromSource);
 function showCurrent(){
   const v=document.getElementById('sh-item').value;const it=items.find(function(i){return i.type+':'+i.id===v;});
-  document.getElementById('sh-current').textContent=it?('Aktuell freigegeben f\\u00fcr: '+(it.public?'alle':(audText(it.audience)||'niemanden (privat)'))):'';
+  const box=document.getElementById('sh-current');
+  if(!it){box.textContent='';return;}
+  if(it.type==='model'&&me.share_mode==='copy'){
+    if(it.blocked){box.textContent='Nicht freigebbar: '+it.blocked;return;}
+    box.textContent=it.published?('Ver\\u00f6ffentlicht als '+it.published.id+', Version '+(it.published.version||1)+', freigegeben f\\u00fcr: '+(audText(it.published.audience)||'niemanden')+'. Ein neuer Antrag ver\\u00f6ffentlicht Ihren aktuellen Stand als n\\u00e4chste Version.'):'Noch nicht ver\\u00f6ffentlicht. Ihr Original bleibt privat.';
+    return;}
+  box.textContent='Aktuell freigegeben f\\u00fcr: '+(it.public?'alle':(audText(it.audience)||'niemanden (privat)'));
 }
 document.getElementById('sh-item').addEventListener('change',showCurrent);
 function accessText(a){
@@ -2763,7 +3941,7 @@ function val(id){return document.getElementById(id).value;}
   if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
-    show(location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':first);
+    show(location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();
 })();
