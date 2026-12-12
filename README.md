@@ -12,7 +12,7 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 0.8.0 mit Phase 1 und 2 der Sicherheitsstrategie ([docs/sicherheit.md](docs/sicherheit.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL und Redis: je 58 von 58 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Dazu Smoke-Tests gegen nachgebaute Schnittstellen (224 Checks je Profil).
+> **Status:** Version 0.9.0 mit Phase 1 und 2 der Sicherheitsstrategie ([docs/sicherheit.md](docs/sicherheit.md)), Quellcode ab 0.9 in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL und Redis: je 58 von 58 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Dazu Smoke-Tests gegen nachgebaute Schnittstellen (226 Checks je Profil).
 
 ## Warum so und nicht nativ?
 
@@ -94,7 +94,12 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 ## Repository
 
 ```
-functions/workspace_self_service.py   Event-Function (eine Datei, inkl. Portalseite)
+functions/workspace_self_service.py   Event-Function zum Einspielen (gebaut, eine Datei inkl. Portalseite)
+src/wss/                              Quellcode der Function in Modulen (ab 0.9)
+ui/                                   Portalseite: index.html, style.css, app.js
+tools/build.py                        baut die Function aus src/ und ui/, prüft Regeln, ordnet Traceback-Zeilen zu
+tools/compare_ast.py                  Vergleich zweier Fassungen auf Syntaxbaum-Ebene (Reviews)
+docs/entwicklung.md                   Aufbau der Quellen, Build, Regeln, Fehlersuche
 docs/architektur.md                   Entscheidungen, Abläufe, Datenmodell, Sicherheit
 docs/installation.md                  Rechtekonzept, Installation, Abnahmetest
 docs/betrieb.md                       Replicas, Updates, Migration, Audit-Log, Fehlersuche, Rückbau
@@ -105,11 +110,16 @@ docs/integrationstests.md             Tests gegen echte Instanzen, Podman-Testum
 sql/postgresql/schema.sql             Tabellen und Indizes als SQL (für auto_migrate aus)
 tests/integration/                    Integrationstest und Testumgebungen (Podman, lokal)
 tests/smoke_test.py                   Smoke-Test gegen nachgebaute Schnittstellen (Profile 0.13 und 0.14)
+tests/test_build.py                   Test der Build-Regeln
 ```
+
+Änderungen am Code gehören nach `src/wss/` bzw. `ui/`, danach `python tools/build.py`. Die Datei unter `functions/` nicht von Hand ändern, der Smoke-Test bricht sonst ab. Details: [docs/entwicklung.md](docs/entwicklung.md).
 
 ## Tests
 
 ```bash
+python tools/build.py --check && python tests/test_build.py # Bundle aktuell, Build-Regeln (ohne Pakete)
+
 pip install -r tests/requirements.txt "fastapi==0.163.2"   # Profil 0.14
 python tests/smoke_test.py --profile 0.14
 

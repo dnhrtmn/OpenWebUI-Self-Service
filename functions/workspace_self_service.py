@@ -1,12 +1,16 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 0.8.0
+version: 0.9.0
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
 # ---------------------------------------------------------------------------
+# Diese Datei wird gebaut. Quellen: src/wss/ und ui/ im Repository OpenWebUI-Self-Service,
+# Build: python tools/build.py. Bitte dort ändern, nicht hier (docs/entwicklung.md).
+# Eine Bundle-Zeile aus einem Traceback ordnet python tools/build.py --where <zeile> zu.
+#
 # Antragsarten
 #   knowledge  Neue Wissensdatenbank. Anlage nach Freigabe, Owner = Antragsteller:in.
 #              Guard auf POST /api/v1/knowledge/create.
@@ -33,43 +37,43 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 # je Zielgruppe und Konnektor, Rezertifizierung von Konnektor-Zugriffen, Aufbewahrungsfristen,
 # trennbare Datenbankmigrationen (sql/).
 #
-# Aufbau
-#   1. Persistenz (Tabelle kb_selfservice_request, Name aus Kompatibilität)
-#   2. Einstellungen, Rollen, Hilfsfunktionen
-#   3. Statische Prüfung von Tools und Skills (ohne Ausführung)
-#   4. Benachrichtigung über die Open-WebUI-Inbox
-#   5. Fachlogik je Antragsart
-#   6. Routen (Seite, JSON-API, Guard)
-#   7. Event-Function
+# Aufbau (src/wss/, Reihenfolge im Bundle)
+#   core.py         Konstanten, Labels, Zustand je Replica
+#   db.py           Tabellen, Migration, atomare Zustandswechsel
+#   settings.py     Valves, Präfix, Antragsarten an/aus
+#   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
+#   security.py     Bearer-Pflicht, Audit, Hashes, Rate-Limit
+#   items.py        eigene Modelle und Skills
+#   connectors.py   Konnektoren und Katalog
+#   analysis/       statische Prüfung von Tools und Skills (ohne Ausführung)
+#   notify.py       Open-WebUI-Inbox
+#   submit.py       Anträge anlegen
+#   fingerprint.py  Fingerabdruck für die Drift-Erkennung
+#   kinds/          Fachlogik je Antragsart
+#   approval.py     Freigeben und Ablehnen
+#   recert.py       Rezertifizierung von Konnektor-Zugriffen
+#   ops/            Recovery, Drift, Compliance, Aufbewahrung, Hintergrund-Task, Health
+#   web/            Seite, JSON-API, Guard, Einhängen der Routen
+#   event.py        Event-Function
+#   ui/             Portal-Seite (index.html, style.css, app.js)
 #
-# Gegen den Quellcode von Open WebUI v0.13.0 und v0.14.0 geprüft, nicht gegen
-# eine laufende Instanz. Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
+# Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
+# Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
 # ---------------------------------------------------------------------------
 
-import ast
-import asyncio
-import hashlib
-import json
+
+# ===========================================================================
+# src/wss/core.py
+# ===========================================================================
+# Gemeinsame Konstanten, Labels und der Zustand je Replica.
+#
+# _STATE und _RATE gelten je Replica und Prozess. Was über Replicas hinweg gelten muss, liegt in
+# der Datenbank (db.py) oder in Redis (security._rate_limit).
+
 import logging
 import re
 import time
-import uuid
-from typing import Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import JSON, BigInteger, Column, Index, MetaData, Table, Text, and_, func, insert, or_, select, text, update
-from sqlalchemy.exc import IntegrityError
-
-from open_webui.env import DATABASE_SCHEMA
-from open_webui.events import EVENTS, publish_event
-from open_webui.internal.db import get_async_db_context
-from open_webui.models.functions import Functions
-from open_webui.models.groups import Groups
-from open_webui.models.knowledge import KnowledgeForm, Knowledges
-from open_webui.models.users import Users
-from open_webui.utils.auth import bearer_security, get_current_user, get_verified_user
 
 try:  # Teams gibt es erst ab Open WebUI 0.14 (Access-Grant-Principal "team")
     from open_webui.models.teams import Teams
@@ -84,7 +88,7 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
@@ -122,9 +126,40 @@ _STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": 
 _RATE: dict = {}  # Rate-Limit ohne Redis: {(bucket, user, minute): count} je Replica
 _FALLBACK_ID = re.sub(r"^function_(.+?)(_[0-9a-f]{32})?$", r"\1", __name__)
 
+
+def _csv(value: str) -> list[str]:
+    return [x.strip() for x in (value or "").split(",") if x.strip()]
+
+
+def _now() -> int:
+    return int(time.time())
+
+
 # ===========================================================================
-# 1. Persistenz
+# src/wss/db.py
 # ===========================================================================
+# Persistenz: Tabellen, Migration und atomare Zustandswechsel.
+#
+# Die Antragstabelle heißt aus Kompatibilität kb_selfservice_request. Ab 0.7 sichern partielle
+# Unique-Indizes die Eindeutigkeit offener Anträge über Replicas ab, Statuswechsel laufen als
+# Compare-and-Swap (_transition). sql/generate_schema.py erzeugt aus diesen Tabellen das SQL-Skript
+# für Umgebungen ohne DDL-Rechte (auto_migrate aus).
+
+import asyncio
+from typing import Optional
+
+from fastapi import HTTPException
+from sqlalchemy import (
+    JSON, BigInteger, Column, Index, MetaData, Table, Text, and_, func, insert, select, text, update,
+)
+from sqlalchemy.exc import IntegrityError
+
+from open_webui.env import DATABASE_SCHEMA
+from open_webui.internal.db import get_async_db_context
+
+# from .core import LIMIT_STATES, _STATE, log, _now
+
+
 _META = MetaData(schema=DATABASE_SCHEMA)  # eigenes MetaData: nicht in Open WebUIs Alembic-Base
 T = Table(
     "kb_selfservice_request",  # Name seit 0.1 unverändert (bestehende Installationen)
@@ -375,14 +410,17 @@ async def _transition(req_id: str, from_states: tuple, values: dict) -> Optional
 
 
 # ===========================================================================
-# 2. Einstellungen, Rollen, Hilfsfunktionen
+# src/wss/settings.py
 # ===========================================================================
-def _csv(value: str) -> list[str]:
-    return [x.strip() for x in (value or "").split(",") if x.strip()]
+# Valves lesen (mit Cache je Replica), Routen-Präfix prüfen, Antragsarten an oder aus.
 
+import hashlib
+# import time
 
-def _now() -> int:
-    return int(time.time())
+from open_webui.models.functions import Functions
+
+# from .core import CACHE_TTL, _FALLBACK_ID, PREFIX_RE, RESERVED_PREFIXES, _STATE, log
+# from .event import Event
 
 
 def _clean_prefix(p: str) -> str:
@@ -425,6 +463,27 @@ def _kind_enabled(kind: str, v: dict) -> bool:
     return bool(v.get(f"enable_{kind}", True))
 
 
+# ===========================================================================
+# src/wss/access.py
+# ===========================================================================
+# Rollen, Zuständigkeiten und Zielgruppen.
+#
+# Wer beantragen und wer entscheiden darf: zentrale Approver, Admins, ab 0.8 Fachbereiche je
+# Zielgruppe (S15) und Datenverantwortliche je Konnektor (K5). Dazu Hilfen für access_grants.
+
+# import time
+
+from pydantic import BaseModel
+from sqlalchemy import select
+
+# from open_webui.internal.db import get_async_db_context
+from open_webui.models.groups import Groups
+from open_webui.models.users import Users
+
+# from .core import ADMIN_KINDS, CACHE_TTL, _STATE, Teams, _csv, log
+# from .db import T_RESP
+
+
 async def _is_approver(user, v: dict) -> bool:
     """Approver für Wissensdatenbanken und Freigaben (Teilen)."""
     if user.role == "admin" and v["admins_can_approve"]:
@@ -446,7 +505,6 @@ def _admin_kinds(v: dict) -> tuple:
     return ADMIN_KINDS + (("connector",) if v.get("connector_reviewers", "admins") == "admins" else ())
 
 
-# ---- Zuständigkeiten (ab 0.8) ----
 async def _responsibilities() -> dict[tuple, str]:
     c = _STATE["resp"]
     if c and time.monotonic() - c["at"] < CACHE_TTL:
@@ -595,6 +653,35 @@ def _grant_tuples(grants) -> list[tuple]:
     return out
 
 
+async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], current: set) -> list[dict]:
+    """Grants einzeln und idempotent ergänzen (S10); liefert die tatsächlich neu gesetzten."""
+    from open_webui.models.access_grants import AccessGrants
+
+    added = []
+    for g in grants:
+        key = (g["principal_type"], g["principal_id"], g.get("permission", "read"))
+        if key in current:
+            continue
+        await AccessGrants.grant_access(resource_type, resource_id, key[0], key[1], key[2])
+        added.append({"principal_type": key[0], "principal_id": key[1], "permission": key[2]})
+    return added
+
+
+# ===========================================================================
+# src/wss/security.py
+# ===========================================================================
+# Bearer-Pflicht für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit.
+
+# import hashlib
+import json
+# import time
+# from typing import Optional
+
+from fastapi import HTTPException, Request
+
+# from .core import _RATE, SOURCE, log, _now
+
+
 def _require_bearer(request: Request) -> None:
     # CSRF-Härtung wie bei Prune: zustandsändernde Aufrufe nie nur per Cookie.
     if not request.headers.get("authorization", "").lower().startswith("bearer "):
@@ -668,7 +755,15 @@ async def _rate_limit(request: Request, user, bucket: str, v: dict) -> None:
         raise HTTPException(status_code=429, detail="Zu viele Aufrufe. Bitte eine Minute warten.")
 
 
-# ---- eigene Modelle und Skills (für Freigabe-Anträge) ----
+# ===========================================================================
+# src/wss/items.py
+# ===========================================================================
+# Eigene Modelle und Skills der Antragsteller:innen (Grundlage für Freigabe-Anträge).
+
+# from .core import log
+# from .access import _grant_tuples
+
+
 async def _get_item(target_type: str, target_id: str):
     if target_type == "model":
         from open_webui.models.models import Models
@@ -703,7 +798,30 @@ async def _owned_items(user) -> list[dict]:
     return out
 
 
-# ---- Konnektoren (tool_server.connections) ----
+# ===========================================================================
+# src/wss/connectors.py
+# ===========================================================================
+# Konnektoren aus tool_server.connections und der Katalog dazu.
+#
+# Katalogangaben der Admins liegen in einer eigenen Tabelle (db.T_CONN), damit die Function die
+# Verbindungsdaten nur für Freigaben anfasst. Der Katalog gibt keine Geheimnisse aus (key, headers,
+# OAuth-Daten).
+
+# import hashlib
+# import re
+
+# from pydantic import BaseModel
+from sqlalchemy import insert, select, update
+
+# from open_webui.internal.db import get_async_db_context
+# from open_webui.models.groups import Groups
+
+# from .core import AUTH_LABEL, ROUTE_LABEL, log, _now
+# from .db import T, T_CONN, _list
+# from .settings import _kind_enabled
+# from .access import _audience_names, _grant_tuples
+
+
 async def _connections() -> list[dict]:
     from open_webui.models.config import Config
 
@@ -876,8 +994,15 @@ async def _catalog(user, v: dict) -> list[dict]:
 
 
 # ===========================================================================
-# 3. Statische Code-Analyse für Tools (ast.parse, keine Ausführung)
+# src/wss/analysis/tool.py
 # ===========================================================================
+# Statische Prüfung eingereichten Tool-Codes mit ast.parse, ohne Ausführung.
+#
+# Hinweise mit hohem Risiko (HIGH_RISK) verlangen bei der Freigabe eine ausdrückliche Bestätigung (S02).
+
+import ast
+
+
 RISKY_MODULES = {
     "subprocess": "startet Prozesse",
     "os": "Betriebssystem-Zugriff",
@@ -969,8 +1094,20 @@ def _analyze_tool(content: str) -> dict:
     return result
 
 
-# ---- Skills: SKILL.md + Dateien, Prüfung per Textmuster (Skills werden nicht ausgeführt,
-#      können das Modell aber anleiten, Befehle mit den Werkzeugen der Nutzer:innen auszuführen)
+# ===========================================================================
+# src/wss/analysis/skill.py
+# ===========================================================================
+# Prüfung eingereichter Skills (SKILL.md und Dateien) per Textmuster.
+#
+# Skills werden nicht ausgeführt, können das Modell aber anleiten, Befehle mit den Werkzeugen der
+# Nutzer:innen auszuführen.
+
+# import re
+# from typing import Optional
+
+# from .tool import _analyze_tool
+
+
 SCRIPT_EXTENSIONS = (".py", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".js", ".mjs", ".ts",
                      ".rb", ".pl", ".php", ".lua", ".go", ".rs")
 SKILL_PATTERNS = [
@@ -1086,6 +1223,18 @@ def _analyze_skill(files: list[dict], v: Optional[dict] = None) -> dict:
     return result
 
 
+# ===========================================================================
+# src/wss/analysis/run.py
+# ===========================================================================
+# Prüfungen im Thread-Pool mit Zeitlimit ausführen, damit der Event-Loop frei bleibt (S05).
+
+# import asyncio
+
+# from fastapi import HTTPException
+
+# from ..core import ANALYZE_TIMEOUT
+
+
 async def _run_analysis(fn, *args):
     """Statische Prüfung im Thread-Pool mit Zeitlimit, damit der Event-Loop frei bleibt (S05)."""
     try:
@@ -1095,8 +1244,15 @@ async def _run_analysis(fn, *args):
 
 
 # ===========================================================================
-# 4. Benachrichtigung (nur Open-WebUI-Inbox)
+# src/wss/notify.py
 # ===========================================================================
+# Benachrichtigungen, nur über die Open-WebUI-Inbox.
+
+# from open_webui.internal.db import get_async_db_context
+
+# from .core import TARGET_LABEL, log
+
+
 async def _inbox(user_ids: set[str], message: str, key: str, v: dict) -> None:
     if not v["notify_inbox"] or not user_ids:
         return
@@ -1129,8 +1285,22 @@ def _describe(rec: dict) -> str:
 
 
 # ===========================================================================
-# 5. Fachlogik
+# src/wss/submit.py
 # ===========================================================================
+# Anträge anlegen: Limits, Konflikte mit offenen Anträgen, Benachrichtigung der Prüfenden.
+
+import uuid
+# from typing import Optional
+
+# from fastapi import HTTPException
+
+# from .core import ADMIN_KINDS, _STATE, _now
+# from .db import _insert_checked
+# from .access import _clean_audience, _reviewers_for, _user_audiences
+# from .security import _audit, _sha256_of
+# from .notify import _describe, _inbox
+
+
 async def _create_request(
     user,
     *,
@@ -1182,13 +1352,17 @@ async def _create_request(
     return rec
 
 
-async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
-    failed = await _transition(req_id, ("approving",), {"status": "failed"})
-    _audit("failed", failed or claimed, approver, detail=detail)
-    raise HTTPException(status_code=status_code, detail=f"{detail} Der Antrag steht auf „Fehler“ und kann erneut freigegeben werden.")
+# ===========================================================================
+# src/wss/fingerprint.py
+# ===========================================================================
+# Fingerabdruck freigegebener Objekte für die Drift-Erkennung (S03).
+
+# import hashlib
+# import json
+
+# from pydantic import BaseModel
 
 
-# ---- Fingerabdruck freigegebener Objekte (Drift-Erkennung, S03) ----
 DRIFT_IGNORE_META = {"profile_image_url", "description", "tags"}
 
 
@@ -1208,6 +1382,22 @@ def _item_hash(target_type: str, item) -> str:
     else:  # skill
         data = {"content": getattr(item, "content", None), "files": (getattr(item, "data", None) or {}).get("files")}
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+# ===========================================================================
+# src/wss/kinds/knowledge.py
+# ===========================================================================
+# Wissensdatenbank anlegen, Owner ist die antragstellende Person.
+
+from fastapi import Request
+
+from open_webui.events import EVENTS, publish_event
+# from open_webui.models.groups import Groups
+from open_webui.models.knowledge import KnowledgeForm, Knowledges
+
+# from ..core import SOURCE, log
+# from ..db import _set_values
+# from ..access import _grants
 
 
 async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
@@ -1243,21 +1433,30 @@ async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v
     }
 
 
-async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], current: set) -> list[dict]:
-    """Grants einzeln und idempotent ergänzen (S10); liefert die tatsächlich neu gesetzten."""
-    from open_webui.models.access_grants import AccessGrants
+# ===========================================================================
+# src/wss/kinds/share.py
+# ===========================================================================
+# Eigene Modelle und Skills mit Gruppen oder Teams teilen.
+#
+# share_mode copy (Standard ab 0.8): versionierte, geprüfte Kopie mit der ID <Original-ID>-freigabe,
+# das Original bleibt privat. share_mode grant: das Original selbst freigeben (Verhalten bis 0.7).
 
-    added = []
-    for g in grants:
-        key = (g["principal_type"], g["principal_id"], g.get("permission", "read"))
-        if key in current:
-            continue
-        await AccessGrants.grant_access(resource_type, resource_id, key[0], key[1], key[2])
-        added.append({"principal_type": key[0], "principal_id": key[1], "permission": key[2]})
-    return added
+# import hashlib
+# import json
+# from typing import Optional
+
+# from fastapi import Request
+
+# from open_webui.events import EVENTS, publish_event
+
+# from ..core import RELEASE_SUFFIX, SOURCE, TARGET_LABEL, log, _now
+# from ..db import T, _list, _set_values
+# from ..access import _grant_each, _grant_tuples, _grants
+# from ..items import _get_item
+# from ..notify import _describe
+# from ..fingerprint import _dump, _item_hash
 
 
-# ---- Versionierte Modellfreigaben (S03, ab 0.8) ----
 def _snapshot(item) -> dict:
     """Stand des Originals beim Einreichen. Veröffentlicht wird genau dieser Stand."""
     meta = {k: val for k, val in _dump(getattr(item, "meta", None)).items() if k != "self_service"}
@@ -1397,6 +1596,18 @@ async def _do_share(request: Request, approver, rec: dict, audience: list, v: di
     }
 
 
+# ===========================================================================
+# src/wss/kinds/tool.py
+# ===========================================================================
+# Eingereichtes Tool anlegen. Owner wird die freigebende Admin-Person, die antragstellende
+# Person erhält Lesezugriff.
+
+# from fastapi import Request
+
+# from ..access import _grant_each, _grant_tuples, _grants
+# from ..notify import _describe
+
+
 async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
     from open_webui.models.tools import ToolForm, Tools
     from open_webui.routers import tools as core_tools
@@ -1422,6 +1633,17 @@ async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dic
     }
 
 
+# ===========================================================================
+# src/wss/kinds/skill.py
+# ===========================================================================
+# Eingereichten Skill anlegen. Wie bei Tools wird die freigebende Admin-Person Owner.
+
+# from fastapi import Request
+
+# from ..access import _grant_each, _grant_tuples, _grants
+# from ..notify import _describe
+
+
 async def _do_skill(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
     from open_webui.models.skills import SkillForm, Skills
     from open_webui.routers import skills as core_skills
@@ -1445,6 +1667,27 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
         "values": {"target_id": getattr(skill, "id", rec["target_id"])},
         "message": f"Ihr {_describe(rec)} wurde geprüft und freigegeben. Er steht im Chat zur Verfügung.",
     }
+
+
+# ===========================================================================
+# src/wss/kinds/connector.py
+# ===========================================================================
+# Zugriff auf einen Konnektor: ergänzt die access_grants der Verbindung in
+# tool_server.connections.
+
+# import hashlib
+# import json
+# from typing import Optional
+
+# from fastapi import Request
+
+# from open_webui.events import EVENTS, publish_event
+
+# from ..core import SOURCE, log
+# from ..access import _grants
+# from ..security import _audit
+# from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _persistent_connections
+# from ..notify import _describe
 
 
 def _list_sha(conns: list) -> str:
@@ -1512,6 +1755,41 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
     who = "Sie" if personal else "die gewählten Gruppen"
     return {"values": {"payload": {**(rec.get("payload") or {}), "granted": wanted}},
             "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. {who} können ihn jetzt im Chat nutzen."}
+
+
+# ===========================================================================
+# src/wss/approval.py
+# ===========================================================================
+# Freigeben und Ablehnen.
+#
+# Prüfung zum Freigabezeitpunkt (_precheck), atomarer Wechsel nach approving, Ausführung über
+# HANDLERS, bei Fehlern Status failed (erneut freigebbar).
+
+# from typing import Optional
+
+# from fastapi import HTTPException, Request
+
+# from open_webui.models.users import Users
+
+# from .core import ADMIN_KINDS, OPEN_STATES, VERIFIED_ROLES, log, _now
+# from .db import _get, _transition
+# from .settings import _kind_enabled
+# from .access import _audience_names, _clean_audience, _decide_ctx, _share_types, _user_audiences
+# from .security import _audit, _sha256_of
+# from .analysis.skill import _analyze_skill
+# from .analysis.run import _run_analysis
+# from .notify import _describe, _inbox
+# from .kinds.knowledge import _do_knowledge
+# from .kinds.share import _do_share, _snapshot_sha
+# from .kinds.tool import _do_tool
+# from .kinds.skill import _do_skill
+# from .kinds.connector import _connector_status, _do_connector
+
+
+async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
+    failed = await _transition(req_id, ("approving",), {"status": "failed"})
+    _audit("failed", failed or claimed, approver, detail=detail)
+    raise HTTPException(status_code=status_code, detail=f"{detail} Der Antrag steht auf „Fehler“ und kann erneut freigegeben werden.")
 
 
 HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill,
@@ -1647,7 +1925,139 @@ async def _reject(approver, rec: dict, comment: str, v: dict):
     return done
 
 
-# ---- Recovery unterbrochener Freigaben (S09) ----
+# ===========================================================================
+# src/wss/recert.py
+# ===========================================================================
+# Rezertifizierung von Konnektor-Zugriffen (K5, ab 0.8).
+#
+# Liste für Datenverantwortliche und Admins, Entziehen, Erinnerungen alle recertify_days.
+
+# from typing import Optional
+
+# from fastapi import HTTPException, Request
+
+# from .core import _STATE, log, _now
+# from .db import T, _list, _state_claim, _transition
+# from .access import _audience_names, _group_member_ids, _member_ids, _responsibilities
+# from .security import _audit
+# from .connectors import _conn_config, _conn_key, _connections
+# from .notify import _inbox
+# from .kinds.connector import _connector_wanted, _list_sha
+# from .web.common import _users_map
+
+
+async def _recert_scope(user) -> Optional[set[str]]:
+    """Katalog-Schlüssel, für die die Person Datenverantwortliche:r ist; None = alle (Admin)."""
+    if user.role == "admin":
+        return None
+    member = await _member_ids(user)
+    return {sid for (st, sid), gid in (await _responsibilities()).items() if st == "connector" and gid in member}
+
+
+async def _recert_list(user) -> list[dict]:
+    scope = await _recert_scope(user)
+    if scope is not None and not scope:
+        return []
+    recs = [r for r in await _list(T.c.kind == "connector", T.c.status == "approved", limit=5000)
+            if scope is None or r["target_id"] in scope]
+    names = await _audience_names()
+    users = await _users_map({r["user_id"] for r in recs} | {r.get("decided_by") for r in recs})
+    by_key: dict[str, dict] = {}
+    for r in recs:
+        p = r.get("payload") or {}
+        e = by_key.setdefault(r["target_id"], {"key": r["target_id"], "name": r["name"], "grants": []})
+        e["grants"].append({
+            "request_id": r["id"], "requester": users.get(r["user_id"]), "personal": bool(p.get("personal")),
+            "audience": [{**a, "name": names.get((a["type"], a["id"]), a["id"])} for a in r.get("audience") or []],
+            "approved_at": r.get("decided_at"), "decided_by": users.get(r.get("decided_by")),
+        })
+    return sorted(by_key.values(), key=lambda e: e["name"].lower())
+
+
+async def _recert_revoke(request: Request, actor, rec: dict, comment: str, v: dict) -> dict:
+    """Über den Self-Service gesetzten Konnektor-Grant wieder entziehen (nur diese Einträge der einen Verbindung)."""
+    from open_webui.models.config import Config
+
+    p = dict(rec.get("payload") or {})
+    granted = p.get("granted") or _connector_wanted(rec, rec.get("audience") or [])
+    # Erst den Status setzen (genau ein Aufruf gewinnt), dann die Verbindung ändern
+    p["recert"] = {"at": _now(), "by": actor.id, "comment": (comment or "")[:500]}
+    done = await _transition(rec["id"], ("approved",), {"status": "revoked", "payload": p})
+    if done is None:
+        raise HTTPException(status_code=409, detail="Zugriff ist nicht mehr aktiv.")
+    conns = await _connections()
+    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
+    if idx is not None:
+        before_sha = _list_sha(conns)
+        conn = dict(conns[idx])
+        config = _conn_config(conn)
+        before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
+        drop = {(g["principal_type"], g["principal_id"], g.get("permission", "read")) for g in granted}
+        config["access_grants"] = [g for g in before if (g.get("principal_type"), g.get("principal_id"),
+                                                         g.get("permission")) not in drop]
+        conn["config"] = config
+        conns[idx] = conn
+        _audit("connector_write", done, actor, grants_before=before, grants_removed=granted,
+               list_sha256_before=before_sha, list_sha256_after=_list_sha(conns))
+        try:
+            await Config.upsert({"tool_server.connections": conns})
+        except Exception as e:  # Status zurücksetzen, damit Anzeige und Verbindung übereinstimmen
+            await _transition(rec["id"], ("revoked",), {"status": "approved", "payload": rec.get("payload")})
+            log.exception("self-service: Entzug %s fehlgeschlagen: %s", rec["id"], e)
+            raise HTTPException(status_code=500, detail="Entzug fehlgeschlagen, Zugriff unverändert.")
+    _audit("revoked_recert", done, actor, comment=comment)
+    await _inbox({rec["user_id"]}, f"Ihr Zugriff auf Konnektor „{rec['name']}“ wurde bei der Überprüfung entzogen."
+                 + (f" Begründung: {comment}" if comment else ""), f"wss:{rec['id']}:recert", v)
+    return done
+
+
+async def _recert_remind(v: dict) -> int:
+    days = int(v.get("recertify_days") or 0)
+    if days <= 0:
+        return 0
+    resp = await _responsibilities()
+    counts: dict[str, tuple] = {}
+    for r in await _list(T.c.kind == "connector", T.c.status == "approved", limit=5000):
+        n, name = counts.get(r["target_id"], (0, r["name"]))
+        counts[r["target_id"]] = (n + 1, name)
+    sent = 0
+    for key, (n, name) in counts.items():
+        owners = resp.get(("connector", key))
+        if not owners or not await _state_claim(f"recert:{key}", days * 86400):
+            continue
+        await _inbox(await _group_member_ids(owners), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
+                     f"Bitte prüfen, ob sie noch nötig sind: {_STATE['prefix']}#recert", f"wss:recert:{key}:{_now()}", v)
+        sent += 1
+    return sent
+
+
+# ===========================================================================
+# src/wss/ops/recovery.py
+# ===========================================================================
+# Recovery unterbrochener Freigaben (S09).
+#
+# Anträge, die länger als RECOVERY_AFTER in approving stehen, werden gegen den Ist-Zustand in
+# Open WebUI abgeglichen.
+
+# from typing import Optional
+
+# from sqlalchemy import select
+
+# from open_webui.internal.db import get_async_db_context
+from open_webui.models.knowledge import Knowledges
+
+# from ..core import RECOVERY_AFTER, _STATE, log, _now
+# from ..db import T, _list, _transition
+# from ..access import _grant_tuples, _grants
+# from ..security import _audit
+# from ..items import _get_item
+# from ..connectors import _conn_config
+# from ..notify import _describe, _inbox
+# from ..fingerprint import _item_hash
+# from ..kinds.share import _release_meta, _release_of
+# from ..kinds.connector import _connector_status, _connector_wanted
+
+
 async def _find_knowledge(rec: dict) -> Optional[str]:
     try:
         from open_webui.models.knowledge import Knowledge
@@ -1741,7 +2151,22 @@ async def _reconcile(v: dict) -> int:
     return n
 
 
-# ---- Drift-Erkennung: geteilte Modelle/Skills (S03) und Konnektor-Grants (K2) ----
+# ===========================================================================
+# src/wss/ops/drift.py
+# ===========================================================================
+# Drift-Erkennung: geteilte Modelle und Skills (S03) sowie Konnektor-Grants (K2).
+
+# from ..core import log, _now
+# from ..db import T, _list, _set_values, _transition
+# from ..access import _admin_user_ids, _approver_user_ids, _grants
+# from ..security import _audit
+# from ..items import _get_item
+# from ..connectors import _conn_config, _conn_key, _connections
+# from ..notify import _describe, _inbox
+# from ..fingerprint import _item_hash
+# from ..kinds.connector import _connector_wanted
+
+
 async def _check_share_drift(target_type: str, target_id: str, v: dict) -> int:
     from open_webui.models.access_grants import AccessGrants
 
@@ -1834,7 +2259,23 @@ async def _check_connector_grants(v: dict) -> int:
     return n
 
 
-# ---- Compliance-Check der Open-WebUI-Rechte (S12) ----
+# ===========================================================================
+# src/wss/ops/policy.py
+# ===========================================================================
+# Compliance-Check der Open-WebUI-Rechte gegen die Rechte-Policy (S12).
+
+# import hashlib
+# import json
+# from typing import Optional
+
+# from open_webui.models.groups import Groups
+
+# from ..core import _STATE, _csv, log, _now
+# from ..db import _state_swap
+# from ..access import _admin_user_ids
+# from ..notify import _inbox
+
+
 POLICY_FORBIDDEN = ("workspace.tools", "workspace.tools_import", "sharing.models", "sharing.public_models",
                     "sharing.knowledge", "sharing.public_knowledge", "sharing.tools", "sharing.public_tools",
                     "sharing.skills", "sharing.public_skills")
@@ -1899,7 +2340,20 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
     return result
 
 
-# ---- Aufbewahrungsfristen (S13, ab 0.8) ----
+# ===========================================================================
+# src/wss/ops/retention.py
+# ===========================================================================
+# Aufbewahrungsfristen (S13, ab 0.8).
+#
+# Inhalte entschiedener Anträge (Code, Dateien, Begründung) nach retention_days löschen; Hash und
+# Entscheidung bleiben (PURGE_KEEP).
+
+# import json
+
+# from ..core import FINAL_STATES, PURGE_KEEP, SOURCE, log, _now
+# from ..db import T, _list, _set_values
+
+
 async def _purge(v: dict) -> int:
     """Inhalte entschiedener Anträge nach retention_days löschen; Hash, Metadaten und Entscheidung bleiben."""
     days = int(v.get("retention_days") or 0)
@@ -1923,93 +2377,26 @@ async def _purge(v: dict) -> int:
     return len(rows)
 
 
-# ---- Rezertifizierung von Konnektor-Zugriffen (K5, ab 0.8) ----
-async def _recert_scope(user) -> Optional[set[str]]:
-    """Katalog-Schlüssel, für die die Person Datenverantwortliche:r ist; None = alle (Admin)."""
-    if user.role == "admin":
-        return None
-    member = await _member_ids(user)
-    return {sid for (st, sid), gid in (await _responsibilities()).items() if st == "connector" and gid in member}
+# ===========================================================================
+# src/wss/ops/maintenance.py
+# ===========================================================================
+# Hintergrund-Task je Replica.
+#
+# Abgleich hängender Freigaben alle MAINT_INTERVAL Sekunden, stündlich zusätzlich Drift,
+# Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check und Aufbewahrung.
+
+# import asyncio
+# import time
+
+# from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, _STATE, log, _now
+# from ..settings import _kind_enabled, _settings
+# from ..recert import _recert_remind
+# from .recovery import _reconcile
+# from .drift import _check_connector_grants, _sweep_share_drift
+# from .policy import _policy_check
+# from .retention import _purge
 
 
-async def _recert_list(user) -> list[dict]:
-    scope = await _recert_scope(user)
-    if scope is not None and not scope:
-        return []
-    recs = [r for r in await _list(T.c.kind == "connector", T.c.status == "approved", limit=5000)
-            if scope is None or r["target_id"] in scope]
-    names = await _audience_names()
-    users = await _users_map({r["user_id"] for r in recs} | {r.get("decided_by") for r in recs})
-    by_key: dict[str, dict] = {}
-    for r in recs:
-        p = r.get("payload") or {}
-        e = by_key.setdefault(r["target_id"], {"key": r["target_id"], "name": r["name"], "grants": []})
-        e["grants"].append({
-            "request_id": r["id"], "requester": users.get(r["user_id"]), "personal": bool(p.get("personal")),
-            "audience": [{**a, "name": names.get((a["type"], a["id"]), a["id"])} for a in r.get("audience") or []],
-            "approved_at": r.get("decided_at"), "decided_by": users.get(r.get("decided_by")),
-        })
-    return sorted(by_key.values(), key=lambda e: e["name"].lower())
-
-
-async def _recert_revoke(request: Request, actor, rec: dict, comment: str, v: dict) -> dict:
-    """Über den Self-Service gesetzten Konnektor-Grant wieder entziehen (nur diese Einträge der einen Verbindung)."""
-    from open_webui.models.config import Config
-
-    p = dict(rec.get("payload") or {})
-    granted = p.get("granted") or _connector_wanted(rec, rec.get("audience") or [])
-    # Erst den Status setzen (genau ein Aufruf gewinnt), dann die Verbindung ändern
-    p["recert"] = {"at": _now(), "by": actor.id, "comment": (comment or "")[:500]}
-    done = await _transition(rec["id"], ("approved",), {"status": "revoked", "payload": p})
-    if done is None:
-        raise HTTPException(status_code=409, detail="Zugriff ist nicht mehr aktiv.")
-    conns = await _connections()
-    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
-    if idx is not None:
-        before_sha = _list_sha(conns)
-        conn = dict(conns[idx])
-        config = _conn_config(conn)
-        before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
-        drop = {(g["principal_type"], g["principal_id"], g.get("permission", "read")) for g in granted}
-        config["access_grants"] = [g for g in before if (g.get("principal_type"), g.get("principal_id"),
-                                                         g.get("permission")) not in drop]
-        conn["config"] = config
-        conns[idx] = conn
-        _audit("connector_write", done, actor, grants_before=before, grants_removed=granted,
-               list_sha256_before=before_sha, list_sha256_after=_list_sha(conns))
-        try:
-            await Config.upsert({"tool_server.connections": conns})
-        except Exception as e:  # Status zurücksetzen, damit Anzeige und Verbindung übereinstimmen
-            await _transition(rec["id"], ("revoked",), {"status": "approved", "payload": rec.get("payload")})
-            log.exception("self-service: Entzug %s fehlgeschlagen: %s", rec["id"], e)
-            raise HTTPException(status_code=500, detail="Entzug fehlgeschlagen, Zugriff unverändert.")
-    _audit("revoked_recert", done, actor, comment=comment)
-    await _inbox({rec["user_id"]}, f"Ihr Zugriff auf Konnektor „{rec['name']}“ wurde bei der Überprüfung entzogen."
-                 + (f" Begründung: {comment}" if comment else ""), f"wss:{rec['id']}:recert", v)
-    return done
-
-
-async def _recert_remind(v: dict) -> int:
-    days = int(v.get("recertify_days") or 0)
-    if days <= 0:
-        return 0
-    resp = await _responsibilities()
-    counts: dict[str, tuple] = {}
-    for r in await _list(T.c.kind == "connector", T.c.status == "approved", limit=5000):
-        n, name = counts.get(r["target_id"], (0, r["name"]))
-        counts[r["target_id"]] = (n + 1, name)
-    sent = 0
-    for key, (n, name) in counts.items():
-        owners = resp.get(("connector", key))
-        if not owners or not await _state_claim(f"recert:{key}", days * 86400):
-            continue
-        await _inbox(await _group_member_ids(owners), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
-                     f"Bitte prüfen, ob sie noch nötig sind: {_STATE['prefix']}#recert", f"wss:recert:{key}:{_now()}", v)
-        sent += 1
-    return sent
-
-
-# ---- Hintergrund-Task je Replica ----
 async def _maintenance_once(v: dict, hourly: bool) -> dict:
     out = {"reconciled": await _reconcile(v)}
     if hourly:
@@ -2051,7 +2438,15 @@ def _start_maintenance(app) -> None:
         app.state._wss_maintenance = asyncio.create_task(_maintenance_loop())
 
 
-# ---- Health ----
+# ===========================================================================
+# src/wss/ops/health.py
+# ===========================================================================
+# Zustand für /api/health und den Admin-Status, ohne personenbezogene Daten.
+
+# from ..core import _STATE, VERSION, log, _now
+# from ..settings import _settings
+
+
 async def _health() -> tuple[int, dict]:
     problems, warnings = [], []
     try:
@@ -2096,8 +2491,15 @@ async def _health() -> tuple[int, dict]:
 
 
 # ===========================================================================
-# 6. Routen
+# src/wss/web/schemas.py
 # ===========================================================================
+# Request-Bodies der JSON-API.
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
 class AudienceRef(BaseModel):
     type: Literal["group", "team"]
     id: str
@@ -2149,35 +2551,31 @@ class SkillAnalyzeBody(BaseModel):
     source_skill_id: Optional[str] = None
 
 
+# ===========================================================================
+# src/wss/web/common.py
+# ===========================================================================
+# Gemeinsame Hilfen der Routen: aktive Person, Ausgabe von Anträgen, ID-Prüfung, Skill-Dateien.
+
+# import re
+# from typing import Optional
+
+from fastapi import Depends, HTTPException
+
+# from open_webui.models.users import Users
+from open_webui.utils.auth import get_verified_user
+
+# from ..core import ADMIN_KINDS
+# from ..settings import _settings
+# from ..items import _get_item
+# from ..analysis.skill import _file_size
+
+
 async def _active_user(user=Depends(get_verified_user)):
     # Routen überleben Deaktivieren/Löschen bis zum Neustart -> bei jedem Aufruf prüfen.
     v, active = await _settings()
     if not active or not v.get("portal_enabled", True):
         raise HTTPException(status_code=404)
     return user
-
-
-def _page_headers(nonce: str) -> dict:
-    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce, keine Einbettung in fremde Frames.
-    return {
-        "Cache-Control": "no-store",
-        "Content-Security-Policy": (
-            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
-            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-        ),
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer",
-        "X-Frame-Options": "DENY",
-    }
-
-
-def _render_page(prefix: str) -> tuple[str, str]:
-    import secrets
-
-    nonce = secrets.token_urlsafe(16)
-    html = (_PAGE_HTML.replace("__PREFIX_JSON__", json.dumps(prefix))
-            .replace("<style>", f'<style nonce="{nonce}">', 1).replace("<script>", f'<script nonce="{nonce}">', 1))
-    return html, nonce
 
 
 def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_content: bool) -> dict:
@@ -2261,11 +2659,50 @@ async def _skill_files_for(user, source_skill_id: Optional[str], content: Option
     return files, meta
 
 
-def _mount(app, prefix: str) -> None:
-    # Eigene, veraltete Routen entfernen (In-place-Code-Update), dann neu mounten.
-    app.router.routes[:] = [r for r in app.router.routes if not getattr(r, ROUTE_MARK, False)]
-    router = APIRouter()
+# ===========================================================================
+# src/wss/web/page.py
+# ===========================================================================
+# Portal-Seite mit strikter CSP (S14), Health-Endpunkt, Weiterleitung vom alten Pfad /kb-antrag.
+#
+# _PAGE_HTML erzeugt tools/build.py aus ui/index.html, ui/style.css und ui/app.js.
 
+# import json
+
+from fastapi import BackgroundTasks, Depends, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from open_webui.utils.auth import bearer_security, get_current_user
+
+# from ..core import LEGACY_PREFIX, VERIFIED_ROLES
+# from ..settings import _settings
+# from ..ops.health import _health
+
+
+def _page_headers(nonce: str) -> dict:
+    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce, keine Einbettung in fremde Frames.
+    return {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
+            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+    }
+
+
+def _render_page(prefix: str) -> tuple[str, str]:
+    import secrets
+
+    nonce = secrets.token_urlsafe(16)
+    html = (_PAGE_HTML.replace("__PREFIX_JSON__", json.dumps(prefix))  # noqa: F821, _PAGE_HTML baut tools/build.py
+            .replace("<style>", f'<style nonce="{nonce}">', 1).replace("<script>", f'<script nonce="{nonce}">', 1))
+    return html, nonce
+
+
+def _routes_page(router, prefix: str) -> None:
+    """Seite, Health und Weiterleitung vom alten Pfad."""
     # ---- Seite: Session-Prüfung, bevor HTML ausgeliefert wird ----
     @router.get(prefix, include_in_schema=False)
     async def page(request: Request, response: Response, background_tasks: BackgroundTasks,
@@ -2288,33 +2725,37 @@ def _mount(app, prefix: str) -> None:
         code, body = await _health()
         return JSONResponse(body, status_code=code, headers={"Cache-Control": "no-store"})
 
-    @router.get(f"{prefix}/api/admin/status", include_in_schema=False)
-    async def admin_status(user=Depends(_active_user)):
-        if user.role != "admin":
-            raise HTTPException(status_code=403)
-        v, _ = await _settings()
-        _, body = await _health()
-        return {**body, "valves_error": _STATE["valves_error"], "prefix_error": _STATE["prefix_error"],
-                "unique_indexes": _STATE["unique_indexes"],
-                "policy": _STATE["policy"],
-                "approving": await _count(T.c.status == "approving"),
-                "schema_error": _STATE["schema_error"], "maintenance": _STATE["maintenance"],
-                "share_mode": v.get("share_mode"), "retention_days": v.get("retention_days"),
-                "share_drift_action": v.get("share_drift_action")}
-
-    @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
-    async def admin_policy_check(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
-        if user.role != "admin":
-            raise HTTPException(status_code=403)
-        v, _ = await _settings()
-        return await _policy_check(v, notify=False)
-
     if prefix != LEGACY_PREFIX:  # alte Lesezeichen und Inbox-Links
         @router.get(LEGACY_PREFIX, include_in_schema=False)
         async def legacy():
             return RedirectResponse(url=prefix, status_code=302)
 
+
+# ===========================================================================
+# src/wss/web/api_portal.py
+# ===========================================================================
+# Grunddaten fürs Portal: Rollen der Person, Konnektor-Katalog, eigene Objekte.
+
+# import json
+
+from fastapi import Depends, HTTPException, Request
+
+# from ..core import ADMIN_KINDS, KINDS
+# from ..settings import _kind_enabled, _settings
+# from ..access import (
+#     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
+# )
+# from ..security import _audit, _require_bearer
+# from ..items import _owned_items
+# from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
+# from ..kinds.share import _release_id, _release_meta, _release_of
+# from ..recert import _recert_scope
+# from .schemas import ConnectorMetaBody
+# from .common import _active_user
+
+
+def _routes_portal(router, prefix: str) -> None:
+    """Grunddaten fürs Portal: Rollen der Person, Konnektor-Katalog, eigene Objekte."""
     @router.get(f"{prefix}/api/me", include_in_schema=False)
     async def me(user=Depends(_active_user)):
         v, _ = await _settings()
@@ -2382,6 +2823,36 @@ def _mount(app, prefix: str) -> None:
             items.append(entry)
         return {"items": items}
 
+
+# ===========================================================================
+# src/wss/web/api_requests.py
+# ===========================================================================
+# Anträge: Liste, Detail, Vorabprüfung von Tools und Skills, Anlegen, Freigeben, Ablehnen,
+# Zurückziehen.
+
+# from fastapi import Depends, HTTPException, Request
+
+# from ..core import LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
+# from ..db import T, _count, _get, _list, _transition
+# from ..settings import _kind_enabled, _settings
+# from ..access import (
+#     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types, _user_audiences,
+# )
+# from ..security import _audit, _rate_limit, _require_bearer
+# from ..items import _get_item
+# from ..connectors import _catalog
+# from ..analysis.tool import _analyze_tool
+# from ..analysis.skill import _analyze_skill
+# from ..analysis.run import _run_analysis
+# from ..submit import _create_request
+# from ..kinds.share import _changes, _release_id, _release_meta, _release_of, _snapshot, _snapshot_sha
+# from ..approval import _approve, _reject
+# from .schemas import AnalyzeBody, DecisionBody, RequestBody, SkillAnalyzeBody
+# from .common import _active_user, _check_skill_id, _check_tool_id, _public, _skill_files_for, _users_map
+
+
+def _routes_requests(router, prefix: str) -> None:
+    """Anträge: Liste, Detail, Vorabprüfung, Anlegen, Freigeben, Ablehnen, Zurückziehen."""
     @router.get(f"{prefix}/api/requests", include_in_schema=False)
     async def list_requests(scope: str = "mine", page: int = 1, per_page: int = 20, user=Depends(_active_user)):
         # Listen ohne Code und Dateien, seitenweise und in SQL gefiltert (S05). Inhalt: Detail-Endpunkt.
@@ -2431,70 +2902,6 @@ def _mount(app, prefix: str) -> None:
                 "changes": _changes(_snapshot(pub) if pub else None, p["snapshot"]),
             }
         return out
-
-    # ---- Zuständigkeiten (Admins) ----
-    @router.get(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
-    async def responsibilities(user=Depends(_active_user)):
-        if user.role != "admin":
-            raise HTTPException(status_code=403)
-        v, _ = await _settings()
-        resp = await _responsibilities()
-        groups = sorted(((g.id, g.name) for g in await Groups.get_all_groups()), key=lambda x: x[1].lower())
-        out = {"options": [{"id": i, "name": n} for i, n in groups],
-               "groups": [{"id": i, "name": n, "approver_group_id": resp.get(("group", i))} for i, n in groups],
-               "connectors": []}
-        if _kind_enabled("connector", v):
-            out["connectors"] = [{"key": c["key"], "name": c["name"], "approver_group_id": resp.get(("connector", c["key"]))}
-                                 for c in await _catalog(user, v)]
-        return out
-
-    @router.put(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
-    async def set_responsibility(request: Request, body: ResponsibilityBody, user=Depends(_active_user)):
-        _require_bearer(request)
-        if user.role != "admin":
-            raise HTTPException(status_code=403)
-        names = await _audience_names()
-        if body.approver_group_id and ("group", body.approver_group_id) not in names:
-            raise HTTPException(status_code=404, detail="Approver-Gruppe nicht gefunden.")
-        if body.scope_type == "group" and ("group", body.scope_id) not in names:
-            raise HTTPException(status_code=404, detail="Zielgruppe nicht gefunden.")
-        async with get_async_db_context() as db:
-            await db.execute(T_RESP.delete().where(T_RESP.c.scope_type == body.scope_type, T_RESP.c.scope_id == body.scope_id))
-            if body.approver_group_id:
-                await db.execute(insert(T_RESP).values(scope_type=body.scope_type, scope_id=body.scope_id,
-                                                       approver_group_id=body.approver_group_id,
-                                                       updated_by=user.id, updated_at=_now()))
-            await db.commit()
-        _STATE["resp"] = {}
-        _audit("responsibility", {"kind": body.scope_type, "target_id": body.scope_id,
-                                  "name": body.approver_group_id or "(zentral)"}, user)
-        return {"ok": True}
-
-    # ---- Rezertifizierung (Datenverantwortliche, Admins) ----
-    @router.get(f"{prefix}/api/recert", include_in_schema=False)
-    async def recert_list(user=Depends(_active_user)):
-        return {"items": await _recert_list(user)}
-
-    @router.post(f"{prefix}/api/recert/{{req_id}}/revoke", include_in_schema=False)
-    async def recert_revoke(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
-        v, _ = await _settings()
-        rec = await _get(req_id)
-        if rec is None or rec["kind"] != "connector":
-            raise HTTPException(status_code=404, detail="Zugriff nicht gefunden.")
-        scope = await _recert_scope(user)
-        if scope is not None and rec["target_id"] not in scope:
-            raise HTTPException(status_code=403, detail="Nur Datenverantwortliche des Konnektors und Admins.")
-        await _recert_revoke(request, user, rec, body.comment, v)
-        return {"ok": True}
-
-    @router.post(f"{prefix}/api/admin/maintenance", include_in_schema=False)
-    async def admin_maintenance(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
-        if user.role != "admin":
-            raise HTTPException(status_code=403)
-        v, _ = await _settings()
-        return await _maintenance_once(v, hourly=True)
 
     @router.post(f"{prefix}/api/tools/analyze", include_in_schema=False)
     async def analyze(request: Request, body: AnalyzeBody, user=Depends(_active_user)):
@@ -2655,6 +3062,158 @@ def _mount(app, prefix: str) -> None:
         _audit("withdrawn", done, user)
         return {"ok": True}
 
+
+# ===========================================================================
+# src/wss/web/api_admin.py
+# ===========================================================================
+# Admin-Endpunkte: Status, Policy-Check, Zuständigkeiten, Wartung.
+
+# from fastapi import Depends, HTTPException, Request
+from sqlalchemy import insert
+
+# from open_webui.internal.db import get_async_db_context
+# from open_webui.models.groups import Groups
+
+# from ..core import _STATE, _now
+# from ..db import T, T_RESP, _count
+# from ..settings import _kind_enabled, _settings
+# from ..access import _audience_names, _responsibilities
+# from ..security import _audit, _require_bearer
+# from ..connectors import _catalog
+# from ..ops.policy import _policy_check
+# from ..ops.maintenance import _maintenance_once
+# from ..ops.health import _health
+# from .schemas import ResponsibilityBody
+# from .common import _active_user
+
+
+def _routes_admin(router, prefix: str) -> None:
+    """Admin: Status, Policy-Check, Zuständigkeiten, Wartung."""
+    @router.get(f"{prefix}/api/admin/status", include_in_schema=False)
+    async def admin_status(user=Depends(_active_user)):
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        _, body = await _health()
+        return {**body, "valves_error": _STATE["valves_error"], "prefix_error": _STATE["prefix_error"],
+                "unique_indexes": _STATE["unique_indexes"],
+                "policy": _STATE["policy"],
+                "approving": await _count(T.c.status == "approving"),
+                "schema_error": _STATE["schema_error"], "maintenance": _STATE["maintenance"],
+                "share_mode": v.get("share_mode"), "retention_days": v.get("retention_days"),
+                "share_drift_action": v.get("share_drift_action")}
+
+    @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
+    async def admin_policy_check(request: Request, user=Depends(_active_user)):
+        _require_bearer(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        return await _policy_check(v, notify=False)
+
+    # ---- Zuständigkeiten (Admins) ----
+    @router.get(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
+    async def responsibilities(user=Depends(_active_user)):
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        resp = await _responsibilities()
+        groups = sorted(((g.id, g.name) for g in await Groups.get_all_groups()), key=lambda x: x[1].lower())
+        out = {"options": [{"id": i, "name": n} for i, n in groups],
+               "groups": [{"id": i, "name": n, "approver_group_id": resp.get(("group", i))} for i, n in groups],
+               "connectors": []}
+        if _kind_enabled("connector", v):
+            out["connectors"] = [{"key": c["key"], "name": c["name"], "approver_group_id": resp.get(("connector", c["key"]))}
+                                 for c in await _catalog(user, v)]
+        return out
+
+    @router.put(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
+    async def set_responsibility(request: Request, body: ResponsibilityBody, user=Depends(_active_user)):
+        _require_bearer(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        names = await _audience_names()
+        if body.approver_group_id and ("group", body.approver_group_id) not in names:
+            raise HTTPException(status_code=404, detail="Approver-Gruppe nicht gefunden.")
+        if body.scope_type == "group" and ("group", body.scope_id) not in names:
+            raise HTTPException(status_code=404, detail="Zielgruppe nicht gefunden.")
+        async with get_async_db_context() as db:
+            await db.execute(T_RESP.delete().where(T_RESP.c.scope_type == body.scope_type, T_RESP.c.scope_id == body.scope_id))
+            if body.approver_group_id:
+                await db.execute(insert(T_RESP).values(scope_type=body.scope_type, scope_id=body.scope_id,
+                                                       approver_group_id=body.approver_group_id,
+                                                       updated_by=user.id, updated_at=_now()))
+            await db.commit()
+        _STATE["resp"] = {}
+        _audit("responsibility", {"kind": body.scope_type, "target_id": body.scope_id,
+                                  "name": body.approver_group_id or "(zentral)"}, user)
+        return {"ok": True}
+
+    @router.post(f"{prefix}/api/admin/maintenance", include_in_schema=False)
+    async def admin_maintenance(request: Request, user=Depends(_active_user)):
+        _require_bearer(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        return await _maintenance_once(v, hourly=True)
+
+
+# ===========================================================================
+# src/wss/web/api_recert.py
+# ===========================================================================
+# Rezertifizierung: Liste und Entziehen von Konnektor-Zugriffen.
+
+# from fastapi import Depends, HTTPException, Request
+
+# from ..db import _get
+# from ..settings import _settings
+# from ..security import _require_bearer
+# from ..recert import _recert_list, _recert_revoke, _recert_scope
+# from .schemas import DecisionBody
+# from .common import _active_user
+
+
+def _routes_recert(router, prefix: str) -> None:
+    """Rezertifizierung von Konnektor-Zugriffen."""
+    # ---- Rezertifizierung (Datenverantwortliche, Admins) ----
+    @router.get(f"{prefix}/api/recert", include_in_schema=False)
+    async def recert_list(user=Depends(_active_user)):
+        return {"items": await _recert_list(user)}
+
+    @router.post(f"{prefix}/api/recert/{{req_id}}/revoke", include_in_schema=False)
+    async def recert_revoke(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
+        _require_bearer(request)
+        v, _ = await _settings()
+        rec = await _get(req_id)
+        if rec is None or rec["kind"] != "connector":
+            raise HTTPException(status_code=404, detail="Zugriff nicht gefunden.")
+        scope = await _recert_scope(user)
+        if scope is not None and rec["target_id"] not in scope:
+            raise HTTPException(status_code=403, detail="Nur Datenverantwortliche des Konnektors und Admins.")
+        await _recert_revoke(request, user, rec, body.comment, v)
+        return {"ok": True}
+
+
+# ===========================================================================
+# src/wss/web/guard.py
+# ===========================================================================
+# Guard auf POST /api/v1/knowledge/create, fail-closed (S04).
+#
+# Der Guard hängt nicht am Aktiv-Status der Function: Deaktivieren schaltet nur das Portal ab.
+
+# from fastapi import Depends, HTTPException, Request
+
+from open_webui.models.knowledge import KnowledgeForm
+# from open_webui.utils.auth import get_verified_user
+
+# from ..core import log
+# from ..settings import _kind_enabled, _settings
+# from ..access import _is_approver
+# from ..submit import _create_request
+
+
+def _routes_guard(router, prefix: str) -> None:
+    """Guard auf den nativen Create-Endpunkt für Wissensdatenbanken."""
     # ---- Guard: nativer Create-Endpunkt für Wissensdatenbanken ----
     from open_webui.routers import knowledge as core_knowledge
 
@@ -2691,6 +3250,40 @@ def _mount(app, prefix: str) -> None:
             )
         raise HTTPException(status_code=403, detail=f"Neue Wissensdatenbanken bitte unter {prefix} beantragen.")
 
+
+# ===========================================================================
+# src/wss/web/mount.py
+# ===========================================================================
+# Routen einhängen nach dem Prune-Muster (Classic298).
+#
+# Alte eigene Routen entfernen (In-place-Code-Update), die neuen an Index 0 vor den
+# SPA-Catch-all und den Core-Router setzen, danach prüfen, ob der Core-Handler hinter dem Guard
+# noch existiert.
+
+from fastapi import APIRouter
+
+# from ..core import ROUTE_MARK, _STATE, log
+# from .page import _routes_page
+# from .api_portal import _routes_portal
+# from .api_requests import _routes_requests
+# from .api_admin import _routes_admin
+# from .api_recert import _routes_recert
+# from .guard import _routes_guard
+
+
+def _mount(app, prefix: str) -> None:
+    # Eigene, veraltete Routen entfernen (In-place-Code-Update), dann neu mounten.
+    app.router.routes[:] = [r for r in app.router.routes if not getattr(r, ROUTE_MARK, False)]
+    router = APIRouter()
+    # Die Reihenfolge der Gruppen ist ohne Bedeutung: kein Pfad überschneidet sich mit einem
+    # anderen (Smoke-Test "Eigene Routen überschneiden sich nicht").
+    _routes_page(router, prefix)
+    _routes_portal(router, prefix)
+    _routes_requests(router, prefix)
+    _routes_admin(router, prefix)
+    _routes_recert(router, prefix)
+    _routes_guard(router, prefix)
+
     before = len(app.router.routes)
     app.include_router(router)
     added = app.router.routes[before:]
@@ -2701,6 +3294,7 @@ def _mount(app, prefix: str) -> None:
     app.router.routes[0:0] = added
 
     # Selbsttest nach Upgrades: existiert der Core-Handler noch, den der Guard abschirmt?
+    from open_webui.routers import knowledge as core_knowledge
     found = any(getattr(r, "endpoint", None) is core_knowledge.create_new_knowledge for r in _iter_routes(app.router.routes))
     _STATE["core_handler"] = found
     if not found:
@@ -2716,6 +3310,26 @@ def _iter_routes(routes):
             yield from _iter_routes(sub)
 
 
+# ===========================================================================
+# src/wss/event.py
+# ===========================================================================
+# Event-Function: Valves, Start und Neu-Mounten auf jeder Replica, Reaktion auf fremde Änderungen.
+
+# from typing import Literal, Optional
+
+# from pydantic import BaseModel, Field
+
+from open_webui.events import EVENTS
+
+# from .core import KINDS, _STATE, log
+# from .db import _ensure_table
+# from .settings import _clean_prefix, _kind_enabled, _settings
+# from .ops.drift import _check_connector_grants, _check_share_drift
+# from .ops.policy import _policy_check
+# from .ops.maintenance import _start_maintenance
+# from .web.mount import _mount
+
+
 async def _init(app, valves: dict, force: bool = False) -> None:
     if app is None or (_STATE["mounted"] and not force):
         return
@@ -2728,9 +3342,6 @@ async def _init(app, valves: dict, force: bool = False) -> None:
              valves["guard_mode"], ",".join(k for k in KINDS if _kind_enabled(k, valves)))
 
 
-# ===========================================================================
-# 7. Event-Function
-# ===========================================================================
 class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
@@ -2822,7 +3433,8 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
 
 
 # ===========================================================================
-# Seite (inline, keine externen Ressourcen -> air-gapped tauglich)
+# Seite aus ui/index.html, ui/style.css und ui/app.js (inline, keine externen
+# Ressourcen, air-gapped tauglich). Quellen bearbeiten, dann tools/build.py ausführen.
 # ===========================================================================
 _PAGE_HTML = """<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

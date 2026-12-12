@@ -53,6 +53,10 @@ Health-Endpunkt, Readiness und Podman-Healthcheck: siehe [sicherheit.md](sicherh
 - Beim ersten Start legt die Function die Tabelle `selfservice_responsibility` an. Mit `auto_migrate` aus vorher `sql/postgresql/schema.sql` einspielen.
 - Zuständigkeiten, `retention_days` und `recertify_days` sind aus, bis sie gesetzt werden.
 
+### Update auf 0.9.0
+
+Reiner Umbau des Quellcodes, kein geändertes Verhalten, keine neuen Tabellen oder Valves. Eingespielt wird wie bisher `functions/workspace_self_service.py`. Die Datei ist jetzt gebaut (aus `src/wss/` und `ui/`, siehe [entwicklung.md](entwicklung.md)), deshalb ändert sich `code_sha256`.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:
@@ -157,6 +161,8 @@ WHERE status = 'pending' AND created_at < extract(epoch FROM now() - interval '3
 Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 
 ## Fehlersuche
+
+Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<string>", line 1563, in _do_share`). `python tools/build.py --where 1563` nennt Quelldatei und Zeile unter `src/wss/`, siehe [entwicklung.md](entwicklung.md#fehlersuche-vom-traceback-zur-quelle).
 
 | Symptom | Ursache | Lösung |
 |---|---|---|

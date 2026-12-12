@@ -183,6 +183,8 @@ flowchart LR
     API --> H[/self-service/api/health/]
 ```
 
+Im Quellcode (ab 0.9) liegen die Teile in eigenen Modulen: Portal und JSON-API unter `src/wss/web/`, der Guard in `web/guard.py`, die Prüfung unter `analysis/`, die Fachlogik je Antragsart unter `kinds/`, der Hintergrund-Task und Health unter `ops/`. Eingespielt wird daraus eine gebaute Datei, siehe [entwicklung.md](entwicklung.md).
+
 ## Ablauf (am Beispiel Tool)
 
 ```mermaid

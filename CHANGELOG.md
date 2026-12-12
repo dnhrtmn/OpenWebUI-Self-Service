@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 – 2026-12-12 (Quellcode in Modulen)
+
+Reiner Umbau, kein geändertes Verhalten. Eingespielt wird weiterhin eine Datei.
+
+- **Quellen in Modulen:** `src/wss/` mit 36 Modulen (Persistenz, Rollen, Prüfung, Antragsarten unter `kinds/`, Betrieb unter `ops/`, HTTP unter `web/`) und die Portalseite getrennt in `ui/index.html`, `ui/style.css`, `ui/app.js`. Jedes Modul importiert ausdrücklich, was es nutzt.
+- **Build:** `tools/build.py` erzeugt `functions/workspace_self_service.py` reproduzierbar und prüft dabei: fehlende oder unbenutzte Importe, doppelte Namen, `global` über Modulgrenzen, Version, genau ein `<style>`/`<script>` für die CSP-Nonce, Zeichenfolgen, die Open WebUI beim Laden ersetzt (`upgrade_source`). `--check` für CI, `--where` und `--page-line` ordnen Zeilen aus Tracebacks und der Browser-Konsole den Quellen zu.
+- **Routen** in sechs Gruppen (`_routes_page`, `_routes_portal`, `_routes_requests`, `_routes_admin`, `_routes_recert`, `_routes_guard`) statt einer Funktion `_mount` mit 444 Zeilen. Pfade und Handler sind unverändert.
+- **Nachweis:** `tools/compare_ast.py` gegen 0.8.0: bis auf `_mount`, `VERSION` und den Kopf sind alle 252 Funktionen, Klassen, Konstanten und Importe gleich, ein unbenutzter Import (`or_`) entfällt. Smoke-Tests (226 je Profil, neu: Bundle aktuell, Routen ohne Überschneidung), `tests/test_build.py` (16) und Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 (je 58) bestanden.
+- Neu: [docs/entwicklung.md](docs/entwicklung.md).
+
 ## 0.8.0 – 2026-12-12 (Phase 2 der Sicherheitsstrategie)
 
 - **Versionierte Modellfreigaben (S03):** neuer Standard `share_mode = copy`. Der Antrag speichert einen Schnappschuss, die Prüfkarte zeigt den Diff zur veröffentlichten Fassung, die Freigabe schreibt eine Kopie `<ID>-freigabe` (Owner `publisher_user_id`). Jede neue Freigabe ist eine neue Version derselben Kopie mit Eintrag in der Modell-Historie von Open WebUI. Das Original bleibt privat. `share_mode = grant` behält das Verhalten bis 0.7.

@@ -6,8 +6,8 @@
 
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
-| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 58 von 58 Prüfungen bestanden (Function 0.8.0, 12.12.2026) |
-| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 58 von 58 Prüfungen bestanden (Function 0.8.0, 12.12.2026) |
+| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 58 von 58 Prüfungen bestanden (Function 0.8.0 und 0.9.0, 12.12.2026) |
+| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 58 von 58 Prüfungen bestanden (Function 0.8.0 und 0.9.0, 12.12.2026) |
 
 In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
 

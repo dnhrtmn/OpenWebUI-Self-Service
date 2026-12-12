@@ -1,0 +1,47 @@
+"""Zustand für /api/health und den Admin-Status, ohne personenbezogene Daten."""
+
+from ..core import _STATE, VERSION, log, _now
+from ..settings import _settings
+
+
+async def _health() -> tuple[int, dict]:
+    problems, warnings = [], []
+    try:
+        v, active = await _settings()
+    except Exception as e:
+        log.error("self-service: Health ohne Einstellungen: %s", e)
+        return 503, {"status": "error", "version": VERSION, "guard": "unknown", "problems": ["settings_unreadable"]}
+    if _STATE["valves_error"]:
+        problems.append("valves_invalid")
+    if _STATE["core_handler"] is False:
+        problems.append("core_handler_missing")
+    if _STATE["schema_error"]:
+        problems.append("schema_missing")
+    if _STATE["prefix_error"]:
+        warnings.append("route_prefix_invalid")
+    if not active:
+        warnings.append("function_inactive")
+    if not v["guard_native_create"]:
+        warnings.append("guard_disabled")
+    if not v.get("portal_enabled", True):
+        warnings.append("portal_disabled")
+    if _STATE["unique_indexes"] is False:
+        warnings.append("unique_indexes_missing")
+    policy = _STATE["policy"]
+    if policy and policy["violations"]:
+        warnings.append("policy_violations")
+    guard = "degraded" if _STATE["core_handler"] is False else ("active" if v["guard_native_create"] else "disabled")
+    body = {
+        "status": "error" if problems else ("warning" if warnings else "ok"),
+        "version": VERSION,
+        "code_sha256": _STATE["code_sha256"],
+        "guard": guard,
+        "function_active": active,
+        "problems": problems,
+        "warnings": warnings,
+        "policy_violations": len(policy["violations"]) if policy else None,
+        "policy_checked_at": policy["checked_at"] if policy else None,
+        "maintenance_at": (_STATE["maintenance"] or {}).get("at"),
+        "ts": _now(),
+    }
+    return (503 if problems else 200), body

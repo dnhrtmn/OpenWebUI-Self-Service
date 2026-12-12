@@ -1,0 +1,62 @@
+"""
+title: Workspace Self-Service – Anträge & Freigaben
+author: dnhrtmn
+version: 0.9.0
+required_open_webui_version: 0.13.0
+description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
+"""
+
+# ---------------------------------------------------------------------------
+# Diese Datei wird gebaut. Quellen: src/wss/ und ui/ im Repository OpenWebUI-Self-Service,
+# Build: python tools/build.py. Bitte dort ändern, nicht hier (docs/entwicklung.md).
+# Eine Bundle-Zeile aus einem Traceback ordnet python tools/build.py --where <zeile> zu.
+#
+# Antragsarten
+#   knowledge  Neue Wissensdatenbank. Anlage nach Freigabe, Owner = Antragsteller:in.
+#              Guard auf POST /api/v1/knowledge/create.
+#   share      Eigenes Modell mit Gruppen/Teams teilen (Objekttypen per Valve
+#              share_types, Standard nur Modelle).
+#              Voraussetzung: sharing.models für Nutzer:innen aus.
+#   tool       Tool-Code einreichen. Nur Admins prüfen und geben frei; Owner wird
+#              die freigebende Admin-Person, Antragsteller:in erhält Lesezugriff.
+#   skill      Skill einreichen (eigener Skill oder SKILL.md). Wie Tools: nur Admins
+#              prüfen, Owner wird die freigebende Admin-Person. Skills werden in
+#              Chats automatisch angeboten und können Ausführungswerkzeuge anleiten.
+#   connector  Zugriff auf einen bestehenden Konnektor (MCP- oder OpenAPI-Tool-Server)
+#              beantragen, für sich oder eigene Gruppen. Freigabe ergänzt die
+#              access_grants der Verbindung in tool_server.connections.
+#
+# Dazu ein Konnektor-Katalog: alle Verbindungen mit Status je Person, Modellen, in
+# denen sie hinterlegt sind, und Katalogangaben der Admins (eigene Tabelle).
+#
+# Härtung ab 0.7 (docs/sicherheit.md): Guard fail-closed, Health-Endpunkt, Prüfung zum
+# Freigabezeitpunkt, atomare Anträge, Grants einzeln, Recovery, Drift-Erkennung für
+# geteilte Modelle und Konnektoren, Compliance-Check der Open-WebUI-Rechte.
+#
+# Ab 0.8 (Phase 2): versionierte Modellfreigaben (veröffentlichte Kopie), Zuständigkeiten
+# je Zielgruppe und Konnektor, Rezertifizierung von Konnektor-Zugriffen, Aufbewahrungsfristen,
+# trennbare Datenbankmigrationen (sql/).
+#
+# Aufbau (src/wss/, Reihenfolge im Bundle)
+#   core.py         Konstanten, Labels, Zustand je Replica
+#   db.py           Tabellen, Migration, atomare Zustandswechsel
+#   settings.py     Valves, Präfix, Antragsarten an/aus
+#   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
+#   security.py     Bearer-Pflicht, Audit, Hashes, Rate-Limit
+#   items.py        eigene Modelle und Skills
+#   connectors.py   Konnektoren und Katalog
+#   analysis/       statische Prüfung von Tools und Skills (ohne Ausführung)
+#   notify.py       Open-WebUI-Inbox
+#   submit.py       Anträge anlegen
+#   fingerprint.py  Fingerabdruck für die Drift-Erkennung
+#   kinds/          Fachlogik je Antragsart
+#   approval.py     Freigeben und Ablehnen
+#   recert.py       Rezertifizierung von Konnektor-Zugriffen
+#   ops/            Recovery, Drift, Compliance, Aufbewahrung, Hintergrund-Task, Health
+#   web/            Seite, JSON-API, Guard, Einhängen der Routen
+#   event.py        Event-Function
+#   ui/             Portal-Seite (index.html, style.css, app.js)
+#
+# Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
+# Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
+# ---------------------------------------------------------------------------

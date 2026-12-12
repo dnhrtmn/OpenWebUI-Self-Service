@@ -15,6 +15,7 @@ import importlib.util
 import logging
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -70,6 +71,11 @@ def H(user_id):
     return {"Authorization": f"Bearer {user_id}"}
 
 
+# Getestet wird das Bundle; es muss zu den Quellen unter src/ und ui/ passen (tools/build.py).
+_b = subprocess.run([sys.executable, str(ROOT / "tools" / "build.py"), "--check"], capture_output=True, text=True)
+check("Bundle entspricht den Quellen (tools/build.py --check)", _b.returncode == 0, _b.stdout + _b.stderr)
+
+
 def ids(items):
     return {(a["type"], a["id"]) for a in items}
 
@@ -119,6 +125,14 @@ ev.valves = ev.Valves(**F.VALVES)
 asyncio.run(ev.event({}, __event_name__="system.startup.completed", __app__=app, __id__="workspace_self_service"))
 c = TestClient(app)
 P = "/self-service"
+
+# Die Routengruppen (src/wss/web/) werden nacheinander registriert. Das ist nur dann
+# gleichgültig, wenn kein eigener Pfad einen anderen mit derselben Methode treffen kann.
+own = [x for r in app.router.routes if getattr(r, mod.ROUTE_MARK, False)
+       for x in mod._iter_routes([r]) if getattr(x, "methods", None) and hasattr(x, "path_regex")]
+overlap = [(a.path, b.path) for a in own for b in own if a is not b and a.methods & b.methods
+           and a.path_regex.match(re.sub(r"{[^}]+}", "x1", b.path_format))]
+check("Eigene Routen überschneiden sich nicht", len(own) >= 20 and not overlap, (len(own), overlap))
 
 
 def mine(user_id):
