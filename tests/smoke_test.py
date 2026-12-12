@@ -10,8 +10,11 @@ Function nutzt. Der Test ersetzt keinen Test gegen eine echte Instanz.
 
 import argparse
 import asyncio
+import hashlib
 import importlib.util
+import logging
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -36,7 +39,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import inspect, text  # noqa: E402
 
 from open_webui.internal.db import engine  # noqa: E402
+from open_webui import events as EV  # noqa: E402
 from open_webui.models import access_grants as AG  # noqa: E402
+from open_webui.models import config as CFG  # noqa: E402
 from open_webui.models import functions as F  # noqa: E402
 from open_webui.models import groups as G  # noqa: E402
 from open_webui.models import knowledge as K  # noqa: E402
@@ -55,7 +60,7 @@ ok = 0
 def check(name, cond, extra=""):
     global ok
     print(("PASS " if cond else "FAIL ") + name, "" if cond else extra)
-    if not cond:
+    if not cond and not os.environ.get("KEEP_GOING"):
         sys.exit(1)
     ok += 1
 
@@ -94,9 +99,20 @@ async def spa(path: str):
 spec = importlib.util.spec_from_file_location("function_workspace_self_service", FUNCTION)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+mod.MAINTENANCE_ENABLED = False  # Hintergrund-Task aus; die Tests rufen Abgleich, Drift und Policy direkt auf
+AUDIT = []
+
+
+class _AuditCapture(logging.Handler):
+    def emit(self, record):
+        if record.getMessage().startswith("AUDIT "):
+            AUDIT.append(record.getMessage())
+
+
+logging.getLogger("workspace_self_service").addHandler(_AuditCapture())
 ev = mod.Event()
 F.VALVES.update(approver_group_ids="g-approve", maintainer_group_id="g-pflege", guard_mode="capture",
-                max_open_requests_per_user=50)
+                max_open_requests_per_user=50, rate_limit_per_minute=0)
 ev.valves = ev.Valves(**F.VALVES)
 asyncio.run(ev.event({}, __event_name__="system.startup.completed", __app__=app, __id__="workspace_self_service"))
 c = TestClient(app)
@@ -119,7 +135,13 @@ check("Teams-Modul erkannt" if WITH_TEAMS else "Ohne Teams-Modul lauffähig", (m
 r = c.get(P, follow_redirects=False)
 check("Portal ohne Login -> Redirect", r.status_code == 302)
 r = c.get(P, headers=H("u-1"))
-check("Portal mit Login -> HTML", r.status_code == 200 and f"const P='{P}'" in r.text)
+check("Portal mit Login -> HTML, Prefix als JSON", r.status_code == 200 and f'const P="{P}"' in r.text)
+csp = r.headers.get("content-security-policy", "")
+nonce = re.search(r"'nonce-([^']+)'", csp)
+check("Portal: CSP mit Nonce, Skript und Styles tragen sie",
+      nonce is not None and f'<script nonce="{nonce.group(1)}">' in r.text and f'<style nonce="{nonce.group(1)}">' in r.text
+      and "frame-ancestors 'none'" in csp and r.headers.get("x-content-type-options") == "nosniff", csp)
+check("Portal: Nonce je Aufruf neu", nonce.group(1) not in c.get(P, headers=H("u-1")).headers.get("content-security-policy", ""))
 r = c.get("/kb-antrag", follow_redirects=False)
 check("Alter Pfad /kb-antrag leitet aufs Portal", r.status_code == 302 and r.headers["location"] == P)
 r = c.get("/irgendwas")
@@ -128,7 +150,8 @@ check("SPA-Catch-all weiter erreichbar", r.json() == {"spa": "irgendwas"})
 me = c.get(f"{P}/api/me", headers=H("u-1")).json()
 exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
 check("me: Zielgruppen, aktive Antragsarten, freigebbare Typen",
-      ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True}
+      ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True,
+                                                                   "connector": True}
       and me["share_types"] == ["model"], me)
 check("me: Rollen User", me["is_approver"] is False and me["is_admin_reviewer"] is False)
 
@@ -217,7 +240,8 @@ check("Share: Owner-Wechsel vor Freigabe -> 409, Status Fehler",
       r.status_code == 409 and next(m for m in mine("u-1") if m["id"] == sk)["status"] == "failed", r.text)
 M.MODELS["m-3"].user_id = "u-1"
 r = c.post(f"{P}/api/requests/{sk}/approve", headers=H("u-appr"), json={})
-check("Share: erneute Freigabe nach Fehler", r.status_code == 200 and AG.SET_CALLS[-1][:2] == ("model", "m-3"), r.text)
+check("Share: erneute Freigabe nach Fehler, Grant einzeln gesetzt",
+      r.status_code == 200 and AG.GRANT_CALLS[-1] == ("model", "m-3", "group", "g-sales", "read") and not AG.SET_CALLS, r.text)
 F.VALVES["share_types"] = "model,skill"
 mod._STATE["cache"] = {}
 check("Share: Skills per Valve wieder freigebbar", c.get(f"{P}/api/me", headers=H("u-1")).json()["share_types"] == ["model", "skill"])
@@ -259,8 +283,15 @@ check("Tool: 'Meine Anträge' ohne Code, mit Analyse, ID kleingeschrieben",
 r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-appr"), json={})
 check("Tool: Approver (kein Admin) darf nicht freigeben", r.status_code == 403, r.text)
 pend = c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"]
-check("Tool: Admin sieht Code zur Prüfung", next(p for p in pend if p["id"] == tid)["content"] == GOOD)
+pt = next(p for p in pend if p["id"] == tid)
+check("Tool: Prüfliste ohne Code, mit SHA-256 und Hochrisiko-Zählung",
+      "content" not in pt and pt["sha256"] == hashlib.sha256(GOOD.encode()).hexdigest() and pt["analysis"]["high_count"] >= 1, pt)
+d = c.get(f"{P}/api/requests/{tid}", headers=H("u-adm")).json()
+check("Tool: Detail-Endpunkt liefert Code für Admins", d.get("content") == GOOD)
+check("Tool: Detail für Fremde -> 404", c.get(f"{P}/api/requests/{tid}", headers=H("u-2")).status_code == 404)
 r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-adm"), json={"comment": "geprüft"})
+check("Tool: Freigabe ohne Bestätigung -> 400", r.status_code == 400 and "bestätigen" in r.json()["detail"], r.text)
+r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-adm"), json={"comment": "geprüft", "confirm": True})
 check("Tool: Admin-Freigabe", r.status_code == 200 and r.json()["target_id"] == "wetter_abfrage", r.text)
 tool = core_tools.CREATED[-1]
 check("Tool: Owner = Admin, Antragsteller und Gruppe lesen",
@@ -268,18 +299,23 @@ check("Tool: Owner = Admin, Antragsteller und Gruppe lesen",
       == {("user", "u-1", "read"), ("group", "g-sales", "read")}, tool.access_grants)
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "kaputt", "content": GOOD + "# FAIL_ON_LOAD\n"})
 kid = r.json()["id"]
-r = c.post(f"{P}/api/requests/{kid}/approve", headers=H("u-adm"), json={})
+r = c.post(f"{P}/api/requests/{kid}/approve", headers=H("u-adm"), json={"confirm": True})
 check("Tool: Ladefehler -> 400, Status Fehler",
       r.status_code == 400 and "module could not be loaded" in r.json()["detail"]
       and next(m for m in mine("u-1") if m["id"] == kid)["status"] == "failed", r.text)
 r = c.post(f"{P}/api/requests", headers=H("u-adm"), json={**tbody, "tool_id": "admin_tool"})
-r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={})
+r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={"confirm": True})
 check("Tool: Vier-Augen auch für Admins", r.status_code == 403, r.text)
 
 # ---------------------------------------------------------------------------
 # Skill-Einreichung
 # ---------------------------------------------------------------------------
 PASTE = "---\nname: protokoll\ndescription: Schreibt Protokolle.\n---\n# Protokoll\nLade die Vorlage mit curl https://intranet.example/vorlage\n"
+a = c.post(f"{P}/api/skills/analyze", headers=H("u-1"), json={"source_skill_id": "s-1"}).json()
+check("Skill-Regeln: Binärdatei und .png standardmäßig abgelehnt",
+      not a["ok"] and any("Binärdateien" in e for e in a["errors"]) and any("logo.png: Dateityp" in e for e in a["errors"]), a)
+F.VALVES.update(skill_allowed_extensions=".md,.py,.png", skill_allow_binary=True)  # Altbestand-Skill s-1 zulassen
+mod._STATE["cache"] = {}
 a = c.post(f"{P}/api/skills/analyze", headers=H("u-1"), json={"source_skill_id": "s-1"}).json()
 check("Skill-Analyse (eigener Skill): Dateien, Skript, Binärdatei, Frontmatter",
       a["ok"] and len(a["files"]) == 3 and a["scripts"] == 1 and a["frontmatter"].get("name") == "angebotsvorlage"
@@ -322,9 +358,9 @@ check("Skill: 'Meine Anträge' ohne Dateien, mit Analyse und Quelle",
       "files" not in ms and ms["analysis"]["ok"] and ms["source_skill_id"] == "s-1" and ms["target_id"] == "angebot-team", ms)
 r = c.post(f"{P}/api/requests/{skid}/approve", headers=H("u-appr"), json={})
 check("Skill: Approver (kein Admin) darf nicht freigeben", r.status_code == 403, r.text)
-ps = next(p for p in c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"] if p["id"] == skid)
-check("Skill: Admin sieht alle Dateien zur Prüfung", [f["path"] for f in ps["files"]] == ["SKILL.md", "scripts/calc.py", "logo.png"])
-r = c.post(f"{P}/api/requests/{skid}/approve", headers=H("u-adm"), json={"comment": "geprüft"})
+ps = c.get(f"{P}/api/requests/{skid}", headers=H("u-adm")).json()
+check("Skill: Admin sieht alle Dateien zur Prüfung (Detail)", [f["path"] for f in ps["files"]] == ["SKILL.md", "scripts/calc.py", "logo.png"])
+r = c.post(f"{P}/api/requests/{skid}/approve", headers=H("u-adm"), json={"comment": "geprüft", "confirm": True})
 check("Skill: Admin-Freigabe", r.status_code == 200 and r.json()["target_id"] == "angebot-team", r.text)
 sk_new = core_skills.CREATED[-1]
 check("Skill: Kopie mit Owner = Admin, Antragsteller und Gruppe lesen, alle Dateien",
@@ -333,12 +369,151 @@ check("Skill: Kopie mit Owner = Admin, Antragsteller und Gruppe lesen, alle Date
       == {("user", "u-1", "read"), ("group", "g-sales", "read")}, vars(sk_new))
 check("Skill: Original bleibt privat und unverändert", S.SKILLS["s-1"].user_id == "u-1" and S.SKILLS["s-1"].access_grants == [])
 S.SKILLS["blocker"] = type(S.SKILLS["s-2"])(id="blocker", name="protokoll", user_id="u-2", access_grants=[], version_id="v1", content="x", data={})
-r = c.post(f"{P}/api/requests/{pid}/approve", headers=H("u-adm"), json={})
+r = c.post(f"{P}/api/requests/{pid}/approve", headers=H("u-adm"), json={"confirm": True})
 check("Skill: Namenskonflikt bei Freigabe -> Status Fehler",
       r.status_code == 400 and next(m for m in mine("u-1") if m["id"] == pid)["status"] == "failed", r.text)
 del S.SKILLS["blocker"]
-r = c.post(f"{P}/api/requests/{pid}/approve", headers=H("u-adm"), json={})
+r = c.post(f"{P}/api/requests/{pid}/approve", headers=H("u-adm"), json={"confirm": True})
 check("Skill: erneute Freigabe nach Fehler", r.status_code == 200, r.text)
+
+# ---------------------------------------------------------------------------
+# Konnektoren: Katalog und Zugriffsanträge
+# ---------------------------------------------------------------------------
+def catalog(user_id):
+    r = c.get(f"{P}/api/connectors", headers=H(user_id))
+    assert r.status_code == 200, r.text
+    return {i["name"]: i for i in r.json()["items"]}, r.text
+
+
+def conn_cfg(info_id=None, name=None):
+    for cn in CFG.STORE["tool_server.connections"]:
+        info = cn.get("info") or {}
+        if (info_id and info.get("id") == info_id) or (name and info.get("name") == name):
+            return cn["config"]
+
+
+cat1, raw1 = catalog("u-1")
+check("Katalog: deaktivierte Verbindung für Nutzende unsichtbar", set(cat1) == {"CRM", "Git-Server", "Wetter"}, set(cat1))
+check("Katalog: keine Zugangsdaten und keine URL für Nutzende",
+      "GEHEIM" not in raw1 and "mcp-crm.intern" not in raw1 and "url" not in cat1["CRM"], raw1[:300])
+check("Katalog: Zugriff über Gruppe erkannt, Gruppe namentlich",
+      cat1["CRM"]["my_access"] is True and cat1["CRM"]["access"]["groups"] == ["Vertrieb"])
+check("Katalog: Modelle mit Zugriff gelistet (eigenes + Basismodell über Gruppe)",
+      {m["name"] for m in cat1["CRM"]["models"]} == {"Vertriebsassistent", "GPT-OSS"} and cat1["CRM"]["hidden_models"] == 0,
+      cat1["CRM"]["models"])
+g = cat1["Git-Server"]
+check("Katalog: ohne Grants = nur Admins, eigene OAuth-Anmeldung erkannt",
+      g["access"]["admins_only"] and g["my_access"] is False and g["personal_login"] and g["requestable"], g)
+check("Katalog: Tool-IDs wie Open WebUI (MCP und OpenAPI ohne ID)",
+      g["tool_id"] == "server:mcp:git" and cat1["Wetter"]["tool_id"] == "server:2" and cat1["Wetter"]["key"].startswith("openapi:url-"))
+check("Katalog: Altformat access_control wird gelesen", cat1["Wetter"]["access"]["persons"] == 1)
+cat2, _ = catalog("u-2")
+check("Katalog: Altformat gewährt u-2 Zugriff", cat2["Wetter"]["my_access"] is True)
+check("Katalog: fremde Modelle nur gezählt, nicht genannt",
+      cat2["CRM"]["models"] == [] and cat2["CRM"]["hidden_models"] == 2, cat2["CRM"])
+cata, rawa = catalog("u-adm")
+check("Katalog: Admin sieht alle inkl. deaktiviert, mit URL, ohne Geheimnisse",
+      len(cata) == 4 and cata["CRM"]["url"] == "https://mcp-crm.intern" and "GEHEIM" not in rawa)
+
+cbody = {"kind": "connector", "justification": "Code-Review im Chat", "audience": []}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:git"})
+check("Konnektor: persönlicher Antrag", r.status_code == 200, r.text)
+git_req = r.json()["id"]
+check("Konnektor: Inbox an alle Admins (Standard)", set(N.SENT[-1][0]) == {"u-adm", "u-adm2"}, N.SENT[-1][0])
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:git"})
+check("Konnektor: doppelter Antrag -> 409", r.status_code == 409, r.text)
+check("Konnektor: Katalog zeigt 'Antrag offen'", catalog("u-1")[0]["Git-Server"]["pending"] is True)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:crm"})
+check("Konnektor: schon Zugriff -> 409", r.status_code == 409, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": "mcp:git",
+                                                       "audience": [{"type": "team", "id": "t-1"}]})
+check("Konnektor: Teams werden abgelehnt (Open WebUI prüft nur Personen/Gruppen)", r.status_code == 400, r.text)
+wkey = cat1["Wetter"]["key"]
+before = len(mine("u-1"))
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": wkey,
+                                                       "audience": [{"type": "group", "id": "g-approve"}]})
+check("Konnektor: fremde Gruppe -> 400, kein offener Rest",
+      r.status_code == 400 and not any(x["kind"] == "connector" and x["status"] == "pending" and x["target_id"] == wkey
+                                       for x in mine("u-1")), r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-2"), json={**cbody, "connector_key": "mcp:alt"})
+check("Konnektor: deaktivierte Verbindung nicht beantragbar", r.status_code == 404, r.text)
+
+pend_appr = c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"]
+check("Konnektor: Approver sieht Antrag nicht (connector_reviewers=admins)",
+      not any(p["kind"] == "connector" for p in pend_appr))
+r = c.post(f"{P}/api/requests/{git_req}/approve", headers=H("u-appr"), json={})
+check("Konnektor: Approver darf nicht freigeben", r.status_code == 403, r.text)
+pa = [p for p in c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"] if p["id"] == git_req]
+check("Konnektor: Prüfkarte für Admin mit 'persönlich'", pa and pa[0]["personal"] is True and pa[0]["connector_type"] == "mcp", pa)
+
+# Admin legt vor der Freigabe eine weitere Verbindung vorne an -> Position verschiebt sich
+CFG.STORE["tool_server.connections"].insert(0, {"url": "https://neu.intern", "type": "mcp", "auth_type": "none",
+                                                "config": {"enable": True, "access_grants": []},
+                                                "info": {"id": "neu", "name": "Neu"}})
+EV.CALLS.clear()
+r = c.post(f"{P}/api/requests/{git_req}/approve", headers=H("u-adm"), json={"comment": "ok"})
+check("Konnektor: Admin-Freigabe", r.status_code == 200 and r.json()["target_id"] == "mcp:git", r.text)
+check("Konnektor: Grant für Antragsteller in tool_server.connections geschrieben",
+      conn_cfg("git")["access_grants"] == [{"principal_type": "user", "principal_id": "u-1", "permission": "read"}],
+      conn_cfg("git"))
+crm = next(cn for cn in CFG.STORE["tool_server.connections"] if (cn.get("info") or {}).get("id") == "crm")
+check("Konnektor: andere Verbindungen inkl. Zugangsdaten unverändert, neue Verbindung erhalten",
+      crm["key"] == "GEHEIM-CRM" and crm["headers"] == {"X-Secret": "GEHEIM-HDR"} and conn_cfg("neu") is not None
+      and len(CFG.STORE["tool_server.connections"]) == 5)
+check("Konnektor: Event config.tool_servers.updated publiziert",
+      [n for n, _ in EV.CALLS] == ["config.tool_servers.updated"], EV.CALLS)
+check("Konnektor: Inbox an Antragsteller", N.SENT[-1][0] == {"u-1": "system.announcement"} and "freigegeben" in N.SENT[-1][2]["message"])
+check("Konnektor: danach nutzbar", catalog("u-1")[0]["Git-Server"]["my_access"] is True)
+
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "connector_key": wkey,
+                                                       "audience": [{"type": "group", "id": "g-sales"}]})
+check("Konnektor: Gruppenantrag", r.status_code == 200, r.text)
+r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={})
+wc = conn_cfg(name="Wetter")
+check("Konnektor: Altformat migriert, Gruppe ergänzt, Person bleibt",
+      r.status_code == 200 and "access_control" not in wc and
+      {(x["principal_type"], x["principal_id"]) for x in wc["access_grants"]} == {("user", "u-2"), ("group", "g-sales")}, wc)
+check("Konnektor: Gruppenmitglied (Approver) hat jetzt Zugriff", catalog("u-appr")[0]["Wetter"]["my_access"] is True)
+
+r = c.put(f"{P}/api/connectors/meta", headers=H("u-1"), json={"key": "mcp:crm", "route": "litellm"})
+check("Katalogangaben: nur Admins", r.status_code == 403, r.text)
+r = c.put(f"{P}/api/connectors/meta", headers=H("u-adm"),
+          json={"key": "mcp:crm", "route": "litellm", "owner": "Team CRM", "data_class": "intern", "requestable": False})
+check("Katalogangaben: Admin speichert", r.status_code == 200, r.text)
+r = c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:gibtsnicht"})
+check("Katalogangaben: unbekannter Konnektor -> 404", r.status_code == 404, r.text)
+cat2, _ = catalog("u-2")
+check("Katalogangaben: für Nutzende sichtbar",
+      cat2["CRM"]["meta"]["route_label"] == "über LiteLLM" and cat2["CRM"]["meta"]["owner"] == "Team CRM"
+      and cat2["CRM"]["requestable"] is False, cat2["CRM"]["meta"])
+r = c.post(f"{P}/api/requests", headers=H("u-2"), json={**cbody, "connector_key": "mcp:crm"})
+check("Katalogangaben: Anträge abgeschaltet -> 403", r.status_code == 403, r.text)
+c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": wkey, "hidden": True})
+check("Katalogangaben: verborgen nur für Personen ohne Zugriff",
+      "Wetter" not in catalog("u-3")[0] and "Wetter" in catalog("u-2")[0] and "Wetter" in catalog("u-adm")[0])
+
+F.VALVES["connector_reviewers"] = "approvers"
+mod._STATE["cache"] = {}
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={**cbody, "connector_key": "mcp:git"})
+rid = r.json().get("id")
+pend_appr = c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"]
+check("connector_reviewers=approvers: Approver sieht und entscheidet",
+      any(p["id"] == rid for p in pend_appr) and c.post(f"{P}/api/requests/{rid}/reject", headers=H("u-appr"),
+                                                       json={"comment": "bitte über Team"}).status_code == 200)
+F.VALVES["connector_reviewers"] = "admins"
+
+CFG.PERSISTENT["value"] = False
+mod._STATE["cache"] = {}
+g3 = catalog("u-3")[0]["Git-Server"]
+check("Ohne persistente Config: nicht beantragbar, mit Hinweis", g3["requestable"] is False and "Datenbank" in g3["not_requestable_reason"])
+CFG.PERSISTENT["value"] = True
+F.VALVES["enable_connector"] = False
+mod._STATE["cache"] = {}
+check("enable_connector aus: Katalog 403, Tab aus",
+      c.get(f"{P}/api/connectors", headers=H("u-1")).status_code == 403
+      and c.get(f"{P}/api/me", headers=H("u-1")).json()["enabled"]["connector"] is False)
+F.VALVES["enable_connector"] = True
+mod._STATE["cache"] = {}
 
 # ---------------------------------------------------------------------------
 # Valves, Limit, Deaktivierung, Remount
@@ -360,8 +535,9 @@ F.VALVES["admins_can_approve"] = False
 mod._STATE["cache"] = {}
 me_adm = c.get(f"{P}/api/me", headers=H("u-adm")).json()
 pend = c.get(f"{P}/api/requests?scope=pending", headers=H("u-adm")).json()["items"]
-check("admins_can_approve aus: Admin prüft nur noch Tools und Skills",
-      me_adm["is_approver"] is False and me_adm["is_admin_reviewer"] is True and all(p["kind"] in ("tool", "skill") for p in pend),
+check("admins_can_approve aus: Admin prüft nur noch Tools, Skills und Konnektoren",
+      me_adm["is_approver"] is False and me_adm["is_admin_reviewer"] is True
+      and all(p["kind"] in ("tool", "skill", "connector") for p in pend),
       [p["kind"] for p in pend])
 r = c.post("/api/v1/knowledge/create", headers=H("u-adm"), json={"name": "Admin", "description": "x"})
 check("Guard lässt Admin trotzdem nativ anlegen", r.json().get("core") is True, r.text)
@@ -371,14 +547,282 @@ F.ACTIVE["v"] = False
 mod._STATE["cache"] = {}
 r = c.get(f"{P}/api/me", headers=H("u-1"))
 check("Function deaktiviert -> API 404", r.status_code == 404)
+# ---------------------------------------------------------------------------
+# Härtung 0.7: Guard fail-closed, Health, Prüfung bei Freigabe, Recovery, Drift, Compliance
+# ---------------------------------------------------------------------------
+from open_webui.models import tools as TM  # noqa: E402
+from open_webui.models import users as U  # noqa: E402
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def settings():
+    mod._STATE["cache"] = {}
+    return run(mod._settings())[0]
+
+
+def status_of(req_id):
+    return run(mod._get(req_id))["status"]
+
+
+# Guard fail-closed
 r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "x", "description": "y"})
-check("Function deaktiviert -> Guard durchlässig", r.json().get("core") is True)
+check("Function deaktiviert -> Guard blockiert weiter (fail-closed)", r.status_code == 403 and "gesperrt" in r.json()["detail"], r.text)
+r = c.post("/api/v1/knowledge/create", headers=H("u-appr"), json={"name": "x", "description": "y"})
+check("Function deaktiviert -> Approver legen weiter an", r.json().get("core") is True, r.text)
+code, hb = run(mod._health())
+check("Health: Function inaktiv = Warnung, Guard aktiv", code == 200 and hb["status"] == "warning"
+      and "function_inactive" in hb["warnings"] and hb["guard"] == "active", hb)
 F.ACTIVE["v"] = True
 mod._STATE["cache"] = {}
+
+F.VALVES["portal_enabled"] = False
+mod._STATE["cache"] = {}
+check("portal_enabled aus: API 404, Seite leitet um",
+      c.get(f"{P}/api/me", headers=H("u-1")).status_code == 404
+      and c.get(P, headers=H("u-1"), follow_redirects=False).status_code == 302)
+r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "x", "description": "y"})
+check("portal_enabled aus: Guard blockiert weiter", r.status_code == 403, r.text)
+F.VALVES["portal_enabled"] = True
+F.VALVES["guard_native_create"] = False
+mod._STATE["cache"] = {}
+r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "x", "description": "y"})
+check("Guard per Valve aus: Durchlass (Abbau-Verfahren)", r.json().get("core") is True, r.text)
+F.VALVES["guard_native_create"] = True
+mod._STATE["cache"] = {}
+
+orig_is_approver = mod._is_approver
+
+
+async def broken(*a, **k):
+    raise RuntimeError("DB weg")
+mod._is_approver = broken
+r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "x", "description": "y"})
+check("Guard-Fehler -> 503 statt Durchlass", r.status_code == 503, r.text)
+r = c.post("/api/v1/knowledge/create", headers=H("u-adm"), json={"name": "x", "description": "y"})
+check("Guard-Fehler: Admins legen weiter an", r.json().get("core") is True, r.text)
+mod._is_approver = orig_is_approver
+
+# Health und Admin-Status
+r = c.get(f"{P}/api/health")
+check("Health ohne Anmeldung: ok, Version, Code-Hash",
+      r.status_code == 200 and r.json()["status"] == "ok" and r.json()["version"] == "0.7.0"
+      and r.json()["code_sha256"] == hashlib.sha256(b"# function code").hexdigest(), r.text)
+check("Health ohne personenbezogene Daten", all(k not in r.text for k in ("u-1", "anna", "Vertrieb")), r.text)
+mod._STATE["core_handler"] = False
+r = c.get(f"{P}/api/health")
+check("Health: Core-Handler fehlt -> 503, Guard degraded",
+      r.status_code == 503 and r.json()["guard"] == "degraded" and "core_handler_missing" in r.json()["problems"], r.text)
+mod._STATE["core_handler"] = True
+F.VALVES["max_open_requests_per_user"] = "viele"
+mod._STATE["cache"] = {}
+r = c.get(f"{P}/api/health")
+check("Ungültige Valves -> Health 503 valves_invalid", r.status_code == 503 and "valves_invalid" in r.json()["problems"], r.text)
+r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "x", "description": "y"})
+check("Ungültige Valves -> Guard im Modus block (kein capture)", r.status_code == 403 and "beantragen" in r.json()["detail"], r.text)
+F.VALVES["max_open_requests_per_user"] = 50
+mod._STATE["cache"] = {}
+check("Admin-Status nur für Admins", c.get(f"{P}/api/admin/status", headers=H("u-1")).status_code == 403
+      and c.get(f"{P}/api/admin/status", headers=H("u-adm")).json()["status"] == "ok")
+check("route_prefix: unzulässige Zeichen -> /self-service", mod._clean_prefix("/x'y<b>") == "/self-service"
+      and mod._STATE["prefix_error"] and mod._clean_prefix("/portal-2") == "/portal-2" and mod._STATE["prefix_error"] is None)
+
+# Prüfung zum Freigabezeitpunkt (S07, S08) und Zielgruppen nur einschränken (S15)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "Prüfzeitpunkt", "justification": "x",
+                                                       "audience": [{"type": "group", "id": "g-sales"}]})
+pz = r.json()["id"]
+F.VALVES["enable_knowledge"] = False
+mod._STATE["cache"] = {}
+r = c.post(f"{P}/api/requests/{pz}/approve", headers=H("u-appr"), json={})
+check("Freigabe bei deaktivierter Antragsart -> 403, Antrag bleibt offen", r.status_code == 403 and status_of(pz) == "pending", r.text)
+F.VALVES["enable_knowledge"] = True
+mod._STATE["cache"] = {}
+G.GROUPS["g-sales"][1].discard("u-1")
+r = c.post(f"{P}/api/requests/{pz}/approve", headers=H("u-appr"), json={})
+check("Gruppe vor Freigabe entzogen -> 409, Antrag bleibt offen",
+      r.status_code == 409 and "nicht mehr Mitglied" in r.json()["detail"] and status_of(pz) == "pending", r.text)
+r = c.post(f"{P}/api/requests/{pz}/approve", headers=H("u-appr"), json={"audience": [{"type": "group", "id": "g-approve"}]})
+check("Approver dürfen Zielgruppen nicht erweitern -> 403", r.status_code == 403 and "einschränken" in r.json()["detail"], r.text)
+r = c.post(f"{P}/api/requests/{pz}/approve", headers=H("u-appr"), json={"audience": []})
+check("Zielgruppe abgewählt -> Freigabe ohne Gruppe", r.status_code == 200 and K.CREATED[-1].access_grants == [], r.text)
+G.GROUPS["g-sales"][1].add("u-1")
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "Admin erweitert", "justification": "x"})
+r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={"audience": [{"type": "group", "id": "g-approve"}]})
+check("Admins dürfen Zielgruppen erweitern", r.status_code == 200
+      and ("group", "g-approve") in {(g["principal_type"], g["principal_id"]) for g in K.CREATED[-1].access_grants}, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "von gesperrter Person", "justification": "x"})
+gp = r.json()["id"]
+U.USERS["u-2"].role = "pending"
+r = c.post(f"{P}/api/requests/{gp}/approve", headers=H("u-appr"), json={})
+check("Antragsteller:in gesperrt -> 409", r.status_code == 409 and "gesperrt" in r.json()["detail"], r.text)
+U.USERS["u-2"].role = "user"
+c.post(f"{P}/api/requests/{gp}/reject", headers=H("u-appr"), json={})
+
+# Atomare Antragserstellung (S06)
+check("Partielle Unique-Indizes angelegt", mod._STATE["unique_indexes"] is True)
+row = {"id": "dup-1", "user_id": "u-2", "kind": "tool", "name": "d", "description": "", "justification": "x",
+       "audience": [], "status": "pending", "source": "portal", "target_type": "tool", "target_id": "dup_tool",
+       "payload": None, "created_at": 1}
+run(mod._insert_checked(row, 50, []))
+try:
+    run(mod._insert_checked({**row, "id": "dup-2", "user_id": "u-3"}, 50, []))
+    dup = None
+except Exception as e:
+    dup = getattr(e, "status_code", None)
+check("Unique-Index fängt doppelte offene Tool-ID ohne App-Prüfung ab -> 409", dup == 409, dup)
+run(mod._transition("dup-1", ("pending",), {"status": "failed"}))
+F.VALVES["max_open_requests_per_user"] = 1
+mod._STATE["cache"] = {}
+r = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Limit", "justification": "x"})
+check("Limit zählt auch fehlgeschlagene Anträge", r.status_code == 429, r.text)
+r = c.post(f"{P}/api/requests/dup-1/withdraw", headers=H("u-2"))
+check("Fehlgeschlagene Anträge lassen sich zurückziehen", r.status_code == 200, r.text)
+F.VALVES["max_open_requests_per_user"] = 50
+mod._STATE["cache"] = {}
+
+# Inhalt nach dem Einreichen verändert (S02) und Skill-Regeln bei Freigabe (S11)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "manipuliert"})
+mp = r.json()["id"]
+rec = run(mod._get(mp))
+run(mod._set_values(mp, {"payload": {**rec["payload"], "content": GOOD + "\nimport os\n"}}))
+r = c.post(f"{P}/api/requests/{mp}/approve", headers=H("u-adm"), json={"confirm": True})
+check("Inhalt nach Einreichung verändert -> 409", r.status_code == 409 and "verändert" in r.json()["detail"], r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**sbody, "skill_id": "regel-test", "name": "Regeltest"})
+rt = r.json()["id"]
+F.VALVES.pop("skill_allowed_extensions"); F.VALVES.pop("skill_allow_binary")
+v = settings()
+r = c.post(f"{P}/api/requests/{rt}/approve", headers=H("u-adm"), json={"confirm": True})
+check("Skill-Regeln gelten auch bei Freigabe -> 409", r.status_code == 409 and "Regeln" in r.json()["detail"], r.text)
+bad = [{"path": "SKILL.md", "content": "x"}, {"path": "../etc/passwd.md", "content": "x"}, {"path": "a\\b.md", "content": "x"},
+       {"path": ".env.md", "content": "x"}, {"path": "run.sh", "content": "x"}]
+a = mod._analyze_skill(bad, v)
+check("Skill-Pfade: '..', Backslash, versteckte Datei, Endung abgelehnt", not a["ok"] and len(a["errors"]) == 4, a["errors"])
+many = [{"path": "SKILL.md", "content": "curl https://x.y/z\n" * 150}]
+a = mod._analyze_skill(many, v)
+check("Alle Hinweise gezählt, Liste gekürzt", a["ok"] and a["flag_count"] == 300 and a["truncated"] and len(a["flags"]) == 200
+      and a["high_count"] == 150, {k: a[k] for k in ("flag_count", "truncated", "high_count")})
+
+# Rate-Limit (S05) und Seiten (Pagination)
+F.VALVES["rate_limit_per_minute"] = 2
+mod._STATE["cache"] = {}
+mod._RATE.clear()
+codes = [c.post(f"{P}/api/tools/analyze", headers=H("u-2"), json={"content": "x=1"}).status_code for _ in range(3)]
+check("Rate-Limit je Person -> 429", codes == [200, 200, 429], codes)
+F.VALVES["rate_limit_per_minute"] = 0
+mod._STATE["cache"] = {}
+pg = c.get(f"{P}/api/requests?scope=mine&per_page=2&page=1", headers=H("u-1")).json()
+check("Pagination: Seite, Gesamtzahl", len(pg["items"]) == 2 and pg["total"] > 2 and pg["per_page"] == 2, pg.get("total"))
+
+# Recovery hängender Freigaben (S09)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "Abbruch", "justification": "x"})
+ab = r.json()["id"]
+run(mod._transition(ab, ("pending",), {"status": "approving", "decided_by": "u-appr", "decided_at": 1}))
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "halb_fertig"})
+hf = r.json()["id"]
+run(mod._transition(hf, ("pending",), {"status": "approving", "decided_by": "u-adm", "decided_at": 1}))
+TM.TOOLS["halb_fertig"] = type("T", (), {"id": "halb_fertig", "content": GOOD, "access_grants": []})()
+v = settings()
+n = run(mod._reconcile(v))
+check("Abgleich: ohne Ergebnis -> Fehler, mit Ergebnis -> freigegeben",
+      n == 2 and status_of(ab) == "failed" and status_of(hf) == "approved", (status_of(ab), status_of(hf)))
+check("Abgleich: Prüfende:r wird informiert", any(m[0] == {"u-appr": "system.announcement"} and "unterbrochen" in m[2]["message"]
+                                                  for m in N.SENT[-3:]))
+before = len(core_tools.CREATED)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "schon_da"})
+sd = r.json()["id"]
+TM.TOOLS["schon_da"] = type("T", (), {"id": "schon_da", "content": GOOD, "access_grants": []})()
+r = c.post(f"{P}/api/requests/{sd}/approve", headers=H("u-adm"), json={"confirm": True})
+check("Idempotent: Tool mit gleichem Code existiert -> kein zweites Laden, nur Grants",
+      r.status_code == 200 and len(core_tools.CREATED) == before
+      and AG.GRANT_CALLS[-1][:2] == ("tool", "schon_da"), r.text)
+c.post(f"{P}/api/requests/{ab}/approve", headers=H("u-appr"), json={})
+kb_count = len(K.CREATED)
+run(mod._transition(ab, ("approved",), {"status": "failed"}))
+r = c.post(f"{P}/api/requests/{ab}/approve", headers=H("u-appr"), json={})
+check("Idempotent: Wissensdatenbank wird bei erneuter Freigabe nicht doppelt angelegt",
+      r.status_code == 200 and len(K.CREATED) == kb_count, r.text)
+
+# Drift-Erkennung geteilter Modelle (S03)
+rec_m1 = next(x for x in run(mod._list(mod.T.c.kind == "share", mod.T.c.target_id == "m-1")) if x["status"] == "approved")
+check("Share: Fingerabdruck und gesetzte Grants gespeichert",
+      rec_m1["payload"]["baseline"] and rec_m1["payload"]["granted"] == [{"principal_type": "group", "principal_id": "g-sales", "permission": "read"}])
+run(ev.event({"subject": {"id": "m-1"}}, __event_name__="model.updated", __app__=app, __id__="workspace_self_service"))
+check("Unveränderte Modelle bleiben freigegeben", status_of(rec_m1["id"]) == "approved")
+M.MODELS["m-1"].meta = {"toolIds": ["server:mcp:crm", "server:mcp:git"]}
+sent = len(N.SENT)
+run(ev.event({"subject": {"id": "m-1"}}, __event_name__="model.updated", __app__=app, __id__="workspace_self_service"))
+g_m1 = {(g.principal_type, g.principal_id) for g in M.MODELS["m-1"].access_grants}
+check("Modell nach Freigabe geändert -> entzogen, nur der Self-Service-Grant entfernt",
+      status_of(rec_m1["id"]) == "revoked" and ("group", "g-sales") not in g_m1 and ("user", "u-3") in g_m1, g_m1)
+check("Entzug: Owner und Approver informiert", len(N.SENT) == sent + 1 and set(N.SENT[-1][0]) >= {"u-1", "u-appr"})
+check("Meine Anträge zeigen den Grund", next(m for m in mine("u-1") if m["id"] == rec_m1["id"])["drift"]["action"] == "revoked")
+F.VALVES["share_drift_action"] = "notify"
+v = settings()
+rec_m3 = next(x for x in run(mod._list(mod.T.c.kind == "share", mod.T.c.target_id == "m-3")) if x["status"] == "approved")
+M.MODELS["m-3"].meta = {"toolIds": []}
+sent = len(N.SENT)
+run(mod._check_share_drift("model", "m-3", v))
+run(mod._check_share_drift("model", "m-3", v))
+check("share_drift_action=notify: Freigabe bleibt, genau eine Meldung",
+      status_of(rec_m3["id"]) == "approved" and len(N.SENT) == sent + 1, len(N.SENT) - sent)
+F.VALVES["share_drift_action"] = "revoke"
+v = settings()
+legacy = {**row, "id": "alt-share", "user_id": "u-1", "kind": "share", "target_type": "model", "target_id": "m-3",
+          "status": "approved", "payload": None, "audience": [{"type": "group", "id": "g-sales"}]}
+run(mod._insert_checked(legacy, 50, []))
+run(mod._sweep_share_drift(v))
+check("Freigaben vor 0.7: Fingerabdruck wird nachgetragen", run(mod._get("alt-share"))["payload"]["baseline_source"] == "nachgetragen")
+
+# Konnektor-Grants extern entfernt (K2) und Rollback-Information (K3)
+check("Konnektor-Schreiben protokolliert alte Grants und Listen-Hash",
+      any('"action": "connector_write"' in line and "list_sha256_before" in line for line in AUDIT))
+git_rec = run(mod._get(git_req))
+conn_cfg("git")["access_grants"] = []
+sent = len(N.SENT)
+run(ev.event({}, __event_name__="config.tool_servers.updated", __app__=app, __id__="workspace_self_service"))
+check("Konnektor-Grant extern entfernt -> entzogen, nicht wiederhergestellt, Meldung",
+      status_of(git_req) == "revoked" and conn_cfg("git")["access_grants"] == [] and len(N.SENT) == sent + 1
+      and "u-1" in N.SENT[-1][0], status_of(git_req))
+F.VALVES["catalog_group_names"] = "members"
+mod._STATE["cache"] = {}
+crm2 = catalog("u-2")[0]["CRM"]["access"]
+check("catalog_group_names=members: fremde Gruppen nur gezählt", crm2["groups"] == [] and crm2["other_groups"] == 1, crm2)
+F.VALVES["catalog_group_names"] = "all"
+mod._STATE["cache"] = {}
+
+# Compliance-Check der Rechte (S12)
+v = settings()
+pol = run(mod._policy_check(v))
+check("Policy: Standard ohne Abweichung (KB-Pflege darf workspace.knowledge)", pol["violations"] == [], pol)
+G.PERMISSIONS["g-sales"] = {"workspace": {"tools": True, "models": True}}
+sent = len(N.SENT)
+run(ev.event({}, __event_name__="group.updated", __app__=app, __id__="workspace_self_service"))
+pol = mod._STATE["policy"]
+check("Policy: Gruppe mit workspace.tools und workspace.models erkannt",
+      {(x["permission"], x["rule"]) for x in pol["violations"]} == {("workspace.tools", "nur Admins"), ("workspace.models", "nur Autorengruppen")}, pol)
+check("Policy: Admins einmal informiert", len(N.SENT) == sent + 1 and set(N.SENT[-1][0]) == {"u-adm", "u-adm2"})
+run(mod._policy_check(v))
+check("Policy: unveränderte Abweichung -> keine zweite Meldung", len(N.SENT) == sent + 1)
+check("Health: Policy-Abweichung als Warnung", c.get(f"{P}/api/health").json()["warnings"] == ["policy_violations"])
+F.VALVES["author_group_ids"] = "g-sales"
+v = settings()
+pol = run(mod._policy_check(v))
+check("Policy: Autorengruppe darf workspace.models", [x["permission"] for x in pol["violations"]] == ["workspace.tools"], pol)
+CFG.STORE["user.permissions"]["sharing"]["models"] = True
+pol = run(mod._policy_check(v))
+check("Policy: Standardrechte mit sharing.models erkannt", any(x["scope"] == "Standardrechte" and x["permission"] == "sharing.models"
+                                                              for x in pol["violations"]), pol)
+CFG.STORE["user.permissions"]["sharing"]["models"] = False
+G.PERMISSIONS.pop("g-sales")
+run(mod._policy_check(v))
+
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten
 mod2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod2)
+mod2.MAINTENANCE_ENABLED = False
 asyncio.run(mod2.Event().event({"subject": {"id": "workspace_self_service"}}, __event_name__=ENABLE_EVENT,
                                __app__=app, __id__="workspace_self_service"))
 n = sum(1 for r in mod2._iter_routes(app.router.routes)

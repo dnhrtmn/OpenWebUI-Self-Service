@@ -1,9 +1,9 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 0.5.0
+version: 0.7.0
 required_open_webui_version: 0.13.0
-description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle sowie die Einreichung von Tools und Skills mit Prüfung durch Admins. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
+description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
 # ---------------------------------------------------------------------------
@@ -18,6 +18,16 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   skill      Skill einreichen (eigener Skill oder SKILL.md). Wie Tools: nur Admins
 #              prüfen, Owner wird die freigebende Admin-Person. Skills werden in
 #              Chats automatisch angeboten und können Ausführungswerkzeuge anleiten.
+#   connector  Zugriff auf einen bestehenden Konnektor (MCP- oder OpenAPI-Tool-Server)
+#              beantragen, für sich oder eigene Gruppen. Freigabe ergänzt die
+#              access_grants der Verbindung in tool_server.connections.
+#
+# Dazu ein Konnektor-Katalog: alle Verbindungen mit Status je Person, Modellen, in
+# denen sie hinterlegt sind, und Katalogangaben der Admins (eigene Tabelle).
+#
+# Härtung ab 0.7 (docs/sicherheit.md): Guard fail-closed, Health-Endpunkt, Prüfung zum
+# Freigabezeitpunkt, atomare Anträge, Grants einzeln, Recovery, Drift-Erkennung für
+# geteilte Modelle und Konnektoren, Compliance-Check der Open-WebUI-Rechte.
 #
 # Aufbau
 #   1. Persistenz (Tabelle kb_selfservice_request, Name aus Kompatibilität)
@@ -34,6 +44,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 
 import ast
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -44,7 +55,8 @@ from typing import Literal, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import JSON, BigInteger, Column, MetaData, Table, Text, func, insert, select, update
+from sqlalchemy import JSON, BigInteger, Column, Index, MetaData, Table, Text, and_, func, insert, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 
 from open_webui.env import DATABASE_SCHEMA
 from open_webui.events import EVENTS, publish_event
@@ -68,14 +80,37 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-OPEN_STATES = ("pending", "failed")
+VERSION = "0.7.0"
+OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
+LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
+RECOVERY_AFTER = 600  # Sekunden in "approving", danach gilt eine Freigabe als unterbrochen
+MAINT_INTERVAL = 600  # Abgleich hängender Freigaben
+MAINT_HOURLY = 3600  # Drift-Erkennung und Compliance-Check
+MAINT_START_DELAY = 30
+MAINTENANCE_ENABLED = True  # Tests schalten den Hintergrund-Task ab
+ANALYZE_TIMEOUT = 10
+PREFIX_RE = re.compile(r"^/[a-z0-9][a-z0-9-]{0,39}$")
 VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
-KINDS = ("knowledge", "share", "tool", "skill")
+KINDS = ("knowledge", "share", "tool", "skill", "connector")
 ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
-KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool", "skill": "Skill"}
+KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool", "skill": "Skill",
+              "connector": "Konnektor-Zugriff"}
+AUTH_LABEL = {
+    "none": "keine",
+    "bearer": "API-Key (gemeinsam)",
+    "session": "Open-WebUI-Sitzung",
+    "system_oauth": "Open-WebUI-Anmeldung (OAuth)",
+    "oauth_2.1": "eigene Anmeldung (OAuth 2.1)",
+    "oauth_2.1_static": "eigene Anmeldung (OAuth 2.1)",
+    "oauth_2.1_cimd": "eigene Anmeldung (OAuth 2.1)",
+}
+ROUTE_LABEL = {"direct": "direkt", "litellm": "über LiteLLM", "other": "sonstige"}
 TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 
-_STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": {}, "table_ready": False}
+_STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": {}, "table_ready": False,
+                "valves_error": None, "prefix_error": None, "core_handler": None, "code_sha256": None,
+                "names": {}, "policy": None, "unique_indexes": None}
+_RATE: dict = {}  # Rate-Limit ohne Redis: {(bucket, user, minute): count} je Replica
 _FALLBACK_ID = re.sub(r"^function_(.+?)(_[0-9a-f]{32})?$", r"\1", __name__)
 
 # ===========================================================================
@@ -106,6 +141,39 @@ T = Table(
 )
 _ADDED_COLUMNS = {"kind": "TEXT", "target_type": "TEXT", "target_id": "TEXT", "payload": "JSON"}
 
+# Ab 0.7: Eindeutigkeit offener Anträge als partielle Unique-Indizes (PostgreSQL und SQLite).
+# Die Anwendung prüft zusätzlich; die Indizes fangen gleichzeitige Anträge über Replicas ab.
+_OPEN = T.c.status.in_(LIMIT_STATES)
+UNIQUE_INDEXES = [
+    Index("uq_wss_open_target", T.c.kind, T.c.target_type, T.c.target_id, unique=True,
+          postgresql_where=and_(_OPEN, T.c.kind.in_(("tool", "skill", "share"))),
+          sqlite_where=and_(_OPEN, T.c.kind.in_(("tool", "skill", "share")))),
+    Index("uq_wss_open_connector", T.c.kind, T.c.target_id, T.c.user_id, unique=True,
+          postgresql_where=and_(_OPEN, T.c.kind == "connector"),
+          sqlite_where=and_(_OPEN, T.c.kind == "connector")),
+]
+
+# Ab 0.7: kleiner Schlüssel-Wert-Speicher für replica-übergreifende Entscheidungen
+# (z. B. ob eine Compliance-Meldung schon verschickt wurde).
+T_STATE = Table(
+    "selfservice_state",
+    _META,
+    Column("key", Text, primary_key=True),
+    Column("value", JSON, nullable=True),
+    Column("updated_at", BigInteger, nullable=True),
+)
+
+# Katalogangaben zu Konnektoren (ab 0.6.0). Bewusst nicht in tool_server.connections,
+# damit die Function die Verbindungsdaten nur für Freigaben anfasst.
+T_CONN = Table(
+    "selfservice_connector_meta",
+    _META,
+    Column("connector_key", Text, primary_key=True),  # "<type>:<info.id>", z. B. "mcp:github"
+    Column("data", JSON, nullable=False),  # route, owner, data_class, notes, requestable, hidden
+    Column("updated_by", Text, nullable=True),
+    Column("updated_at", BigInteger, nullable=True),
+)
+
 
 async def _ensure_table() -> None:
     if _STATE["table_ready"]:
@@ -134,6 +202,22 @@ async def _ensure_table() -> None:
                 log.info("self-service: Spalte %s ergänzt", col)
             except Exception as e:  # parallel von anderer Replica angelegt
                 log.info("self-service: Spalte %s nicht ergänzt: %s", col, e)
+        # Ab 0.7: partielle Unique-Indizes (bestehende Duplikate verhindern das Anlegen -> Warnung)
+        try:
+            have = {i["name"] for i in inspect(engine).get_indexes(T.name, schema=DATABASE_SCHEMA)}
+        except Exception:
+            have = set()
+        ok = True
+        for idx in UNIQUE_INDEXES:
+            if idx.name in have:
+                continue
+            try:
+                idx.create(engine)
+                log.info("self-service: Index %s angelegt", idx.name)
+            except Exception as e:
+                ok = False
+                log.warning("self-service: Index %s nicht angelegt (Duplikate offener Anträge?): %s", idx.name, e)
+        _STATE["unique_indexes"] = ok
 
     await asyncio.to_thread(_create)
     _STATE["table_ready"] = True
@@ -152,10 +236,10 @@ async def _get(req_id: str) -> Optional[dict]:
         return _row((await db.execute(select(T).where(T.c.id == req_id))).first())
 
 
-async def _list(*where, limit: int = 200) -> list[dict]:
+async def _list(*where, limit: int = 200, offset: int = 0) -> list[dict]:
     async with get_async_db_context() as db:
-        rows = (await db.execute(select(T).where(*where).order_by(T.c.created_at.desc()).limit(limit))).all()
-        return [_row(r) for r in rows]
+        q = select(T).where(*where).order_by(T.c.created_at.desc()).limit(limit).offset(offset)
+        return [_row(r) for r in (await db.execute(q)).all()]
 
 
 async def _count(*where) -> int:
@@ -163,10 +247,63 @@ async def _count(*where) -> int:
         return int((await db.execute(select(func.count()).select_from(T).where(*where))).scalar() or 0)
 
 
-async def _insert(values: dict) -> None:
+async def _insert_checked(values: dict, limit: int, conflicts: list) -> None:
+    """Limit, Eindeutigkeit und Einfügen in einer Transaktion (S06).
+
+    PostgreSQL: pg_advisory_xact_lock serialisiert Anträge derselben Person über alle Replicas.
+    Gleichzeitige Anträge verschiedener Personen auf dieselbe ID fangen die Unique-Indizes ab.
+    """
+    from open_webui.internal.db import engine
+
     async with get_async_db_context() as db:
-        await db.execute(insert(T).values(**values))
+        if engine.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"wss:{values['user_id']}"})
+        open_count = (await db.execute(
+            select(func.count()).select_from(T).where(T.c.user_id == values["user_id"], T.c.status.in_(LIMIT_STATES))
+        )).scalar() or 0
+        if open_count >= limit:
+            await db.rollback()
+            raise HTTPException(status_code=429, detail="Zu viele offene Anträge. Bitte Entscheidung abwarten.")
+        for where, detail in conflicts:
+            if (await db.execute(select(func.count()).select_from(T).where(*where))).scalar():
+                await db.rollback()
+                raise HTTPException(status_code=409, detail=detail)
+        try:
+            await db.execute(insert(T).values(**values))
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=conflicts[0][1] if conflicts else "Antrag existiert bereits.")
+
+
+async def _set_values(req_id: str, values: dict) -> None:
+    async with get_async_db_context() as db:
+        await db.execute(update(T).where(T.c.id == req_id).values(**values))
         await db.commit()
+
+
+async def _state_swap(key: str, value) -> bool:
+    """Setzt einen Zustand nur, wenn er sich ändert. True = dieser Aufruf hat geändert (genau eine Replica)."""
+    now = _now()
+    async with get_async_db_context() as db:
+        row = (await db.execute(select(T_STATE.c.value, T_STATE.c.updated_at).where(T_STATE.c.key == key))).first()
+        if row is None:
+            try:
+                await db.execute(insert(T_STATE).values(key=key, value=value, updated_at=now))
+                await db.commit()
+                return True
+            except IntegrityError:
+                await db.rollback()
+                return False
+        if row[0] == value:
+            return False
+        # Compare-and-Set über updated_at (JSON-Spalten sind in PostgreSQL nicht vergleichbar)
+        res = await db.execute(
+            update(T_STATE).where(T_STATE.c.key == key, T_STATE.c.updated_at == row[1])
+            .values(value=value, updated_at=max(now, (row[1] or 0) + 1))
+        )
+        await db.commit()
+        return bool(res.rowcount)
 
 
 async def _transition(req_id: str, from_states: tuple, values: dict) -> Optional[dict]:
@@ -192,10 +329,14 @@ def _now() -> int:
 
 
 def _clean_prefix(p: str) -> str:
-    p = "/" + (p or "").strip().strip("/")
-    if p == "/" or p.split("/")[1] in RESERVED_PREFIXES:
+    # Nur /[a-z0-9-] (S14): der Prefix landet in HTML, JavaScript und Inbox-Texten.
+    raw = "/" + (p or "").strip().strip("/")
+    if not PREFIX_RE.fullmatch(raw) or raw.split("/")[1] in RESERVED_PREFIXES:
+        _STATE["prefix_error"] = f"route_prefix {raw[:60]!r} ungültig oder reserviert, verwende /self-service"
+        log.error("self-service: %s", _STATE["prefix_error"])
         return "/self-service"
-    return p
+    _STATE["prefix_error"] = None
+    return raw
 
 
 async def _settings() -> tuple[dict, bool]:
@@ -208,8 +349,16 @@ async def _settings() -> tuple[dict, bool]:
     raw = await Functions.get_function_valves_by_id(fid) if fn else None
     try:
         valves = Event.Valves(**(raw or {})).model_dump()
-    except Exception:
+        _STATE["valves_error"] = None
+    except Exception as e:
+        # Kein stiller Rückfall (S14): Fehler melden, Health auf "error", Guard im strengsten Modus.
+        if _STATE["valves_error"] is None:
+            log.error("self-service: Valves ungültig, Standardwerte mit Guard im Modus block: %s", e)
+        _STATE["valves_error"] = str(e)[:500]
         valves = Event.Valves().model_dump()
+        valves.update(guard_native_create=True, guard_mode="block")
+    if fn is not None and getattr(fn, "content", None):
+        _STATE["code_sha256"] = hashlib.sha256(fn.content.encode()).hexdigest()
     active = bool(fn and fn.is_active)
     _STATE["cache"] = {"at": time.monotonic(), "valves": valves, "active": active}
     return valves, active
@@ -235,8 +384,13 @@ def _is_admin_reviewer(user) -> bool:
     return user.role == "admin"
 
 
+def _admin_kinds(v: dict) -> tuple:
+    # Konnektor-Zugriffe entscheiden standardmäßig Admins (Valve connector_reviewers).
+    return ADMIN_KINDS + (("connector",) if v.get("connector_reviewers", "admins") == "admins" else ())
+
+
 async def _can_decide(user, rec: dict, v: dict) -> bool:
-    return _is_admin_reviewer(user) if rec["kind"] in ADMIN_KINDS else await _is_approver(user, v)
+    return _is_admin_reviewer(user) if rec["kind"] in _admin_kinds(v) else await _is_approver(user, v)
 
 
 def _share_types(v: dict) -> list[str]:
@@ -278,12 +432,16 @@ async def _user_audiences(user) -> list[dict]:
 
 
 async def _audience_names() -> dict[tuple, str]:
+    c = _STATE["names"]
+    if c and time.monotonic() - c["at"] < CACHE_TTL:
+        return c["names"]
     names = {("group", g.id): g.name for g in await Groups.get_all_groups()}
     if Teams is not None:
         try:
             names.update({("team", t.id): t.name for t in await Teams.get_all_teams()})
         except Exception as e:
             log.debug("self-service: Teams nicht lesbar: %s", e)
+    _STATE["names"] = {"at": time.monotonic(), "names": names}
     return names
 
 
@@ -318,12 +476,13 @@ def _require_bearer(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Bearer token required")
 
 
-def _audit(action: str, rec: dict, actor) -> None:
+def _audit(action: str, rec: dict, actor, **extra) -> None:
     # Strukturiertes Audit-Log auf stdout (für SIEM / Revision).
     log.info(
         "AUDIT %s",
         json.dumps(
             {
+                **extra,
                 "component": SOURCE,
                 "action": action,
                 "kind": rec.get("kind"),
@@ -337,11 +496,51 @@ def _audit(action: str, rec: dict, actor) -> None:
                 "status": rec.get("status"),
                 "knowledge_id": rec.get("knowledge_id"),
                 "audience": rec.get("audience"),
+                "sha256": (rec.get("payload") or {}).get("sha256") if isinstance(rec.get("payload"), dict) else None,
                 "ts": _now(),
             },
             ensure_ascii=False,
+            default=str,
         ),
     )
+
+
+def _sha256_of(kind: str, payload: dict) -> Optional[str]:
+    """Hash des eingereichten Inhalts (S02/S13): Tool-Code bzw. alle Skill-Dateien, sortiert nach Pfad."""
+    if kind == "tool":
+        return hashlib.sha256((payload.get("content") or "").encode()).hexdigest()
+    if kind == "skill":
+        files = sorted(payload.get("files") or [], key=lambda f: f.get("path") or "")
+        canon = json.dumps([[f.get("path"), f.get("encoding") or "", f.get("content") or ""] for f in files],
+                           ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canon.encode()).hexdigest()
+    return None
+
+
+async def _rate_limit(request: Request, user, bucket: str, v: dict) -> None:
+    """Rate-Limit je Person und Minute (S05). Über Redis replica-übergreifend, sonst je Replica."""
+    limit = int(v.get("rate_limit_per_minute") or 0)
+    if limit <= 0:
+        return
+    minute = int(time.time() // 60)
+    count = None
+    redis = getattr(getattr(request.app, "state", None), "redis", None)
+    if redis is not None:
+        try:
+            key = f"wss:rl:{bucket}:{user.id}:{minute}"
+            count = await redis.incr(key)
+            if count == 1:
+                await redis.expire(key, 120)
+        except Exception as e:
+            log.debug("self-service: Redis-Rate-Limit nicht verfügbar: %s", e)
+            count = None
+    if count is None:
+        for k in [k for k in _RATE if k[2] < minute - 1]:
+            _RATE.pop(k, None)
+        k = (bucket, user.id, minute)
+        _RATE[k] = count = _RATE.get(k, 0) + 1
+    if count > limit:
+        raise HTTPException(status_code=429, detail="Zu viele Aufrufe. Bitte eine Minute warten.")
 
 
 # ---- eigene Modelle und Skills (für Freigabe-Anträge) ----
@@ -376,6 +575,178 @@ async def _owned_items(user) -> list[dict]:
                 out.append({"type": "skill", "id": s.id, "name": s.name, "grants": _grant_tuples(s.access_grants)})
     except Exception as e:
         log.warning("self-service: Skills nicht lesbar: %s", e)
+    return out
+
+
+# ---- Konnektoren (tool_server.connections) ----
+async def _connections() -> list[dict]:
+    from open_webui.models.config import Config
+
+    return [dict(c) for c in (await Config.get("tool_server.connections", []) or []) if isinstance(c, dict)]
+
+
+def _conn_key(conn: dict, idx: int) -> tuple[str, str]:
+    """Katalogschlüssel und Tool-ID, wie Open WebUI sie bildet (MCP: server:mcp:<id>, OpenAPI: server:<id|idx>)."""
+    ctype = conn.get("type") or "openapi"
+    cid = (conn.get("info") or {}).get("id")
+    if cid:
+        key = f"{ctype}:{cid}"
+    else:  # ohne ID: stabil über URL/Pfad statt Listenposition, ohne die URL preiszugeben
+        digest = hashlib.sha1(f"{conn.get('url', '')}|{conn.get('path', '')}".encode()).hexdigest()[:12]
+        key = f"{ctype}:url-{digest}"
+    tool_id = f"server:mcp:{cid}" if ctype == "mcp" else f"server:{cid or idx}"
+    return key, tool_id
+
+
+def _conn_config(conn: dict) -> dict:
+    config = dict(conn.get("config") or {})
+    try:  # Altformat access_control -> access_grants, wie Open WebUI selbst
+        from open_webui.utils.access_control import migrate_access_control
+
+        migrate_access_control(config)
+    except Exception:
+        pass
+    return config
+
+
+def _conn_name(conn: dict, idx: int) -> str:
+    info = conn.get("info") or {}
+    if info.get("name"):
+        return info["name"]
+    if info.get("id"):
+        return info["id"]
+    url = conn.get("url") or ""
+    return re.sub(r"^https?://", "", url).split("/")[0] or f"Verbindung {idx + 1}"
+
+
+async def _conn_metas() -> dict[str, dict]:
+    async with get_async_db_context() as db:
+        rows = (await db.execute(select(T_CONN))).all()
+        return {r._mapping["connector_key"]: dict(r._mapping["data"] or {}) for r in rows}
+
+
+async def _save_conn_meta(key: str, data: dict, user_id: str) -> None:
+    async with get_async_db_context() as db:
+        exists = (await db.execute(select(T_CONN.c.connector_key).where(T_CONN.c.connector_key == key))).first()
+        values = {"data": data, "updated_by": user_id, "updated_at": _now()}
+        if exists:
+            await db.execute(update(T_CONN).where(T_CONN.c.connector_key == key).values(**values))
+        else:
+            await db.execute(insert(T_CONN).values(connector_key=key, **values))
+        await db.commit()
+
+
+def _model_tool_ids(model) -> list[str]:
+    meta = getattr(model, "meta", None)
+    if isinstance(meta, BaseModel):
+        meta = meta.model_dump()
+    return list((meta or {}).get("toolIds") or []) if isinstance(meta, dict) else []
+
+
+async def _models_by_tool() -> dict[str, list]:
+    from open_webui.models.models import Models
+
+    out: dict[str, list] = {}
+    try:
+        for m in await Models.get_all_models():
+            for tid in _model_tool_ids(m):
+                out.setdefault(tid, []).append(m)
+    except Exception as e:
+        log.warning("self-service: Modelle nicht lesbar: %s", e)
+    return out
+
+
+async def _model_visible(user, model, user_group_ids: set[str]) -> bool:
+    if user.role == "admin" or getattr(model, "user_id", None) == user.id:
+        return True
+    from open_webui.utils.access_control import has_access
+
+    grants = [{"principal_type": t, "principal_id": i, "permission": p} for t, i, p in _grant_tuples(model.access_grants)]
+    return await has_access(user.id, "read", grants, user_group_ids)
+
+
+def _persistent_connections() -> bool:
+    try:
+        from open_webui.models.config import Config
+
+        return bool(Config.persistent_enabled_for("tool_server.connections"))
+    except Exception:
+        return True
+
+
+async def _conn_access(user, conn: dict, user_group_ids: set[str]) -> bool:
+    from open_webui.utils.access_control import has_connection_access
+
+    return await has_connection_access(user, conn, user_group_ids)
+
+
+async def _catalog(user, v: dict) -> list[dict]:
+    """Konnektoren aus tool_server.connections, ohne Geheimnisse (key, headers, OAuth-Daten)."""
+    is_admin = user.role == "admin"
+    user_group_ids = {g.id for g in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
+    metas = await _conn_metas()
+    by_tool = await _models_by_tool()
+    names = await _audience_names()
+    pending = {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector", T.c.status == "pending")}
+    out = []
+    for idx, raw in enumerate(await _connections()):
+        key, tool_id = _conn_key(raw, idx)
+        config = _conn_config(raw)
+        conn = {**raw, "config": config}
+        meta = {"route": "", "owner": "", "data_class": "", "notes": "", "requestable": True, "hidden": False,
+                **metas.get(key, {})}
+        enabled = bool(config.get("enable"))
+        my_access = await _conn_access(user, conn, user_group_ids)
+        if not is_admin and (not enabled or (meta["hidden"] and not my_access)):
+            continue
+        grants = _grant_tuples(config.get("access_grants") or [])
+        public = any(t == "user" and i == "*" for t, i, _ in grants)
+        group_ids = {i for t, i, _ in grants if t == "group"}
+        shown = group_ids if is_admin or v.get("catalog_group_names", "all") == "all" else group_ids & user_group_ids
+        groups = sorted({names.get(("group", i), i) for i in shown})  # K4: optional nur eigene Gruppen namentlich
+        persons = len({i for t, i, _ in grants if t == "user" and i != "*"})
+        models, hidden_models = [], 0
+        for m in by_tool.get(tool_id, []):
+            if await _model_visible(user, m, user_group_ids):
+                models.append({"id": m.id, "name": m.name, "base": getattr(m, "base_model_id", None) is None})
+            else:
+                hidden_models += 1
+        auth = raw.get("auth_type") or "bearer"
+        reason = None
+        if not _kind_enabled("connector", v):
+            reason = "Zugriffsanträge sind deaktiviert."
+        elif not enabled:
+            reason = "Konnektor ist deaktiviert."
+        elif not meta["requestable"]:
+            reason = "Für diesen Konnektor nimmt das Admin-Team keine Anträge an."
+        elif not _persistent_connections():
+            reason = "Konnektoren werden nicht in der Datenbank gespeichert."
+        entry = {
+            "key": key,
+            "tool_id": tool_id,
+            "name": _conn_name(raw, idx),
+            "description": (raw.get("info") or {}).get("description", ""),
+            "type": raw.get("type") or "openapi",
+            "auth_type": auth,
+            "auth_label": AUTH_LABEL.get(auth, auth),
+            "personal_login": auth in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "enabled": enabled,
+            "access": {"public": public, "groups": groups, "other_groups": len(group_ids) - len(shown),
+                       "persons": persons, "admins_only": not grants},
+            "my_access": my_access,
+            "pending": key in pending,
+            "models": models,
+            "hidden_models": hidden_models,
+            "meta": {**meta, "route_label": ROUTE_LABEL.get(meta.get("route") or "", "")},
+            # Gruppenfreigaben auch dann beantragbar, wenn die Person selbst schon Zugriff hat
+            "requestable": reason is None,
+            "not_requestable_reason": reason,
+        }
+        if is_admin:
+            entry["url"] = raw.get("url", "")
+            entry["path"] = raw.get("path", "")
+            entry["has_function_filter"] = bool(config.get("function_name_filter_list"))
+        out.append(entry)
     return out
 
 
@@ -414,6 +785,10 @@ RISKY_CALLS = {
     "rmtree": "löscht Verzeichnisse",
     "loads": "Deserialisierung",
 }
+# Hinweise mit hohem Risiko verlangen bei der Freigabe eine ausdrückliche Bestätigung (S02).
+HIGH_RISK = {"subprocess", "os", "socket", "ctypes", "pickle", "marshal", "importlib", "multiprocessing",
+             "requests", "httpx", "aiohttp", "urllib", "http", "ftplib", "smtplib", "paramiko", "open_webui",
+             "eval", "exec", "compile", "__import__", "system", "popen", "rmtree"}
 
 
 def _frontmatter(content: str) -> dict:
@@ -439,17 +814,20 @@ def _analyze_tool(content: str) -> dict:
             for a in node.names:
                 imports.add(a.name.split(".")[0])
                 if a.name.split(".")[0] in RISKY_MODULES:
-                    result["flags"].append({"line": node.lineno, "text": f"import {a.name} – {RISKY_MODULES[a.name.split('.')[0]]}"})
+                    result["flags"].append({"line": node.lineno, "text": f"import {a.name} – {RISKY_MODULES[a.name.split('.')[0]]}",
+                                            "high": a.name.split(".")[0] in HIGH_RISK})
         elif isinstance(node, ast.ImportFrom) and node.module:
             root = node.module.split(".")[0]
             imports.add(root)
             if root in RISKY_MODULES:
-                result["flags"].append({"line": node.lineno, "text": f"from {node.module} import … – {RISKY_MODULES[root]}"})
+                result["flags"].append({"line": node.lineno, "text": f"from {node.module} import … – {RISKY_MODULES[root]}",
+                                        "high": root in HIGH_RISK})
         elif isinstance(node, ast.Call):
             fn = node.func
             name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else None
             if name in RISKY_CALLS:
-                result["flags"].append({"line": node.lineno, "text": f"{name}(…) – {RISKY_CALLS[name]}"})
+                result["flags"].append({"line": node.lineno, "text": f"{name}(…) – {RISKY_CALLS[name]}",
+                                        "high": name in HIGH_RISK})
         elif isinstance(node, ast.ClassDef) and node.name == "Tools":
             result["has_tools_class"] = True
             result["methods"] = [
@@ -458,6 +836,8 @@ def _analyze_tool(content: str) -> dict:
             ]
     result["imports"] = sorted(imports)
     result["flags"].sort(key=lambda f: f["line"])
+    result["flag_count"] = len(result["flags"])
+    result["high_count"] = sum(1 for f in result["flags"] if f.get("high"))
     result["ok"] = result["has_tools_class"]
     if not result["has_tools_class"]:
         result["error"] = "Klasse Tools fehlt."
@@ -478,7 +858,24 @@ SKILL_PATTERNS = [
     (re.compile(r"(api[_-]?key|token|passwor[dt]|secret|bearer)\s*[:=]", re.I), "Zugangsdaten im Klartext?"),
     (re.compile(r"ignor(e|iere)\s+(all|previous|alle|vorherige)|system\s*prompt|disregard", re.I), "möglicher Prompt-Injection-Text"),
 ]
-MAX_SKILL_FLAGS = 200
+MAX_SKILL_FLAGS = 200  # angezeigt; gezählt werden alle
+HIGH_SKILL_LABELS = {"Netzwerkzugriff", "löscht Daten", "Rechteänderung", "installiert Software", "führt Befehle/Code aus"}
+SKILL_SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._ -]{0,99}")
+SKILL_MAX_DEPTH = 5
+
+
+def _skill_path_error(path: str) -> Optional[str]:
+    """Pfadregeln für Skill-Dateien (S11): relativ, ohne '..', ohne Backslash, ohne versteckte Dateien."""
+    if not path or len(path) > 200:
+        return "leer oder länger als 200 Zeichen"
+    if "\\" in path or path.startswith("/") or re.match(r"^[A-Za-z]:", path):
+        return "nur relative Pfade mit '/'"
+    parts = path.split("/")
+    if len(parts) > SKILL_MAX_DEPTH:
+        return f"tiefer als {SKILL_MAX_DEPTH} Ebenen"
+    if any(not SKILL_SEGMENT_RE.fullmatch(seg) or seg in (".", "..") for seg in parts):
+        return "unzulässige Zeichen, '..' oder versteckte Datei"
+    return None
 
 
 def _skill_frontmatter(content: str) -> dict:
@@ -502,40 +899,74 @@ def _file_size(f: dict) -> int:
     return len((f.get("content") or "").encode())
 
 
-def _analyze_skill(files: list[dict]) -> dict:
-    result = {"ok": False, "error": None, "frontmatter": {}, "files": [], "flags": [], "scripts": 0}
+def _skill_rules(v: Optional[dict]) -> dict:
+    v = v or {}
+    exts = [e.strip().lower() for e in (v.get("skill_allowed_extensions") or ".md").split(",") if e.strip()]
+    return {"extensions": tuple(e if e.startswith(".") else "." + e for e in exts),
+            "allow_binary": bool(v.get("skill_allow_binary", False)),
+            "max_files": int(v.get("skill_max_files") or 50)}
+
+
+def _analyze_skill(files: list[dict], v: Optional[dict] = None) -> dict:
+    rules = _skill_rules(v)
+    result = {"ok": False, "error": None, "errors": [], "frontmatter": {}, "files": [], "flags": [], "scripts": 0}
     paths = [f.get("path") for f in files]
     if "SKILL.md" not in paths or not next((f.get("content") for f in files if f.get("path") == "SKILL.md"), "").strip():
-        result["error"] = "SKILL.md fehlt oder ist leer."
+        result["errors"].append("SKILL.md fehlt oder ist leer.")
+    if len(files) > rules["max_files"]:
+        result["errors"].append(f"Mehr als {rules['max_files']} Dateien.")
+    if len(set(paths)) != len(paths):
+        result["errors"].append("Doppelte Dateipfade.")
+    flags = []
     for f in files:
-        path, binary = f.get("path") or "?", f.get("encoding") == "base64"
+        path, binary = f.get("path") or "", f.get("encoding") == "base64"
         is_script = path.lower().endswith(SCRIPT_EXTENSIONS)
         result["files"].append({"path": path, "bytes": _file_size(f), "binary": binary, "script": is_script})
+        perr = _skill_path_error(path)
+        if perr:
+            result["errors"].append(f"Pfad {path[:80]!r}: {perr}.")
+        elif not path.lower().endswith(rules["extensions"]):
+            result["errors"].append(f"{path}: Dateityp nicht erlaubt (erlaubt: {', '.join(rules['extensions'])}).")
         if path == "SKILL.md":
-            result["frontmatter"] = {k: str(v) for k, v in _skill_frontmatter(f.get("content") or "").items()}
+            result["frontmatter"] = {k: str(val) for k, val in _skill_frontmatter(f.get("content") or "").items()}
         if is_script:
             result["scripts"] += 1
-            result["flags"].append({"file": path, "line": 0, "text": "Skript – kann über Code Interpreter oder Terminal ausgeführt werden"})
+            flags.append({"file": path, "line": 0, "high": True,
+                          "text": "Skript – kann über Code Interpreter oder Terminal ausgeführt werden"})
         if binary:
-            result["flags"].append({"file": path, "line": 0, "text": "Binärdatei – Inhalt nicht prüfbar"})
+            if not rules["allow_binary"]:
+                result["errors"].append(f"{path}: Binärdateien sind nicht erlaubt.")
+            flags.append({"file": path, "line": 0, "high": True, "text": "Binärdatei – Inhalt nicht prüfbar"})
             continue
         content = f.get("content") or ""
         if path.lower().endswith(".py"):  # Python-Skripte wie Tools per ast prüfen
             py = _analyze_tool(content)
             if (py.get("error") or "").startswith("Syntaxfehler"):
-                result["flags"].append({"file": path, "line": 0, "text": py["error"]})
-            result["flags"] += [{"file": path, **fl} for fl in py["flags"]]
+                flags.append({"file": path, "line": 0, "text": py["error"]})
+            flags += [{"file": path, **fl} for fl in py["flags"]]
         patterns = SKILL_PATTERNS if not path.lower().endswith(".py") else [x for x in SKILL_PATTERNS if x[1] != "führt Befehle/Code aus"]
         for no, line in enumerate(content.splitlines(), 1):
             for pattern, label in patterns:  # .py: Ausführungs-Aufrufe deckt die ast-Prüfung ab
                 m = pattern.search(line)
                 if m:
-                    result["flags"].append({"file": path, "line": no, "text": f"{label}: {m.group(0)[:80]}"})
-            if len(result["flags"]) >= MAX_SKILL_FLAGS:
-                break
-    result["flags"] = result["flags"][:MAX_SKILL_FLAGS]
-    result["ok"] = result["error"] is None
+                    flags.append({"file": path, "line": no, "text": f"{label}: {m.group(0)[:80]}",
+                                  "high": label in HIGH_SKILL_LABELS})
+    # Alle Hinweise zählen, nur die ersten MAX_SKILL_FLAGS anzeigen (S11)
+    result["flag_count"] = len(flags)
+    result["high_count"] = sum(1 for f in flags if f.get("high"))
+    result["truncated"] = len(flags) > MAX_SKILL_FLAGS
+    result["flags"] = flags[:MAX_SKILL_FLAGS]
+    result["error"] = result["errors"][0] if result["errors"] else None
+    result["ok"] = not result["errors"]
     return result
+
+
+async def _run_analysis(fn, *args):
+    """Statische Prüfung im Thread-Pool mit Zeitlimit, damit der Event-Loop frei bleibt (S05)."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=ANALYZE_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="Prüfung dauert zu lange. Bitte Inhalt verkleinern.")
 
 
 # ===========================================================================
@@ -567,6 +998,8 @@ def _describe(rec: dict) -> str:
         return f"Tool „{rec['name']}“ ({rec.get('target_id')})"
     if rec["kind"] == "skill":
         return f"Skill „{rec['name']}“ ({rec.get('target_id')})"
+    if rec["kind"] == "connector":
+        return f"Zugriff auf Konnektor „{rec['name']}“"
     return f"Wissensdatenbank „{rec['name']}“"
 
 
@@ -586,14 +1019,15 @@ async def _create_request(
     target_type: Optional[str] = None,
     target_id: Optional[str] = None,
     payload: Optional[dict] = None,
+    conflicts: list = (),
 ) -> dict:
     name = (name or "").strip()[:120]
     if not name:
         raise HTTPException(status_code=400, detail="Name fehlt.")
-    if await _count(T.c.user_id == user.id, T.c.status == "pending") >= int(v["max_open_requests_per_user"]):
-        raise HTTPException(status_code=429, detail="Zu viele offene Anträge. Bitte Entscheidung abwarten.")
     allowed = {(a["type"], a["id"]) for a in await _user_audiences(user)}
     audience = _clean_audience(audience, allowed)
+    if payload is not None and kind in ADMIN_KINDS:
+        payload = {**payload, "sha256": _sha256_of(kind, payload)}
 
     rec = {
         "id": str(uuid.uuid4()),
@@ -610,9 +1044,9 @@ async def _create_request(
         "payload": payload,
         "created_at": _now(),
     }
-    await _insert(rec)
+    await _insert_checked(rec, int(v["max_open_requests_per_user"]), list(conflicts))
     _audit("submitted", rec, user)
-    recipients = await _admin_user_ids() if kind in ADMIN_KINDS else await _approver_user_ids(v)
+    recipients = await _admin_user_ids() if kind in _admin_kinds(v) else await _approver_user_ids(v)
     recipients.discard(user.id)
     await _inbox(
         recipients,
@@ -625,28 +1059,54 @@ async def _create_request(
 
 async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
     failed = await _transition(req_id, ("approving",), {"status": "failed"})
-    _audit("failed", failed or claimed, approver)
+    _audit("failed", failed or claimed, approver, detail=detail)
     raise HTTPException(status_code=status_code, detail=f"{detail} Der Antrag steht auf „Fehler“ und kann erneut freigegeben werden.")
+
+
+# ---- Fingerabdruck freigegebener Objekte (Drift-Erkennung, S03) ----
+DRIFT_IGNORE_META = {"profile_image_url", "description", "tags"}
+
+
+def _dump(x) -> dict:
+    if isinstance(x, BaseModel):
+        return x.model_dump()
+    return dict(x) if isinstance(x, dict) else {}
+
+
+def _item_hash(target_type: str, item) -> str:
+    if target_type == "model":
+        data = {
+            "base_model_id": getattr(item, "base_model_id", None),
+            "params": _dump(getattr(item, "params", None)),
+            "meta": {k: val for k, val in _dump(getattr(item, "meta", None)).items() if k not in DRIFT_IGNORE_META},
+        }
+    else:  # skill
+        data = {"content": getattr(item, "content", None), "files": (getattr(item, "data", None) or {}).get("files")}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
 async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
     from open_webui.routers.knowledge import embed_knowledge_base_metadata
 
-    kb = await Knowledges.insert_new_knowledge(
-        rec["user_id"],  # Antragsteller:in wird Eigentümer:in
-        KnowledgeForm(name=rec["name"], description=rec["description"], access_grants=_grants(audience)),
-    )
+    kb = await Knowledges.get_knowledge_by_id(rec["knowledge_id"]) if rec.get("knowledge_id") else None
     if kb is None:
-        raise RuntimeError("insert_new_knowledge lieferte None")
-    try:  # Seiteneffekte wie im nativen Endpunkt, best effort
-        await embed_knowledge_base_metadata(request, kb.id, kb.name, kb.description)
-    except Exception as e:
-        log.warning("self-service: KB-Metadaten-Embedding fehlgeschlagen: %s", e)
-    try:
-        await publish_event(request, EVENTS.KNOWLEDGE_CREATED, actor=approver, subject_id=kb.id, source=SOURCE,
-                            data={"name": kb.name, "owner_id": rec["user_id"], "request_id": rec["id"]})
-    except Exception as e:
-        log.warning("self-service: knowledge.created nicht publiziert: %s", e)
+        kb = await Knowledges.insert_new_knowledge(
+            rec["user_id"],  # Antragsteller:in wird Eigentümer:in
+            KnowledgeForm(name=rec["name"], description=rec["description"], access_grants=_grants(audience)),
+        )
+        if kb is None:
+            raise RuntimeError("insert_new_knowledge lieferte None")
+        # Idempotenz (S09): ID sofort sichern, eine erneute Freigabe legt dann nichts doppelt an.
+        await _set_values(rec["id"], {"knowledge_id": kb.id})
+        try:  # Seiteneffekte wie im nativen Endpunkt, best effort
+            await embed_knowledge_base_metadata(request, kb.id, kb.name, kb.description)
+        except Exception as e:
+            log.warning("self-service: KB-Metadaten-Embedding fehlgeschlagen: %s", e)
+        try:
+            await publish_event(request, EVENTS.KNOWLEDGE_CREATED, actor=approver, subject_id=kb.id, source=SOURCE,
+                                data={"name": kb.name, "owner_id": rec["user_id"], "request_id": rec["id"]})
+        except Exception as e:
+            log.warning("self-service: knowledge.created nicht publiziert: %s", e)
     if v["maintainer_group_id"]:
         try:  # Pflege in der nativen UI braucht workspace.knowledge
             await Groups.add_users_to_group(v["maintainer_group_id"], [rec["user_id"]])
@@ -658,20 +1118,28 @@ async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v
     }
 
 
-async def _do_share(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
+async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], current: set) -> list[dict]:
+    """Grants einzeln und idempotent ergänzen (S10); liefert die tatsächlich neu gesetzten."""
     from open_webui.models.access_grants import AccessGrants
 
+    added = []
+    for g in grants:
+        key = (g["principal_type"], g["principal_id"], g.get("permission", "read"))
+        if key in current:
+            continue
+        await AccessGrants.grant_access(resource_type, resource_id, key[0], key[1], key[2])
+        added.append({"principal_type": key[0], "principal_id": key[1], "permission": key[2]})
+    return added
+
+
+async def _do_share(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
     item = await _get_item(rec["target_type"], rec["target_id"])
     if item is None:
         raise LookupError(f"{TARGET_LABEL.get(rec['target_type'], 'Objekt')} existiert nicht mehr.")
     if item.user_id != rec["user_id"]:
         raise PermissionError("Antragsteller:in ist nicht mehr Owner.")
-    # Bestehende Freigaben behalten, beantragte Lesezugriffe ergänzen.
-    current = _grant_tuples(item.access_grants)
-    have = {(t, i) for t, i, _ in current}
-    merged = [{"principal_type": t, "principal_id": i, "permission": p} for t, i, p in current]
-    merged += [g for g in _grants(audience) if (g["principal_type"], g["principal_id"]) not in have]
-    await AccessGrants.set_access_grants(rec["target_type"], rec["target_id"], merged)
+    # Nur ergänzen, nie die Liste zurückschreiben: parallel entzogene Rechte bleiben entzogen.
+    added = await _grant_each(rec["target_type"], rec["target_id"], _grants(audience), set(_grant_tuples(item.access_grants)))
     if rec["target_type"] == "model":
         try:
             from open_webui.models.models import Models
@@ -686,23 +1154,34 @@ async def _do_share(request: Request, approver, rec: dict, audience: list, v: di
                                 data={"name": rec["name"], "request_id": rec["id"]})
         except Exception as e:
             log.warning("self-service: Event nicht publiziert: %s", e)
+    payload = {**(rec.get("payload") or {}), "granted": added, "baseline": _item_hash(rec["target_type"], item),
+               "baseline_at": _now()}
     return {
-        "values": {},
-        "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. Die gewählten Gruppen/Teams haben jetzt Lesezugriff.",
+        "values": {"payload": payload},
+        "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. Die gewählten Gruppen/Teams haben jetzt Lesezugriff. "
+                   "Ändern Sie das Objekt, braucht es eine neue Freigabe.",
     }
 
 
 async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
-    from open_webui.models.tools import ToolForm
+    from open_webui.models.tools import ToolForm, Tools
     from open_webui.routers import tools as core_tools
 
     content = (rec.get("payload") or {}).get("content") or ""
     grants = [{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}] + _grants(audience)
-    form = ToolForm(id=rec["target_id"], name=rec["name"], content=content,
-                    meta={"description": rec["description"]}, access_grants=grants)
-    # Wie das Chat-Built-in: Original-Handler mit db=None. Owner = freigebende Admin-Person.
-    # Achtung: Der Handler lädt das Modul, d. h. der Code wird hier zum ersten Mal ausgeführt.
-    tool = await core_tools.create_new_tools(request, form, approver, None)
+    existing = await Tools.get_tool_by_id(rec["target_id"])
+    if existing is not None:
+        if getattr(existing, "content", None) != content:
+            raise LookupError("Die Tool-ID ist inzwischen mit anderem Code belegt.")
+        # Unterbrochene frühere Freigabe (S09): nicht erneut laden, nur Rechte ergänzen.
+        await _grant_each("tool", existing.id, grants, set(_grant_tuples(getattr(existing, "access_grants", []))))
+        tool = existing
+    else:
+        form = ToolForm(id=rec["target_id"], name=rec["name"], content=content,
+                        meta={"description": rec["description"]}, access_grants=grants)
+        # Wie das Chat-Built-in: Original-Handler mit db=None. Owner = freigebende Admin-Person.
+        # Achtung: Der Handler lädt das Modul, d. h. der Code wird hier zum ersten Mal ausgeführt.
+        tool = await core_tools.create_new_tools(request, form, approver, None)
     return {
         "values": {"target_id": getattr(tool, "id", rec["target_id"])},
         "message": f"Ihr {_describe(rec)} wurde geprüft und installiert. Es steht im Chat zur Verfügung.",
@@ -710,33 +1189,163 @@ async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dic
 
 
 async def _do_skill(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
-    from open_webui.models.skills import SkillForm
+    from open_webui.models.skills import SkillForm, Skills
     from open_webui.routers import skills as core_skills
 
     files = (rec.get("payload") or {}).get("files") or []
     content = next((f.get("content") for f in files if f.get("path") == "SKILL.md"), "")
     grants = [{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}] + _grants(audience)
-    form = SkillForm(id=rec["target_id"], name=rec["name"], description=rec["description"] or None, content=content,
-                     files=files, commit_message=f"Freigegeben über Self-Service (Antrag {rec['id']})",
-                     access_grants=grants)
-    # Wie das Chat-Built-in create_skill: Original-Handler mit db=None. Owner = freigebende Admin-Person.
-    skill = await core_skills.create_new_skill(request, form, approver, None)
+    existing = await Skills.get_skill_by_id(rec["target_id"])
+    if existing is not None:
+        if getattr(existing, "content", None) != content:
+            raise LookupError("Die Skill-ID ist inzwischen mit anderem Inhalt belegt.")
+        await _grant_each("skill", existing.id, grants, set(_grant_tuples(getattr(existing, "access_grants", []))))
+        skill = existing
+    else:
+        form = SkillForm(id=rec["target_id"], name=rec["name"], description=rec["description"] or None, content=content,
+                         files=files, commit_message=f"Freigegeben über Self-Service (Antrag {rec['id']})",
+                         access_grants=grants)
+        # Wie das Chat-Built-in create_skill: Original-Handler mit db=None. Owner = freigebende Admin-Person.
+        skill = await core_skills.create_new_skill(request, form, approver, None)
     return {
         "values": {"target_id": getattr(skill, "id", rec["target_id"])},
         "message": f"Ihr {_describe(rec)} wurde geprüft und freigegeben. Er steht im Chat zur Verfügung.",
     }
 
 
-HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill}
+def _list_sha(conns: list) -> str:
+    return hashlib.sha256(json.dumps(conns, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
-async def _approve(request: Request, approver, rec: dict, comment: str, audience: Optional[list], v: dict):
+def _connector_wanted(rec: dict, audience: list) -> list[dict]:
+    if (rec.get("payload") or {}).get("personal"):
+        return [{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}]
+    return [g for g in _grants(audience) if g["principal_type"] == "group"]
+
+
+async def _connector_status(key: str) -> tuple[Optional[dict], Optional[str]]:
+    """Verbindung zum Katalogschlüssel und ggf. der Grund, warum sie nicht beantragbar ist."""
+    if not _persistent_connections():
+        return None, "Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False)."
+    conns = await _connections()
+    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == key), None)
+    if idx is None:
+        return None, "Konnektor existiert nicht mehr."
+    conn = conns[idx]
+    if not _conn_config(conn).get("enable"):
+        return conn, "Konnektor ist deaktiviert."
+    if (await _conn_metas()).get(key, {}).get("requestable") is False:
+        return conn, "Für diesen Konnektor nimmt das Admin-Team keine Anträge an."
+    return conn, None
+
+
+async def _do_connector(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
+    from open_webui.models.config import Config
+
+    if not Config.persistent_enabled_for("tool_server.connections"):
+        raise PermissionError("Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False).")
+    # Unmittelbar vor dem Schreiben neu lesen und nur die Freigaben dieser einen Verbindung ändern.
+    # Open WebUI speichert die Liste als Ganzes; parallele Admin-Änderungen im selben Moment könnten sonst verloren gehen.
+    conns = await _connections()
+    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
+    if idx is None:
+        raise LookupError("Konnektor existiert nicht mehr.")
+    personal = bool((rec.get("payload") or {}).get("personal"))
+    before_sha = _list_sha(conns)
+    conn = dict(conns[idx])
+    config = _conn_config(conn)
+    grants_before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
+    have = {(g.get("principal_type"), g.get("principal_id"), g.get("permission")) for g in grants_before}
+    wanted = _connector_wanted(rec, audience)
+    if not wanted:
+        raise LookupError("Keine gültige Zielgruppe (Konnektoren unterstützen nur Personen und Gruppen).")
+    added = [g for g in wanted if (g["principal_type"], g["principal_id"], "read") not in have]
+    config["access_grants"] = grants_before + added
+    conn["config"] = config
+    conns[idx] = conn
+    # Rollback-Information vor dem Schreiben (K3): alte Grants und Hash der ganzen Liste.
+    _audit("connector_write", rec, approver, grants_before=grants_before, grants_added=added,
+           list_sha256_before=before_sha, list_sha256_after=_list_sha(conns))
+    await Config.upsert({"tool_server.connections": conns})
+    # Zugriff wird bei jedem Aufruf live aus der Config geprüft -> wirkt sofort auf allen Replicas.
+    event = getattr(EVENTS, "CONFIG_TOOL_SERVERS_UPDATED", None)
+    if event is not None:
+        try:
+            await publish_event(request, event, actor=approver, subject_id="tool_server.connections", subject_type="config",
+                                source=SOURCE, data={"connector": rec["target_id"], "request_id": rec["id"]})
+        except Exception as e:
+            log.warning("self-service: Event nicht publiziert: %s", e)
+    who = "Sie" if personal else "die gewählten Gruppen"
+    return {"values": {"payload": {**(rec.get("payload") or {}), "granted": wanted}},
+            "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. {who} können ihn jetzt im Chat nutzen."}
+
+
+HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill,
+            "connector": _do_connector}
+
+
+async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> list:
+    """Alles, was beim Antrag galt, zum Freigabezeitpunkt erneut prüfen (S07, S08, S15).
+
+    Liefert die endgültige Zielgruppe. Bei Abweichung 403/409, der Antrag bleibt unverändert offen.
+    """
+    kind = rec["kind"]
+    if not _kind_enabled(kind, v):
+        raise HTTPException(status_code=403, detail="Diese Antragsart ist deaktiviert. Freigabe nicht möglich.")
+    if kind == "share" and rec.get("target_type") not in _share_types(v):
+        raise HTTPException(status_code=403, detail="Dieser Freigabetyp ist deaktiviert (share_types).")
+    requester = await Users.get_user_by_id(rec["user_id"])
+    if requester is None or requester.role not in VERIFIED_ROLES:
+        raise HTTPException(status_code=409, detail="Antragsteller:in existiert nicht mehr oder ist gesperrt. Bitte ablehnen.")
+
+    names = await _audience_names()
+    requested = [a for a in rec.get("audience") or []]
+    requested_keys = {(a["type"], a["id"]) for a in requested}
+    if audience is None:
+        gone = [a["id"] for a in requested if (a["type"], a["id"]) not in names]
+        if gone:
+            raise HTTPException(status_code=409, detail=f"Zielgruppe existiert nicht mehr: {', '.join(gone)}. Bitte abwählen.")
+        final = _clean_audience(requested, set(names))
+    else:
+        final = _clean_audience(audience, set(names))
+        extra = [a for a in final if (a["type"], a["id"]) not in requested_keys]
+        if extra and approver.role != "admin":
+            raise HTTPException(status_code=403, detail="Approver dürfen Zielgruppen nur einschränken. Erweitern dürfen nur Admins.")
+    # Mitgliedschaft der antragstellenden Person in den beantragten Zielgruppen (von Admins ergänzte ausgenommen)
+    member = {(a["type"], a["id"]) for a in await _user_audiences(requester)}
+    lost = [names.get((a["type"], a["id"]), a["id"]) for a in final
+            if (a["type"], a["id"]) in requested_keys and (a["type"], a["id"]) not in member]
+    if lost:
+        raise HTTPException(status_code=409, detail=f"Antragsteller:in ist nicht mehr Mitglied in: {', '.join(lost)}. "
+                                                     "Zielgruppe abwählen oder Antrag ablehnen.")
+
+    payload = rec.get("payload") or {}
+    if kind == "share" and not final:
+        raise HTTPException(status_code=400, detail="Mindestens eine Zielgruppe nötig.")
+    if kind == "connector":
+        _, reason = await _connector_status(rec["target_id"])
+        if reason:
+            raise HTTPException(status_code=409, detail=reason)
+        if not payload.get("personal") and not [a for a in final if a["type"] == "group"]:
+            raise HTTPException(status_code=400, detail="Mindestens eine Gruppe nötig.")
+    if kind in ADMIN_KINDS:
+        if payload.get("sha256") and payload["sha256"] != _sha256_of(kind, payload):
+            raise HTTPException(status_code=409, detail="Inhalt wurde nach dem Einreichen verändert. Bitte ablehnen.")
+        if kind == "skill":
+            check = await _run_analysis(_analyze_skill, payload.get("files") or [], v)
+            if not check["ok"]:
+                raise HTTPException(status_code=409, detail=f"Skill entspricht nicht mehr den Regeln: {check['error']}")
+    return final
+
+
+async def _approve(request: Request, approver, rec: dict, comment: str, audience: Optional[list], v: dict,
+                   confirm: bool = False):
     req_id = rec["id"]
     if rec["user_id"] == approver.id and not v["allow_self_approval"]:
         raise HTTPException(status_code=403, detail="Vier-Augen-Prinzip: eigener Antrag kann nicht freigegeben werden.")
-    final_audience = rec["audience"]
-    if audience is not None:  # Approver darf Zielgruppen anpassen (alle existierenden Gruppen/Teams)
-        final_audience = _clean_audience(audience, set(await _audience_names()))
+    if rec["kind"] in ADMIN_KINDS and not confirm:
+        raise HTTPException(status_code=400, detail="Bitte bestätigen, dass Inhalt und alle Hinweise geprüft wurden.")
+    final_audience = await _precheck(approver, rec, audience, v)
 
     claimed = await _transition(
         req_id, OPEN_STATES,
@@ -758,7 +1367,11 @@ async def _approve(request: Request, approver, rec: dict, comment: str, audience
         await _fail(req_id, claimed, approver, "Anlage fehlgeschlagen.")
 
     done = await _transition(req_id, ("approving",), {"status": "approved", **result["values"]})
-    _audit("approved", done, approver)
+    if done is None:  # z. B. vom Abgleich nach sehr langer Laufzeit auf "failed" gesetzt; erneute Freigabe ist idempotent
+        log.warning("self-service: Status von %s wurde während der Freigabe geändert", req_id)
+        return await _get(req_id) or claimed
+    changed = {(a["type"], a["id"]) for a in final_audience} != {(a["type"], a["id"]) for a in rec.get("audience") or []}
+    _audit("approved", done, approver, **({"audience_requested": rec.get("audience")} if changed else {}))
     await _inbox({claimed["user_id"]}, result["message"], f"wss:{req_id}:approved", v)
     return done
 
@@ -780,6 +1393,327 @@ async def _reject(approver, rec: dict, comment: str, v: dict):
     return done
 
 
+# ---- Recovery unterbrochener Freigaben (S09) ----
+async def _find_knowledge(rec: dict) -> Optional[str]:
+    try:
+        from open_webui.models.knowledge import Knowledge
+
+        async with get_async_db_context() as db:
+            row = (await db.execute(
+                select(Knowledge.id).where(Knowledge.user_id == rec["user_id"], Knowledge.name == rec["name"],
+                                           Knowledge.created_at >= (rec.get("decided_at") or 0) - 5)
+            )).first()
+            return row[0] if row else None
+    except Exception as e:
+        log.debug("self-service: Wissensdatenbank nicht abgleichbar: %s", e)
+        return None
+
+
+async def _probe(rec: dict) -> Optional[dict]:
+    """Ist das Ergebnis einer unterbrochenen Freigabe schon da? Liefert die Werte für 'approved' oder None."""
+    kind, p = rec["kind"], rec.get("payload") or {}
+    if kind == "knowledge":
+        if rec.get("knowledge_id") and await Knowledges.get_knowledge_by_id(rec["knowledge_id"]):
+            return {}
+        kid = await _find_knowledge(rec)
+        return {"knowledge_id": kid} if kid else None
+    if kind == "share":
+        item = await _get_item(rec["target_type"], rec["target_id"])
+        if item is None or not rec.get("audience"):
+            return None
+        have = {(t, i) for t, i, _ in _grant_tuples(item.access_grants)}
+        if all((a["type"], a["id"]) in have for a in rec["audience"]):
+            return {"payload": {**p, "granted": _grants(rec["audience"]), "baseline": _item_hash(rec["target_type"], item),
+                                "baseline_at": _now()}}
+        return None
+    if kind == "tool":
+        from open_webui.models.tools import Tools
+
+        t = await Tools.get_tool_by_id(rec["target_id"])
+        return {} if t is not None and getattr(t, "content", None) == p.get("content") else None
+    if kind == "skill":
+        from open_webui.models.skills import Skills
+
+        s_ = await Skills.get_skill_by_id(rec["target_id"])
+        content = next((f.get("content") for f in p.get("files") or [] if f.get("path") == "SKILL.md"), None)
+        return {} if s_ is not None and getattr(s_, "content", None) == content else None
+    if kind == "connector":
+        conn, _ = await _connector_status(rec["target_id"])
+        if conn is None:
+            return None
+        have = {(g.get("principal_type"), g.get("principal_id")) for g in _conn_config(conn).get("access_grants") or []}
+        wanted = _connector_wanted(rec, rec.get("audience") or [])
+        if wanted and all((g["principal_type"], g["principal_id"]) in have for g in wanted):
+            return {"payload": {**p, "granted": wanted}}
+        return None
+    return None
+
+
+async def _reconcile(v: dict) -> int:
+    """Anträge, die länger als RECOVERY_AFTER auf 'approving' stehen, auflösen. Jede Replica darf, CAS entscheidet."""
+    n = 0
+    note = " [Freigabe unterbrochen, automatisch abgeglichen]"
+    for rec in await _list(T.c.status == "approving", T.c.decided_at < _now() - RECOVERY_AFTER, limit=100):
+        try:
+            values = await _probe(rec)
+        except Exception as e:
+            log.warning("self-service: Abgleich %s fehlgeschlagen: %s", rec["id"], e)
+            values = None
+        comment = ((rec.get("decision_comment") or "") + note)[:2000]
+        if values is not None:
+            done = await _transition(rec["id"], ("approving",), {"status": "approved", **values, "decision_comment": comment})
+            if done:
+                _audit("reconciled_approved", done, None)
+                await _inbox({done["user_id"]}, f"Ihr Antrag auf {_describe(done)} wurde freigegeben.",
+                             f"wss:{done['id']}:approved", v)
+        else:
+            done = await _transition(rec["id"], ("approving",), {"status": "failed", "decision_comment": comment})
+            if done:
+                _audit("reconciled_failed", done, None)
+                if done.get("decided_by"):
+                    await _inbox({done["decided_by"]}, f"Die Freigabe von {_describe(done)} wurde unterbrochen und steht "
+                                 f"auf „Fehler“. Bitte unter {_STATE['prefix']}#review erneut freigeben.",
+                                 f"wss:{done['id']}:reconciled", v)
+        n += 1 if done else 0
+    return n
+
+
+# ---- Drift-Erkennung: geteilte Modelle/Skills (S03) und Konnektor-Grants (K2) ----
+async def _check_share_drift(target_type: str, target_id: str, v: dict) -> int:
+    from open_webui.models.access_grants import AccessGrants
+
+    recs = await _list(T.c.kind == "share", T.c.target_type == target_type, T.c.target_id == target_id,
+                       T.c.status == "approved", limit=1000)
+    if not recs:
+        return 0
+    item = await _get_item(target_type, target_id)
+    if item is None:
+        return 0
+    h = _item_hash(target_type, item)
+    n = 0
+    for rec in recs:
+        p = dict(rec.get("payload") or {})
+        if not p.get("baseline"):  # Freigaben vor 0.7: Fingerabdruck beim ersten Abgleich nachtragen
+            p.update(baseline=h, baseline_at=_now(), baseline_source="nachgetragen")
+            await _set_values(rec["id"], {"payload": p})
+            continue
+        if p["baseline"] == h:
+            continue
+        owner_and_approvers = {rec["user_id"]} | await _approver_user_ids(v)
+        if v.get("share_drift_action", "revoke") == "revoke":
+            p["drift"] = {"at": _now(), "hash": h, "action": "revoked"}
+            done = await _transition(rec["id"], ("approved",), {"status": "revoked", "payload": p})
+            if not done:
+                continue
+            granted = p.get("granted")
+            if granted is None:  # Freigaben vor 0.7: beantragte Lesezugriffe
+                granted = _grants(rec.get("audience") or [])
+            for g in granted:
+                try:
+                    await AccessGrants.revoke_access(target_type, target_id, g["principal_type"], g["principal_id"],
+                                                     g.get("permission", "read"))
+                except Exception as e:
+                    log.warning("self-service: Grant nicht entzogen: %s", e)
+            _audit("revoked_drift", done, None, revoked=granted)
+            await _inbox(owner_and_approvers, f"{_describe(rec)}: Das Objekt wurde nach der Freigabe geändert. "
+                         "Die Freigabe wurde entzogen. Für die neue Fassung bitte erneut beantragen.",
+                         f"wss:{rec['id']}:revoked", v)
+        else:
+            if (p.get("drift") or {}).get("hash") == h:
+                continue
+            p["drift"] = {"at": _now(), "hash": h, "action": "notified"}
+            await _set_values(rec["id"], {"payload": p})
+            _audit("drift_notified", rec, None)
+            await _inbox(owner_and_approvers, f"{_describe(rec)}: Das Objekt wurde nach der Freigabe geändert. "
+                         "Die Freigabe besteht weiter, bitte prüfen.", f"wss:{rec['id']}:drift:{h[:12]}", v)
+        n += 1
+    return n
+
+
+async def _sweep_share_drift(v: dict) -> int:
+    targets = {(r["target_type"], r["target_id"]) for r in
+               await _list(T.c.kind == "share", T.c.status == "approved", limit=5000)}
+    n = 0
+    for tt, tid in targets:
+        try:
+            n += await _check_share_drift(tt, tid, v)
+        except Exception as e:
+            log.warning("self-service: Drift-Prüfung %s/%s fehlgeschlagen: %s", tt, tid, e)
+    return n
+
+
+async def _check_connector_grants(v: dict) -> int:
+    """Über den Self-Service gesetzte Konnektor-Grants, die nicht mehr existieren, melden – nie wiederherstellen."""
+    recs = await _list(T.c.kind == "connector", T.c.status == "approved", limit=5000)
+    if not recs:
+        return 0
+    by_key = {_conn_key(c, i)[0]: _conn_config(c) for i, c in enumerate(await _connections())}
+    n = 0
+    for rec in recs:
+        p = dict(rec.get("payload") or {})
+        wanted = p.get("granted") or _connector_wanted(rec, rec.get("audience") or [])
+        cfg = by_key.get(rec["target_id"])
+        have = {(g.get("principal_type"), g.get("principal_id")) for g in (cfg or {}).get("access_grants") or []}
+        missing = [g for g in wanted if (g["principal_type"], g["principal_id"]) not in have]
+        if not missing:
+            continue
+        p["missing"] = {"at": _now(), "grants": missing}
+        done = await _transition(rec["id"], ("approved",), {"status": "revoked", "payload": p})
+        if not done:
+            continue
+        n += 1
+        _audit("revoked_externally", done, None, missing=missing)
+        await _inbox(await _admin_user_ids() | {rec["user_id"]},
+                     f"{_describe(rec)}: Die Freigabe ist in den Verbindungen nicht mehr vorhanden (entfernt oder "
+                     "überschrieben). Sie wird nicht automatisch wiederhergestellt, bei Bedarf bitte neu beantragen.",
+                     f"wss:{rec['id']}:revoked", v)
+    return n
+
+
+# ---- Compliance-Check der Open-WebUI-Rechte (S12) ----
+POLICY_FORBIDDEN = ("workspace.tools", "workspace.tools_import", "sharing.models", "sharing.public_models",
+                    "sharing.knowledge", "sharing.public_knowledge", "sharing.tools", "sharing.public_tools",
+                    "sharing.skills", "sharing.public_skills")
+POLICY_AUTHORS = ("workspace.models", "workspace.models_import", "workspace.skills", "workspace.skills_import")
+POLICY_MAINTAINERS = ("workspace.knowledge",)
+
+
+def _perm(perms: dict, dotted: str) -> bool:
+    cur = perms
+    for part in dotted.split("."):
+        if not isinstance(cur, dict):
+            return False
+        cur = cur.get(part)
+    return cur is True
+
+
+async def _policy_check(v: dict, notify: bool = True) -> dict:
+    """Standardrechte und alle Gruppen gegen die Rechte-Policy des Self-Service prüfen."""
+    import copy
+
+    from open_webui.models.config import Config
+
+    defaults = await Config.get("user.permissions") or {}
+    try:  # fehlende Schlüssel wie Open WebUI selbst mit den Standardwerten füllen
+        from open_webui.config import DEFAULT_USER_PERMISSIONS
+        from open_webui.utils.access_control import fill_missing_permissions
+
+        defaults = fill_missing_permissions(copy.deepcopy(defaults), DEFAULT_USER_PERMISSIONS)
+    except Exception:
+        pass
+    authors = set(_csv(v.get("author_group_ids", "")))
+    maintainers = set(_csv(v.get("maintainer_group_id", ""))) | set(_csv(v.get("approver_group_ids", "")))
+    violations = []
+
+    def check(scope: str, perms: dict, gid: Optional[str]):
+        for key in POLICY_FORBIDDEN:
+            if _perm(perms, key):
+                violations.append({"scope": scope, "group_id": gid, "permission": key, "rule": "nur Admins"})
+        for key in POLICY_AUTHORS:
+            if _perm(perms, key) and gid not in authors:
+                violations.append({"scope": scope, "group_id": gid, "permission": key, "rule": "nur Autorengruppen"})
+        for key in POLICY_MAINTAINERS:
+            if _perm(perms, key) and gid not in maintainers:
+                violations.append({"scope": scope, "group_id": gid, "permission": key,
+                                   "rule": "nur KB-Pflege und Approver"})
+
+    check("Standardrechte", defaults, None)
+    for g in await Groups.get_all_groups():
+        check(f"Gruppe {g.name}", getattr(g, "permissions", None) or {}, g.id)
+    result = {"checked_at": _now(), "violations": violations}
+    _STATE["policy"] = result
+    sig = hashlib.sha256(json.dumps(sorted((x["scope"], x["permission"]) for x in violations)).encode()).hexdigest()[:16]
+    if await _state_swap("policy", {"sig": sig, "count": len(violations)}) and violations:
+        log.warning("self-service: %d Abweichung(en) der Rechte-Policy: %s", len(violations),
+                    "; ".join(f"{x['scope']}: {x['permission']}" for x in violations[:10]))
+        if notify:
+            first = violations[0]
+            await _inbox(await _admin_user_ids(),
+                         f"Self-Service: {len(violations)} Abweichung(en) der Rechte-Policy, z. B. {first['scope']} hat "
+                         f"{first['permission']} ({first['rule']}). Details unter {_STATE['prefix']}#status",
+                         f"wss:policy:{sig}", v)
+    return result
+
+
+# ---- Hintergrund-Task je Replica ----
+async def _maintenance_once(v: dict, hourly: bool) -> None:
+    await _reconcile(v)
+    if hourly:
+        await _sweep_share_drift(v)
+        if _kind_enabled("connector", v):
+            await _check_connector_grants(v)
+        if v.get("policy_check", True):
+            await _policy_check(v)
+
+
+async def _maintenance_loop() -> None:
+    await asyncio.sleep(MAINT_START_DELAY)
+    last_hourly = 0.0
+    while True:
+        try:
+            v, active = await _settings()
+            if active:
+                hourly = time.monotonic() - last_hourly >= MAINT_HOURLY
+                await _maintenance_once(v, hourly)
+                if hourly:
+                    last_hourly = time.monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("self-service: Wartung fehlgeschlagen: %s", e)
+        await asyncio.sleep(MAINT_INTERVAL)
+
+
+def _start_maintenance(app) -> None:
+    # Der Task hängt an app.state, damit ein Code-Update (neues Modul) den alten Task beendet.
+    old = getattr(app.state, "_wss_maintenance", None)
+    if old is not None and not old.done():
+        old.cancel()
+    if MAINTENANCE_ENABLED:
+        app.state._wss_maintenance = asyncio.create_task(_maintenance_loop())
+
+
+# ---- Health ----
+async def _health() -> tuple[int, dict]:
+    problems, warnings = [], []
+    try:
+        v, active = await _settings()
+    except Exception as e:
+        log.error("self-service: Health ohne Einstellungen: %s", e)
+        return 503, {"status": "error", "version": VERSION, "guard": "unknown", "problems": ["settings_unreadable"]}
+    if _STATE["valves_error"]:
+        problems.append("valves_invalid")
+    if _STATE["core_handler"] is False:
+        problems.append("core_handler_missing")
+    if _STATE["prefix_error"]:
+        warnings.append("route_prefix_invalid")
+    if not active:
+        warnings.append("function_inactive")
+    if not v["guard_native_create"]:
+        warnings.append("guard_disabled")
+    if not v.get("portal_enabled", True):
+        warnings.append("portal_disabled")
+    if _STATE["unique_indexes"] is False:
+        warnings.append("unique_indexes_missing")
+    policy = _STATE["policy"]
+    if policy and policy["violations"]:
+        warnings.append("policy_violations")
+    guard = "degraded" if _STATE["core_handler"] is False else ("active" if v["guard_native_create"] else "disabled")
+    body = {
+        "status": "error" if problems else ("warning" if warnings else "ok"),
+        "version": VERSION,
+        "code_sha256": _STATE["code_sha256"],
+        "guard": guard,
+        "function_active": active,
+        "problems": problems,
+        "warnings": warnings,
+        "policy_violations": len(policy["violations"]) if policy else None,
+        "policy_checked_at": policy["checked_at"] if policy else None,
+        "ts": _now(),
+    }
+    return (503 if problems else 200), body
+
+
 # ===========================================================================
 # 6. Routen
 # ===========================================================================
@@ -789,7 +1723,7 @@ class AudienceRef(BaseModel):
 
 
 class RequestBody(BaseModel):
-    kind: Literal["knowledge", "share", "tool", "skill"] = "knowledge"
+    kind: Literal["knowledge", "share", "tool", "skill", "connector"] = "knowledge"
     name: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=2000)
     justification: str = Field(default="", max_length=2000)
@@ -800,11 +1734,23 @@ class RequestBody(BaseModel):
     skill_id: Optional[str] = Field(default=None, max_length=64)  # skill: ID der freigegebenen Kopie
     source_skill_id: Optional[str] = Field(default=None, max_length=256)  # skill: eigener Skill als Quelle
     content: Optional[str] = None  # tool: Code, skill: SKILL.md (ohne Quelle); Größe über Valves begrenzt
+    connector_key: Optional[str] = Field(default=None, max_length=300)  # connector: Katalogschlüssel
+
+
+class ConnectorMetaBody(BaseModel):
+    key: str = Field(max_length=300)
+    route: Literal["direct", "litellm", "other", ""] = ""
+    owner: str = Field(default="", max_length=200)
+    data_class: str = Field(default="", max_length=100)
+    notes: str = Field(default="", max_length=2000)
+    requestable: bool = True
+    hidden: bool = False
 
 
 class DecisionBody(BaseModel):
     comment: str = Field(default="", max_length=2000)
-    audience: Optional[list[AudienceRef]] = None
+    audience: Optional[list[AudienceRef]] = None  # nur einschränken; erweitern nur Admins
+    confirm: bool = False  # Tools/Skills: Inhalt und alle Hinweise geprüft
 
 
 class AnalyzeBody(BaseModel):
@@ -818,10 +1764,33 @@ class SkillAnalyzeBody(BaseModel):
 
 async def _active_user(user=Depends(get_verified_user)):
     # Routen überleben Deaktivieren/Löschen bis zum Neustart -> bei jedem Aufruf prüfen.
-    _, active = await _settings()
-    if not active:
+    v, active = await _settings()
+    if not active or not v.get("portal_enabled", True):
         raise HTTPException(status_code=404)
     return user
+
+
+def _page_headers(nonce: str) -> dict:
+    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce, keine Einbettung in fremde Frames.
+    return {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
+            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+    }
+
+
+def _render_page(prefix: str) -> tuple[str, str]:
+    import secrets
+
+    nonce = secrets.token_urlsafe(16)
+    html = (_PAGE_HTML.replace("__PREFIX_JSON__", json.dumps(prefix))
+            .replace("<style>", f'<style nonce="{nonce}">', 1).replace("<script>", f'<script nonce="{nonce}">', 1))
+    return html, nonce
 
 
 def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_content: bool) -> dict:
@@ -834,22 +1803,32 @@ def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_con
     payload = rec.get("payload") or {}
     if rec["kind"] in ADMIN_KINDS:
         out["analysis"] = payload.get("analysis")
+        out["sha256"] = payload.get("sha256")
+    if rec["kind"] == "share":
+        out["drift"] = payload.get("drift")
+    if rec["kind"] == "connector" and payload.get("missing"):
+        out["missing"] = payload.get("missing")
     if rec["kind"] == "tool" and with_content:
         out["content"] = payload.get("content")
     if rec["kind"] == "skill":
         out["source_skill_id"] = payload.get("source_skill_id")
         if with_content:
             out["files"] = payload.get("files")
+    if rec["kind"] == "connector":
+        out["personal"] = bool(payload.get("personal"))
+        out["connector_type"] = payload.get("type")
     return out
 
 
 async def _users_map(ids: set[str]) -> dict[str, dict]:
-    out = {}
-    for uid in ids:
-        u = await Users.get_user_by_id(uid)
-        if u:
-            out[uid] = {"id": u.id, "name": u.name, "email": u.email}
-    return out
+    ids = {i for i in ids if i}
+    if not ids:
+        return {}
+    try:  # eine Abfrage statt einer je Person (S05)
+        users = await Users.get_users_by_user_ids(list(ids))
+    except Exception:
+        users = [u for u in [await Users.get_user_by_id(uid) for uid in ids] if u]
+    return {u.id: {"id": u.id, "name": u.name, "email": u.email} for u in users}
 
 
 def _check_tool_id(tool_id: str) -> str:
@@ -880,6 +1859,8 @@ async def _skill_files_for(user, source_skill_id: Optional[str], content: Option
             raise HTTPException(status_code=400, detail="SKILL.md fehlt.")
         files = [{"path": "SKILL.md", "content": content}]
     files = [{k: f.get(k) for k in ("path", "content", "encoding") if f.get(k) is not None} for f in files]
+    if len(files) > int(v.get("skill_max_files") or 50):
+        raise HTTPException(status_code=413, detail=f"Mehr als {v.get('skill_max_files')} Dateien.")
     if sum(_file_size(f) for f in files) > int(v["skill_max_kb"]) * 1024:
         raise HTTPException(status_code=413, detail=f"Skill größer als {v['skill_max_kb']} KB.")
     meta = {"source_skill_id": source.id, "source_version_id": getattr(source, "version_id", None)} if source else None
@@ -899,10 +1880,39 @@ def _mount(app, prefix: str) -> None:
             user = await get_current_user(request, response, background_tasks, auth_token)
         except Exception:
             user = None
-        _, active = await _settings()
-        if user is None or user.role not in VERIFIED_ROLES or not active:
+        v, active = await _settings()
+        if user is None or user.role not in VERIFIED_ROLES or not active or not v.get("portal_enabled", True):
             return RedirectResponse(url="/", status_code=302)
-        return HTMLResponse(_PAGE_HTML.replace("__PREFIX__", prefix), headers={"Cache-Control": "no-store"})
+        html, nonce = _render_page(prefix)
+        return HTMLResponse(html, headers=_page_headers(nonce))
+
+    # ---- Health: ohne Anmeldung, ohne personenbezogene Daten (Readiness, Monitoring) ----
+    @router.get(f"{prefix}/api/health", include_in_schema=False)
+    async def health():
+        from fastapi.responses import JSONResponse
+
+        code, body = await _health()
+        return JSONResponse(body, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.get(f"{prefix}/api/admin/status", include_in_schema=False)
+    async def admin_status(user=Depends(_active_user)):
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        _, body = await _health()
+        return {**body, "valves_error": _STATE["valves_error"], "prefix_error": _STATE["prefix_error"],
+                "unique_indexes": _STATE["unique_indexes"],
+                "policy": _STATE["policy"],
+                "approving": await _count(T.c.status == "approving"),
+                "share_drift_action": v.get("share_drift_action")}
+
+    @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
+    async def admin_policy_check(request: Request, user=Depends(_active_user)):
+        _require_bearer(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403)
+        v, _ = await _settings()
+        return await _policy_check(v, notify=False)
 
     if prefix != LEGACY_PREFIX:  # alte Lesezeichen und Inbox-Links
         @router.get(LEGACY_PREFIX, include_in_schema=False)
@@ -921,7 +1931,32 @@ def _mount(app, prefix: str) -> None:
             "share_types": _share_types(v),
             "tool_max_kb": v["tool_max_kb"],
             "skill_max_kb": v["skill_max_kb"],
+            "connector_reviewers": v.get("connector_reviewers", "admins"),
+            "is_admin": user.role == "admin",
+            "confirm_kinds": list(ADMIN_KINDS),
         }
+
+    # ---- Konnektor-Katalog ----
+    @router.get(f"{prefix}/api/connectors", include_in_schema=False)
+    async def connectors(user=Depends(_active_user)):
+        v, _ = await _settings()
+        if not _kind_enabled("connector", v):
+            raise HTTPException(status_code=403, detail="Der Konnektor-Katalog ist deaktiviert.")
+        return {"items": await _catalog(user, v), "persistent": _persistent_connections()}
+
+    @router.put(f"{prefix}/api/connectors/meta", include_in_schema=False)
+    async def connector_meta(request: Request, body: ConnectorMetaBody, user=Depends(_active_user)):
+        _require_bearer(request)
+        if not _is_admin_reviewer(user):
+            raise HTTPException(status_code=403, detail="Nur Admins pflegen den Katalog.")
+        conns = await _connections()
+        if body.key not in {_conn_key(c, i)[0] for i, c in enumerate(conns)}:
+            raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
+        data = body.model_dump(exclude={"key"})
+        await _save_conn_meta(body.key, data, user.id)
+        _audit("connector_meta", {"kind": "connector", "target_type": "connector", "target_id": body.key,
+                                  "name": json.dumps(data, ensure_ascii=False)[:500]}, user)
+        return {"ok": True}
 
     @router.get(f"{prefix}/api/my-items", include_in_schema=False)
     async def my_items(user=Depends(_active_user)):
@@ -937,42 +1972,61 @@ def _mount(app, prefix: str) -> None:
         return {"items": items}
 
     @router.get(f"{prefix}/api/requests", include_in_schema=False)
-    async def list_requests(scope: str = "mine", user=Depends(_active_user)):
+    async def list_requests(scope: str = "mine", page: int = 1, per_page: int = 20, user=Depends(_active_user)):
+        # Listen ohne Code und Dateien, seitenweise und in SQL gefiltert (S05). Inhalt: Detail-Endpunkt.
         v, _ = await _settings()
+        page, per_page = max(1, page), min(max(1, per_page), 100)
         if scope == "pending":
             kinds = []
             if await _is_approver(user, v):
-                kinds += ["knowledge", "share"]
+                kinds += ["knowledge", "share"] + (["connector"] if "connector" not in _admin_kinds(v) else [])
             if _is_admin_reviewer(user):
-                kinds += list(ADMIN_KINDS)
+                kinds += list(_admin_kinds(v))
             if not kinds:
                 raise HTTPException(status_code=403)
-            rows = [r for r in await _list(T.c.status.in_(OPEN_STATES)) if r["kind"] in kinds]
+            kind_where = or_(T.c.kind.in_(kinds), T.c.kind.is_(None)) if "knowledge" in kinds else T.c.kind.in_(kinds)
+            where = (T.c.status.in_(OPEN_STATES), kind_where)
         else:
-            rows = await _list(T.c.user_id == user.id)
+            where = (T.c.user_id == user.id,)
+        total = await _count(*where)
+        rows = await _list(*where, limit=per_page, offset=(page - 1) * per_page)
         names = await _audience_names()
         users = await _users_map({r["user_id"] for r in rows} | {r["decided_by"] for r in rows if r["decided_by"]})
-        return {"items": [_public(r, names, users, with_content=scope == "pending") for r in rows]}
+        return {"items": [_public(r, names, users, with_content=False) for r in rows],
+                "total": total, "page": page, "per_page": per_page}
+
+    @router.get(f"{prefix}/api/requests/{{req_id}}", include_in_schema=False)
+    async def request_detail(req_id: str, user=Depends(_active_user)):
+        v, _ = await _settings()
+        rec = await _get(req_id)
+        if rec is None or (rec["user_id"] != user.id and not await _can_decide(user, rec, v)):
+            raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
+        names = await _audience_names()
+        users = await _users_map({rec["user_id"], rec.get("decided_by")})
+        return _public(rec, names, users, with_content=True)
 
     @router.post(f"{prefix}/api/tools/analyze", include_in_schema=False)
     async def analyze(request: Request, body: AnalyzeBody, user=Depends(_active_user)):
         _require_bearer(request)
         v, _ = await _settings()
+        await _rate_limit(request, user, "analyze", v)
         if len(body.content.encode()) > int(v["tool_max_kb"]) * 1024:
             raise HTTPException(status_code=413, detail=f"Code größer als {v['tool_max_kb']} KB.")
-        return _analyze_tool(body.content)
+        return await _run_analysis(_analyze_tool, body.content)
 
     @router.post(f"{prefix}/api/skills/analyze", include_in_schema=False)
     async def analyze_skill(request: Request, body: SkillAnalyzeBody, user=Depends(_active_user)):
         _require_bearer(request)
         v, _ = await _settings()
+        await _rate_limit(request, user, "analyze", v)
         files, _meta = await _skill_files_for(user, body.source_skill_id, body.content, v)
-        return _analyze_skill(files)
+        return await _run_analysis(_analyze_skill, files, v)
 
     @router.post(f"{prefix}/api/requests", include_in_schema=False)
     async def create(request: Request, body: RequestBody, user=Depends(_active_user)):
         _require_bearer(request)
         v, _ = await _settings()
+        await _rate_limit(request, user, "write", v)
         if not _kind_enabled(body.kind, v):
             raise HTTPException(status_code=403, detail="Diese Antragsart ist deaktiviert.")
         if not body.justification.strip():
@@ -994,17 +2048,40 @@ def _mount(app, prefix: str) -> None:
                 raise HTTPException(status_code=404, detail="Nur eigene Modelle und Skills können freigegeben werden.")
             if not body.audience:
                 raise HTTPException(status_code=400, detail="Bitte mindestens eine Gruppe oder ein Team wählen.")
-            if await _count(T.c.kind == "share", T.c.target_id == item.id, T.c.status == "pending"):
-                raise HTTPException(status_code=409, detail="Für dieses Objekt läuft bereits ein Freigabe-Antrag.")
-            rec = await _create_request(user, kind="share", name=item.name, target_type=body.target_type,
-                                        target_id=item.id, **common)
+            rec = await _create_request(
+                user, kind="share", name=item.name, target_type=body.target_type, target_id=item.id,
+                conflicts=[((T.c.kind == "share", T.c.target_type == body.target_type, T.c.target_id == item.id,
+                             T.c.status.in_(LIMIT_STATES)), "Für dieses Objekt läuft bereits ein Freigabe-Antrag.")],
+                **common)
+
+        elif body.kind == "connector":
+            entry = next((c for c in await _catalog(user, v) if c["key"] == body.connector_key), None)
+            if entry is None:
+                raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
+            if entry["my_access"] and not body.audience:
+                raise HTTPException(status_code=409, detail="Sie haben bereits Zugriff auf diesen Konnektor.")
+            if not entry["requestable"]:
+                raise HTTPException(status_code=403, detail=entry.get("not_requestable_reason") or "Für diesen Konnektor sind keine Anträge möglich.")
+            if any(a.type != "group" for a in body.audience):
+                raise HTTPException(status_code=400, detail="Konnektoren lassen sich nur für Personen und Gruppen freigeben, nicht für Teams.")
+            personal = not body.audience
+            if not personal:  # vor dem Anlegen prüfen: nur eigene Gruppen
+                own = {a["id"] for a in await _user_audiences(user) if a["type"] == "group"}
+                if not any(a.id in own for a in body.audience):
+                    raise HTTPException(status_code=400, detail="Nur eigene Gruppen können gewählt werden.")
+            rec = await _create_request(
+                user, kind="connector", name=entry["name"], target_type="connector", target_id=entry["key"],
+                payload={"personal": personal, "type": entry["type"]},
+                conflicts=[((T.c.kind == "connector", T.c.target_id == entry["key"], T.c.user_id == user.id,
+                             T.c.status.in_(LIMIT_STATES)), "Für diesen Konnektor läuft bereits ein Antrag von Ihnen.")],
+                **common)
 
         elif body.kind == "skill":
             from open_webui.models.skills import Skills
 
             skill_id = _check_skill_id(body.skill_id)
             files, meta = await _skill_files_for(user, body.source_skill_id, body.content, v)
-            analysis = _analyze_skill(files)
+            analysis = await _run_analysis(_analyze_skill, files, v)
             if not analysis["ok"]:
                 raise HTTPException(status_code=400, detail=f"Skill nicht einreichbar: {analysis['error']}")
             fm = analysis["frontmatter"]
@@ -1013,11 +2090,13 @@ def _mount(app, prefix: str) -> None:
                 raise HTTPException(status_code=409, detail="Diese Skill-ID ist bereits vergeben.")
             if await Skills.get_skill_by_name(name) is not None:
                 raise HTTPException(status_code=409, detail="Ein Skill mit diesem Namen existiert bereits.")
-            if await _count(T.c.kind == "skill", T.c.target_id == skill_id, T.c.status.in_(OPEN_STATES)):
-                raise HTTPException(status_code=409, detail="Für diese Skill-ID läuft bereits eine Einreichung.")
             common["description"] = body.description or fm.get("description", "")
-            rec = await _create_request(user, kind="skill", name=name, target_type="skill", target_id=skill_id,
-                                        payload={"files": files, "analysis": analysis, **(meta or {})}, **common)
+            rec = await _create_request(
+                user, kind="skill", name=name, target_type="skill", target_id=skill_id,
+                payload={"files": files, "analysis": analysis, **(meta or {})},
+                conflicts=[((T.c.kind == "skill", T.c.target_id == skill_id, T.c.status.in_(LIMIT_STATES)),
+                            "Für diese Skill-ID läuft bereits eine Einreichung.")],
+                **common)
 
         else:  # tool
             from open_webui.models.tools import Tools
@@ -1026,16 +2105,17 @@ def _mount(app, prefix: str) -> None:
             content = body.content or ""
             if len(content.encode()) > int(v["tool_max_kb"]) * 1024:
                 raise HTTPException(status_code=413, detail=f"Code größer als {v['tool_max_kb']} KB.")
-            analysis = _analyze_tool(content)
+            analysis = await _run_analysis(_analyze_tool, content)
             if not analysis["ok"]:
                 raise HTTPException(status_code=400, detail=f"Code nicht einreichbar: {analysis['error']}")
             if await Tools.get_tool_by_id(tool_id) is not None:
                 raise HTTPException(status_code=409, detail="Diese Tool-ID ist bereits vergeben.")
-            if await _count(T.c.kind == "tool", T.c.target_id == tool_id, T.c.status.in_(OPEN_STATES)):
-                raise HTTPException(status_code=409, detail="Für diese Tool-ID läuft bereits eine Einreichung.")
-            rec = await _create_request(user, kind="tool", name=body.name or tool_id, target_type="tool",
-                                        target_id=tool_id, payload={"content": content, "analysis": analysis},
-                                        **common)
+            rec = await _create_request(
+                user, kind="tool", name=body.name or tool_id, target_type="tool", target_id=tool_id,
+                payload={"content": content, "analysis": analysis},
+                conflicts=[((T.c.kind == "tool", T.c.target_id == tool_id, T.c.status.in_(LIMIT_STATES)),
+                            "Für diese Tool-ID läuft bereits eine Einreichung.")],
+                **common)
         return {"ok": True, "id": rec["id"]}
 
     async def _load_for_decision(req_id: str, user, v: dict) -> dict:
@@ -1051,7 +2131,7 @@ def _mount(app, prefix: str) -> None:
         _require_bearer(request)
         v, _ = await _settings()
         rec = await _load_for_decision(req_id, user, v)
-        done = await _approve(request, user, rec, body.comment, body.audience, v)
+        done = await _approve(request, user, rec, body.comment, body.audience, v, confirm=body.confirm)
         return {"ok": True, "knowledge_id": done.get("knowledge_id"), "target_id": done.get("target_id")}
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/reject", include_in_schema=False)
@@ -1068,7 +2148,7 @@ def _mount(app, prefix: str) -> None:
         rec = await _get(req_id)
         if rec is None or rec["user_id"] != user.id:
             raise HTTPException(status_code=404)
-        done = await _transition(req_id, ("pending",), {"status": "withdrawn", "decided_at": _now()})
+        done = await _transition(req_id, OPEN_STATES, {"status": "withdrawn", "decided_at": _now()})
         if done is None:
             raise HTTPException(status_code=409, detail="Antrag ist nicht mehr offen.")
         _audit("withdrawn", done, user)
@@ -1079,10 +2159,22 @@ def _mount(app, prefix: str) -> None:
 
     @router.post("/api/v1/knowledge/create", include_in_schema=False)
     async def guarded_create(request: Request, form_data: KnowledgeForm, user=Depends(get_verified_user)):
-        v, active = await _settings()
-        # Admins immer durchlassen (unabhängig von admins_can_approve), ebenso Approver.
-        if not active or not v["guard_native_create"] or user.role == "admin" or await _is_approver(user, v):
+        # Admins immer durchlassen (unabhängig von admins_can_approve).
+        if user.role == "admin":
             return await core_knowledge.create_new_knowledge(request=request, form_data=form_data, user=user)
+        # Fail-closed (S04): Fehler beim Lesen von Valves oder Gruppen -> 503, kein Durchlass.
+        try:
+            v, active = await _settings()
+            approver = await _is_approver(user, v)
+        except Exception as e:
+            log.error("self-service: Guard ohne Entscheidungsgrundlage, blockiere: %s", e)
+            raise HTTPException(status_code=503, detail="Freigabeprüfung derzeit nicht verfügbar. Bitte später erneut versuchen.")
+        # Der Guard hängt bewusst nicht am Aktiv-Status: Deaktivieren schaltet nur das Portal ab.
+        # Durchlass nur, wenn der Guard per Valve aus ist, oder für Approver.
+        if not v["guard_native_create"] or approver:
+            return await core_knowledge.create_new_knowledge(request=request, form_data=form_data, user=user)
+        if not active or not v.get("portal_enabled", True):
+            raise HTTPException(status_code=403, detail="Neue Wissensdatenbanken sind derzeit gesperrt. Bitte an das Admin-Team wenden.")
         if v["guard_mode"] == "capture" and _kind_enabled("knowledge", v):
             requested = [{"type": g.get("principal_type"), "id": g.get("principal_id")}
                          for g in (form_data.access_grants or [])
@@ -1108,8 +2200,10 @@ def _mount(app, prefix: str) -> None:
     app.router.routes[0:0] = added
 
     # Selbsttest nach Upgrades: existiert der Core-Handler noch, den der Guard abschirmt?
-    if not any(getattr(r, "endpoint", None) is core_knowledge.create_new_knowledge for r in _iter_routes(app.router.routes)):
-        log.warning("self-service: Core-Handler create_new_knowledge nicht gefunden – Upgrade prüfen!")
+    found = any(getattr(r, "endpoint", None) is core_knowledge.create_new_knowledge for r in _iter_routes(app.router.routes))
+    _STATE["core_handler"] = found
+    if not found:
+        log.error("self-service: Core-Handler create_new_knowledge nicht gefunden – Guard womöglich wirkungslos, Upgrade prüfen!")
 
 
 def _iter_routes(routes):
@@ -1128,6 +2222,7 @@ async def _init(app, valves: dict, force: bool = False) -> None:
     prefix = _clean_prefix(valves.get("route_prefix"))
     _mount(app, prefix)
     _STATE.update(mounted=True, prefix=prefix, cache={})
+    _start_maintenance(app)
     log.info("self-service bereit unter %s (guard=%s/%s, arten=%s)", prefix, valves["guard_native_create"],
              valves["guard_mode"], ",".join(k for k in KINDS if _kind_enabled(k, valves)))
 
@@ -1137,7 +2232,8 @@ async def _init(app, valves: dict, force: bool = False) -> None:
 # ===========================================================================
 class Event:
     class Valves(BaseModel):
-        route_prefix: str = Field(default="/self-service", description="Pfad des Portals. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
+        route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
+        portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
         enable_share: bool = Field(default=True, description="Freigabe-Anträge für eigene Objekte (Teilen mit Gruppen/Teams), Typen siehe share_types.")
         share_types: str = Field(default="model", description="Kommagetrennt: model, skill. Skills standardmäßig nicht, sie laufen über die Einreichung.")
@@ -1147,11 +2243,24 @@ class Event:
         admins_can_approve: bool = Field(default=True, description="Admins dürfen Wissensdatenbanken und Freigaben genehmigen.")
         allow_self_approval: bool = Field(default=False, description="Aus = Vier-Augen-Prinzip, gilt für alle Antragsarten.")
         maintainer_group_id: str = Field(default="", description="Optional: Gruppe mit workspace.knowledge (ohne Sharing-Rechte), in die Antragsteller:innen bei Freigabe einer Wissensdatenbank aufgenommen werden.")
-        guard_native_create: bool = Field(default=True, description="POST /api/v1/knowledge/create für Nicht-Approver abfangen.")
+        guard_native_create: bool = Field(default=True, description="POST /api/v1/knowledge/create für Nicht-Approver abfangen. Wirkt auch bei deaktivierter Function (fail-closed); zum Abbau erst hier ausschalten.")
         guard_mode: Literal["capture", "block"] = Field(default="capture", description="capture = nativen Dialog als Antrag übernehmen; block = auf das Portal verweisen.")
         max_open_requests_per_user: int = Field(default=3, description="Max. offene Anträge pro Person (alle Arten zusammen).")
         tool_max_kb: int = Field(default=256, description="Maximale Größe eingereichten Tool-Codes in KB.")
         skill_max_kb: int = Field(default=1024, description="Maximale Gesamtgröße eines eingereichten Skills (alle Dateien) in KB.")
+        enable_connector: bool = Field(default=True, description="Konnektor-Katalog und Zugriffsanträge (MCP/OpenAPI-Tool-Server)")
+        connector_reviewers: Literal["admins", "approvers"] = Field(
+            default="admins",
+            description="Wer Konnektor-Zugriffe entscheidet: admins (Standard) oder die Approver-Gruppen",
+        )
+        author_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs, die eigene Modelle und Skills bauen dürfen (für den Compliance-Check).")
+        share_drift_action: Literal["revoke", "notify"] = Field(default="revoke", description="Geteiltes Modell/Skill nach der Freigabe geändert: revoke = Freigabe entziehen, notify = nur melden.")
+        policy_check: bool = Field(default=True, description="Standardrechte und Gruppen stündlich und bei Änderungen gegen die Rechte-Policy prüfen.")
+        skill_allowed_extensions: str = Field(default=".md,.txt,.py,.json,.yaml,.yml,.csv", description="Erlaubte Dateiendungen in Skills, kommagetrennt.")
+        skill_allow_binary: bool = Field(default=False, description="Binärdateien in Skills zulassen (Inhalt nicht prüfbar).")
+        skill_max_files: int = Field(default=50, ge=1, description="Maximale Anzahl Dateien je Skill.")
+        rate_limit_per_minute: int = Field(default=30, ge=0, description="Prüf- und Antragsaufrufe je Person und Minute, 0 = aus. Über Redis replica-übergreifend.")
+        catalog_group_names: Literal["all", "members"] = Field(default="all", description="Konnektor-Katalog: Gruppennamen allen zeigen oder nur Mitgliedern (sonst nur die Anzahl).")
         notify_inbox: bool = Field(default=True, description="Inbox-Benachrichtigungen an Prüfende und Antragsteller:innen (benötigt aktivierte Notifications in Open WebUI).")
 
     def __init__(self):
@@ -1178,6 +2287,32 @@ class Event:
             return
         if not _STATE["mounted"]:  # Code-Update ohne Neustart
             await _init(__app__, valves)
+        await _on_event(name, subject_id)
+
+
+async def _on_event(name: str, subject_id: Optional[str]) -> None:
+    """Fremde Änderungen sofort prüfen. Events kommen ohne Wiederholung, der stündliche Abgleich fängt Lücken."""
+    def ev(attr: str, fallback: str) -> str:  # Namen aus dem Katalog, damit Umbenennungen auffallen
+        return getattr(getattr(EVENTS, attr, None), "name", fallback)
+
+    model_upd, skill_upd = ev("MODEL_UPDATED", "model.updated"), ev("SKILL_UPDATED", "skill.updated")
+    servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
+    policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
+                     ev("GROUP_CREATED", "group.created")}
+    if name not in {model_upd, skill_upd, servers_upd} | policy_events:
+        return
+    try:
+        v, active = await _settings()
+        if not active:
+            return
+        if name in (model_upd, skill_upd) and subject_id:
+            await _check_share_drift("model" if name == model_upd else "skill", subject_id, v)
+        elif name == servers_upd and _kind_enabled("connector", v):
+            await _check_connector_grants(v)
+        elif name in policy_events and v.get("policy_check", True):
+            await _policy_check(v)
+    except Exception as e:
+        log.warning("self-service: Prüfung nach %s fehlgeschlagen: %s", name, e)
 
 
 # ===========================================================================
@@ -1204,7 +2339,9 @@ button.sec{background:transparent;color:var(--fg);border:1px solid var(--bd)}but
 button:disabled{opacity:.5;cursor:default}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:top}
 .muted{color:var(--mut)}.small{font-size:12px}
-.st-approved{color:var(--ok);font-weight:600}.st-rejected,.st-failed{color:var(--err);font-weight:600}
+.st-approved{color:var(--ok);font-weight:600}.st-rejected,.st-failed,.st-revoked{color:var(--err);font-weight:600}
+.hash{font:11px ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+.tbl{overflow-x:auto;max-width:100%}
 .badge{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid var(--bd);font-size:12px;margin-right:6px}
 .groups label{display:inline-flex;gap:6px;font-weight:400;margin-right:14px}
 .warn{color:var(--warn)}.err{color:var(--err)}.ok{color:var(--ok)}
@@ -1212,10 +2349,15 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 .card{border:1px solid var(--bd);border-radius:8px;padding:12px;margin:10px 0;background:var(--bg)}
 .row{display:flex;gap:12px;flex-wrap:wrap}.row>div{flex:1;min-width:220px}
 #msg{min-height:1.5em;margin:8px 0}
+.chip{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;margin-left:8px;border:1px solid currentColor}
+dl.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:8px 0}dl.kv dt{color:var(--mut)}dl.kv dd{margin:0}
+.toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.toolbar input[type=text]{flex:1;min-width:200px}
+.toolbar label{display:inline-flex;gap:6px;font-weight:400;margin:0}
+details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
 </style></head><body><main>
 <p><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
 <h1>Self-Service</h1>
-<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle sowie Tool- und Skill-Einreichungen. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
+<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle, Tool- und Skill-Einreichungen sowie Zugriff auf Konnektoren. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
 <nav id="tabs"></nav>
 <div id="msg"></div>
 
@@ -1265,17 +2407,29 @@ pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid va
 <div id="sk-analysis" class="small"></div>
 <p><button type="button" class="sec" id="sk-check">Inhalt pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>
 
+<section data-tab="connectors" hidden><h2>Konnektoren</h2>
+<p class="muted small">Alle in Open WebUI angebundenen Tool-Server (MCP und OpenAPI): wie man sich anmeldet, wer Zugriff hat und in welchen Modellen sie hinterlegt sind. Zugangsdaten werden nicht angezeigt.</p>
+<div class="toolbar"><input type="text" id="cn-q" placeholder="Suchen (Name, Beschreibung, Modell)">
+<label><input type="checkbox" id="cn-mine"> nur nutzbare</label><label><input type="checkbox" id="cn-models"> nur in Modellen hinterlegte</label></div>
+<div id="cn-list" class="muted">l&auml;dt&hellip;</div></section>
+
 <section data-tab="mine" hidden><h2>Meine Antr&auml;ge</h2><div id="mine" class="muted">l&auml;dt&hellip;</div></section>
 <section data-tab="review" hidden><h2>Zu pr&uuml;fen</h2><div id="pending" class="muted">l&auml;dt&hellip;</div></section>
+<section data-tab="status" hidden><h2>Betrieb</h2>
+<p class="muted small">Zustand dieser Replica und Abgleich der Open-WebUI-Rechte mit der Policy des Self-Service. Der Health-Endpunkt f&uuml;r Load Balancer und Monitoring liegt unter <code id="st-health"></code>.</p>
+<div id="st-box" class="muted">l&auml;dt&hellip;</div></section>
 </main><script>
 (function(){
-const P='__PREFIX__';
+const P=__PREFIX_JSON__;
 const token=localStorage.getItem('token');
-const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen'};
-const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill'};
+const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen'};
+const PER_PAGE=20;
+const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar'};
+const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff'};
+const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
-let me=null,items=[],current='mine';
+let me=null,items=[],current='mine',conns=[];
 async function api(path,opts){
   opts=opts||{};
   const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
@@ -1296,8 +2450,10 @@ function tabs(){
   if(me.enabled.share&&me.share_types.length)t.push(['share',(me.share_types.indexOf('skill')>=0?'Modell/Skill':'Modell')+' freigeben']);
   if(me.enabled.tool)t.push(['tool','Tool einreichen']);
   if(me.enabled.skill)t.push(['skill','Skill einreichen']);
+  if(me.enabled.connector)t.push(['connectors','Konnektoren']);
   t.push(['mine','Meine Antr\\u00e4ge']);
   if(reviewer())t.push(['review','Zu pr\\u00fcfen']);
+  if(me.is_admin)t.push(['status','Betrieb']);
   const nav=document.getElementById('tabs');nav.textContent='';
   t.forEach(function(x){const b=el('button',x[1]);b.type='button';b.dataset.tab=x[0];b.onclick=function(){show(x[0]);};nav.appendChild(b);});
 }
@@ -1305,7 +2461,7 @@ function show(name){
   current=name;msg('');
   document.querySelectorAll('section[data-tab]').forEach(function(s){s.hidden=s.dataset.tab!==name;});
   document.querySelectorAll('#tabs button').forEach(function(b){b.className=b.dataset.tab===name?'on':'';});
-  if(name==='mine')loadMine();if(name==='review')loadPending();if(name==='share'||name==='skill')loadItems();
+  if(name==='mine')loadMine(1);if(name==='review')loadPending(1);if(name==='status')loadStatus();if(name==='share'||name==='skill')loadItems();if(name==='connectors')loadConnectors();
 }
 function audiencePickers(){
   document.querySelectorAll('[data-aud]').forEach(function(g){
@@ -1320,7 +2476,7 @@ function render(target,list,cols){
   if(!list.length){target.appendChild(el('p','Keine Eintr\\u00e4ge.','muted'));return;}
   const t=el('table'),h=el('tr');cols.forEach(function(c){h.appendChild(el('th',c[0]));});t.appendChild(h);
   list.forEach(function(it){const tr=el('tr');cols.forEach(function(c){const td=el('td');const v=c[1](it);if(v instanceof Node)td.appendChild(v);else td.textContent=v==null?'':v;tr.appendChild(td);});t.appendChild(tr);});
-  target.appendChild(t);
+  const wrap=el('div',null,'tbl');wrap.appendChild(t);target.appendChild(wrap);
 }
 function analysisNode(a){
   const w=el('div',null,'small');if(!a)return w;
@@ -1330,8 +2486,12 @@ function analysisNode(a){
   if(a.imports&&a.imports.length)w.appendChild(el('div','Imports: '+a.imports.join(', '),'muted'));
   if(a.files){w.appendChild(el('div','Dateien ('+a.files.length+', davon '+a.scripts+' Skripte): '+a.files.map(function(f){return f.path+' ('+f.bytes+' B'+(f.binary?', bin\\u00e4r':'')+')';}).join(', '),'muted'));
     if(a.frontmatter&&a.frontmatter.name)w.appendChild(el('div','Frontmatter: '+a.frontmatter.name+(a.frontmatter.description?' \\u2013 '+a.frontmatter.description:''),'ok'));}
-  if(a.flags&&a.flags.length){w.appendChild(el('div','Hinweise f\\u00fcr die Pr\\u00fcfung ('+a.flags.length+'):','warn'));const ul=el('ul');a.flags.forEach(function(f){ul.appendChild(el('li',(f.file?f.file+(f.line?':'+f.line:''):'Zeile '+f.line)+' \\u2013 '+f.text));});w.appendChild(ul);}
-  else if(a.ok)w.appendChild(el('div','Nichts Auff\\u00e4lliges gefunden. Das ersetzt keine Pr\\u00fcfung.','muted'));
+  (a.errors||[]).slice(1).forEach(function(e){w.appendChild(el('div',e,'err'));});
+  const total=a.flag_count!=null?a.flag_count:(a.flags||[]).length;
+  if(a.flags&&a.flags.length){
+    w.appendChild(el('div','Hinweise aus der automatischen Durchsicht, keine Sicherheitspr\\u00fcfung: '+total+(a.high_count?' (davon '+a.high_count+' mit hohem Risiko)':'')+(a.truncated?' \\u2013 angezeigt die ersten '+a.flags.length:''),'warn'));
+    const ul=el('ul');a.flags.forEach(function(f){ul.appendChild(el('li',(f.high?'[hoch] ':'')+(f.file?f.file+(f.line?':'+f.line:''):'Zeile '+f.line)+' \\u2013 '+f.text,f.high?'err':''));});w.appendChild(ul);}
+  else if(a.ok)w.appendChild(el('div','Die automatische Durchsicht hat nichts gefunden. Das ersetzt keine Pr\\u00fcfung.','muted'));
   return w;
 }
 function codeNode(content,title){
@@ -1345,25 +2505,39 @@ function filesNode(files){
     const d=codeNode(f.content,f.path);if(f.path==='SKILL.md')d.open=true;w.appendChild(d);});
   return w;
 }
-async function loadMine(){
-  const d=await api('/requests?scope=mine');
-  render(document.getElementById('mine'),d.items,[
+function pager(box,d,load){
+  if(d.total>d.page*d.per_page){const b=el('button','Weitere laden ('+(d.total-d.page*d.per_page)+')','sec');b.onclick=function(){load(d.page+1);};box.appendChild(b);}
+}
+let mineItems=[];
+async function loadMine(page){
+  const d=await api('/requests?scope=mine&page='+page+'&per_page='+PER_PAGE);
+  mineItems=page===1?d.items:mineItems.concat(d.items);
+  const box=document.getElementById('mine');
+  render(box,mineItems,[
     ['Art',kindText],
     ['Name',function(it){return it.name;}],
     ['Status',statusNode],
-    ['Gruppen/Teams',function(it){return audText(it.audience)||'\\u2013';}],
+    ['Gruppen/Teams',function(it){return it.kind==='connector'&&it.personal?'nur ich':(audText(it.audience)||'\\u2013');}],
     ['Eingereicht',function(it){return fmt(it.created_at);}],
-    ['Kommentar',function(it){return it.decision_comment||'';}],
+    ['Kommentar',function(it){
+      if(it.status==='revoked'&&it.drift)return 'Objekt nach der Freigabe ge\\u00e4ndert, Freigabe entzogen. Bitte neu beantragen.';
+      if(it.status==='revoked'&&it.missing)return 'Zugriff in den Verbindungen entfernt. Bei Bedarf neu beantragen.';
+      return it.decision_comment||'';}],
     ['',function(it){
       if(it.status==='approved'&&it.kind==='knowledge'&&it.knowledge_id){const a=el('a','\\u00f6ffnen');a.href='/workspace/knowledge/'+encodeURIComponent(it.knowledge_id);return a;}
-      if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'))return el('span','im Chat verf\\u00fcgbar','muted');
-      if(it.status==='pending'){const b=el('button','zur\\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine();}catch(e){msg(e.message,true);}};return b;}
+      if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\\u00fcgbar','muted');
+      if(it.status==='pending'||it.status==='failed'){const b=el('button','zur\\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine(1);}catch(e){msg(e.message,true);}};return b;}
       return '';}]
   ]);
+  pager(box,d,loadMine);
 }
-async function loadPending(){
-  const d=await api('/requests?scope=pending');const box=document.getElementById('pending');box.textContent='';box.className='';
-  if(!d.items.length){box.appendChild(el('p','Nichts zu pr\\u00fcfen.','muted'));return;}
+async function loadPending(page){
+  const d=await api('/requests?scope=pending&page='+page+'&per_page='+PER_PAGE);const box=document.getElementById('pending');
+  if(page===1){box.textContent='';box.className='';}else{const old=box.querySelector('button.more');if(old)old.remove();}
+  if(!d.items.length&&page===1){box.appendChild(el('p','Nichts zu pr\\u00fcfen.','muted'));return;}
+  if(page===1)box.appendChild(el('p',d.total+' offene Antr\\u00e4ge','muted small'));
+  let cmap={};if(me.enabled.connector&&d.items.some(function(it){return it.kind==='connector';})){
+    try{(await api('/connectors')).items.forEach(function(c){cmap[c.key]=c;});}catch(e){}}
   d.items.forEach(function(it){
     const c=el('div',null,'card');
     const head=el('div');head.appendChild(el('span',kindText(it),'badge'));head.appendChild(el('strong',it.name));
@@ -1374,17 +2548,69 @@ async function loadPending(){
     if(it.kind==='skill')c.appendChild(el('div','Skill-ID: '+it.target_id+(it.source_skill_id?' \\u2013 Quelle: eigener Skill '+it.source_skill_id:' \\u2013 eingef\\u00fcgte SKILL.md'),'small'));
     if(it.description)c.appendChild(el('div',it.description,'small'));
     c.appendChild(el('div','Begr\\u00fcndung: '+it.justification,'small'));
-    c.appendChild(el('div','Gruppen/Teams: '+(audText(it.audience)||'\\u2013'),'small'));
-    if(it.kind==='tool'){c.appendChild(analysisNode(it.analysis));c.appendChild(codeNode(it.content));
-      c.appendChild(el('div','Freigeben installiert das Tool: Der Code wird dabei auf dem Server geladen und ausgef\\u00fchrt.','warn small'));}
-    if(it.kind==='skill'){c.appendChild(analysisNode(it.analysis));c.appendChild(filesNode(it.files));
-      c.appendChild(el('div','Freigeben ver\\u00f6ffentlicht diese Fassung f\\u00fcr die Zielgruppen. Der Skill wird dort automatisch angeboten.','warn small'));}
+    if(it.kind==='connector'){const cc=cmap[it.target_id];
+      c.appendChild(el('div','Konnektor: '+it.target_id+(cc?' \\u00b7 Anmeldung: '+cc.auth_label+' \\u00b7 Zugriff bisher: '+accessText(cc.access):''),'small'));
+      c.appendChild(el('div','Zugriff f\\u00fcr: '+(it.personal?'Antragsteller:in pers\\u00f6nlich':audText(it.audience)),'small'));
+      if(cc&&cc.meta.data_class)c.appendChild(el('div','Datenklasse: '+cc.meta.data_class,'small'));
+      c.appendChild(el('div','Freigeben erg\\u00e4nzt die Zugriffsrechte dieser Verbindung (Admin-Einstellungen \\u2192 Verbindungen). Es werden keine Zugangsdaten weitergegeben.','warn small'));}
+    const aud=audiencePick(it);if(aud)c.appendChild(aud.node);
+    const needsConfirm=me.confirm_kinds.indexOf(it.kind)>=0;
+    if(needsConfirm){c.appendChild(analysisNode(it.analysis));
+      if(it.sha256){const h=el('div',null,'small muted');h.appendChild(document.createTextNode('SHA-256: '));h.appendChild(el('span',it.sha256,'hash'));c.appendChild(h);}
+      const lb=el('button',it.kind==='tool'?'Code laden':'Dateien laden','sec');const holder=el('div');
+      lb.onclick=async function(){lb.disabled=true;try{const full=await api('/requests/'+encodeURIComponent(it.id));holder.textContent='';
+        holder.appendChild(it.kind==='tool'?codeNode(full.content):filesNode(full.files));lb.remove();}catch(e){msg(e.message,true);lb.disabled=false;}};
+      c.appendChild(lb);c.appendChild(holder);
+      c.appendChild(el('div',it.kind==='tool'?'Freigeben installiert das Tool: Der Code wird dabei auf dem Server geladen und ausgef\\u00fchrt.':'Freigeben ver\\u00f6ffentlicht diese Fassung f\\u00fcr die Zielgruppen. Der Skill wird dort automatisch angeboten.','warn small'));}
     const cm=el('textarea');cm.placeholder='Kommentar (optional)';cm.style.minHeight='40px';c.appendChild(cm);
+    let confirmBox=null;
+    if(needsConfirm){const l=el('label');l.style.fontWeight='400';confirmBox=el('input');confirmBox.type='checkbox';l.appendChild(confirmBox);
+      l.appendChild(document.createTextNode(' Ich habe '+(it.kind==='tool'?'den Code':'alle Dateien')+' und alle Hinweise gepr\\u00fcft.'));c.appendChild(l);}
     const ok=el('button','freigeben'),no=el('button','ablehnen','danger');no.style.marginLeft='6px';
-    const act=function(path){return async function(){ok.disabled=no.disabled=true;try{await api('/requests/'+it.id+'/'+path,{method:'POST',body:JSON.stringify({comment:cm.value})});msg(path==='approve'?'Freigegeben.':'Abgelehnt.');loadPending();}catch(e){msg(e.message,true);ok.disabled=no.disabled=false;}};};
+    const act=function(path){return async function(){
+      const body={comment:cm.value};
+      if(path==='approve'){if(confirmBox&&!confirmBox.checked){msg('Bitte die Pr\\u00fcfung best\\u00e4tigen.',true);return;}
+        body.confirm=!!(confirmBox&&confirmBox.checked);const sel=aud?aud.selected():null;if(sel)body.audience=sel;}
+      ok.disabled=no.disabled=true;
+      try{await api('/requests/'+it.id+'/'+path,{method:'POST',body:JSON.stringify(body)});msg(path==='approve'?'Freigegeben.':'Abgelehnt.');loadPending(1);}
+      catch(e){msg(e.message,true);ok.disabled=no.disabled=false;}};};
     ok.onclick=act('approve');no.onclick=act('reject');
     const p=el('p');p.appendChild(ok);p.appendChild(no);c.appendChild(p);box.appendChild(c);
   });
+  if(d.total>d.page*d.per_page){const b=el('button','Weitere laden ('+(d.total-d.page*d.per_page)+')','sec more');b.onclick=function(){loadPending(d.page+1);};box.appendChild(b);}
+}
+function audiencePick(it){
+  // Zielgruppen nur einschr\\u00e4nken (Haken entfernen); erweitern geht nur f\\u00fcr Admins \\u00fcber die API.
+  if(it.kind==='connector'&&it.personal)return null;
+  const list=it.audience||[];
+  const node=el('div',null,'small');node.appendChild(el('div',list.length?'Zielgruppen (Haken entfernen, um einzuschr\\u00e4nken):':'Zielgruppen: keine','muted'));
+  const box=el('div',null,'groups');const boxes=[];
+  list.forEach(function(a){const l=el('label');const i=el('input');i.type='checkbox';i.checked=true;l.appendChild(i);
+    l.appendChild(document.createTextNode(a.name+(a.type==='team'?' (Team)':'')));box.appendChild(l);boxes.push([i,a]);});
+  node.appendChild(box);
+  return {node:node,selected:function(){if(boxes.every(function(x){return x[0].checked;}))return null;
+    return boxes.filter(function(x){return x[0].checked;}).map(function(x){return {type:x[1].type,id:x[1].id};});}};
+}
+async function loadStatus(){
+  document.getElementById('st-health').textContent=P+'/api/health';
+  const box=document.getElementById('st-box');
+  try{const d=await api('/admin/status');box.textContent='';box.className='';
+    const dl=el('dl',null,'kv small');
+    kv(dl,'Status',el('span',d.status,d.status==='ok'?'ok':d.status==='warning'?'warn':'err'));
+    kv(dl,'Version',d.version);kv(dl,'Code (SHA-256)',el('span',d.code_sha256||'\\u2013','hash'));
+    kv(dl,'Guard',d.guard);kv(dl,'Function aktiv',d.function_active?'ja':'nein');
+    kv(dl,'Freigaben in Bearbeitung',String(d.approving));kv(dl,'Ge\\u00e4nderte geteilte Objekte',d.share_drift_action==='revoke'?'Freigabe entziehen':'nur melden');
+    box.appendChild(dl);
+    (d.problems||[]).forEach(function(p){box.appendChild(el('div',HEALTH[p]||p,'err small'));});
+    (d.warnings||[]).forEach(function(p){box.appendChild(el('div',HEALTH[p]||p,'warn small'));});
+    if(d.valves_error)box.appendChild(el('pre',d.valves_error,'code'));
+    box.appendChild(el('h2','Rechte-Policy'));
+    const pol=d.policy;
+    box.appendChild(el('p',pol?('Zuletzt gepr\\u00fcft: '+fmt(pol.checked_at)+' \\u2013 '+pol.violations.length+' Abweichung(en)'):'Noch nicht gepr\\u00fcft.','muted small'));
+    if(pol&&pol.violations.length){const t=el('div');render(t,pol.violations,[['Bereich',function(x){return x.scope;}],['Recht',function(x){return x.permission;}],['Regel',function(x){return x.rule;}]]);box.appendChild(t);}
+    const b=el('button','Rechte jetzt pr\\u00fcfen','sec');b.onclick=async function(){b.disabled=true;try{await api('/admin/policy-check',{method:'POST'});loadStatus();}catch(e){msg(e.message,true);b.disabled=false;}};
+    box.appendChild(b);
+  }catch(e){box.textContent=e.message;box.className='err';}
 }
 async function loadItems(){
   const d=await api('/my-items');items=d.items;const s=document.getElementById('sh-item');s.textContent='';
@@ -1424,6 +2650,95 @@ function showCurrent(){
   document.getElementById('sh-current').textContent=it?('Aktuell freigegeben f\\u00fcr: '+(it.public?'alle':(audText(it.audience)||'niemanden (privat)'))):'';
 }
 document.getElementById('sh-item').addEventListener('change',showCurrent);
+function accessText(a){
+  if(a.public)return 'alle';if(a.admins_only)return 'nur Admins';
+  const p=[];if(a.groups.length)p.push('Gruppen: '+a.groups.join(', '));if(a.other_groups)p.push((a.groups.length?'+ ':'')+a.other_groups+(a.other_groups===1?' weitere Gruppe':' weitere Gruppen'));if(a.persons)p.push(a.persons+(a.persons===1?' Einzelperson':' Einzelpersonen'));
+  return p.join(' \\u00b7 ');
+}
+function kv(dl,k,v){if(v==null||v==='')return;dl.appendChild(el('dt',k));const dd=el('dd');if(v instanceof Node)dd.appendChild(v);else dd.textContent=v;dl.appendChild(dd);}
+async function loadConnectors(){
+  const box=document.getElementById('cn-list');
+  try{const d=await api('/connectors');conns=d.items;
+    if(!d.persistent)msg('Hinweis: ENABLE_PERSISTENT_CONFIG ist aus \\u2013 Zugriffsantr\\u00e4ge k\\u00f6nnen nicht gespeichert werden.',true);
+    renderConnectors();}catch(e){box.textContent=e.message;box.className='err';}
+}
+function renderConnectors(){
+  const box=document.getElementById('cn-list');box.textContent='';box.className='';
+  const q=val('cn-q').toLowerCase(),onlyMine=document.getElementById('cn-mine').checked,onlyModels=document.getElementById('cn-models').checked;
+  const list=conns.filter(function(c){
+    if(onlyMine&&!c.my_access)return false;if(onlyModels&&!c.models.length&&!c.hidden_models)return false;
+    if(!q)return true;
+    return [c.name,c.description,c.key].concat(c.models.map(function(m){return m.name;})).join(' ').toLowerCase().indexOf(q)>=0;});
+  box.appendChild(el('p',list.length+' von '+conns.length+' Konnektoren','muted small'));
+  list.forEach(function(c){box.appendChild(connectorCard(c));});
+}
+function connectorCard(c){
+  const card=el('div',null,'card');const head=el('div');
+  head.appendChild(el('span',CTYPE[c.type]||c.type,'badge'));head.appendChild(el('strong',c.name));
+  if(!c.enabled)head.appendChild(el('span','deaktiviert','chip muted'));
+  else if(c.my_access)head.appendChild(el('span','nutzbar','chip ok'));
+  else if(c.pending)head.appendChild(el('span','Antrag offen','chip warn'));
+  else head.appendChild(el('span','kein Zugriff','chip muted'));
+  card.appendChild(head);
+  if(c.description)card.appendChild(el('div',c.description,'small'));
+  const dl=el('dl',null,'kv small');
+  kv(dl,'Anmeldung',c.auth_label+(c.personal_login?' \\u2013 beim ersten Aufruf meldet man sich selbst beim Dienst an':''));
+  kv(dl,'Zugriff',accessText(c.access));
+  let models=c.models.map(function(m){return m.name+(m.base?' (Basismodell)':'');}).join(', ');
+  if(c.hidden_models)models+=(models?' + ':'')+c.hidden_models+' weitere ohne Ihren Zugriff';
+  kv(dl,'In Modellen',models||'in keinem Modell hinterlegt \\u2013 bei Zugriff im Chat \\u00fcber das Werkzeug-Men\\u00fc zuschaltbar');
+  kv(dl,'Anbindung',c.meta.route_label);kv(dl,'Verantwortlich',c.meta.owner);kv(dl,'Datenklasse',c.meta.data_class);kv(dl,'Hinweise',c.meta.notes);
+  if(c.url!==undefined){kv(dl,'URL (nur Admins)',c.url+(c.path?' \\u00b7 '+c.path:''));kv(dl,'Katalog-Schl\\u00fcssel',c.key);
+    if(c.meta.hidden)kv(dl,'Sichtbarkeit','im Katalog nur f\\u00fcr Personen mit Zugriff sichtbar');}
+  card.appendChild(dl);
+  if(!c.my_access&&c.enabled&&c.models.length)card.appendChild(el('div','In den genannten Modellen wird dieser Konnektor ohne Zugriff stillschweigend \\u00fcbersprungen.','warn small'));
+  if(c.pending)card.appendChild(el('div','Ihr Antrag l\\u00e4uft. Den Stand sehen Sie unter \\u201eMeine Antr\\u00e4ge\\u201c.','muted small'));
+  else if(c.requestable)card.appendChild(requestForm(c));
+  else if(!c.my_access&&c.not_requestable_reason)card.appendChild(el('div',c.not_requestable_reason,'muted small'));
+  if(me.is_admin_reviewer)card.appendChild(metaForm(c));
+  return card;
+}
+function requestForm(c){
+  const groups=me.audiences.filter(function(a){return a.type==='group';});
+  if(c.my_access&&!groups.length)return el('span');
+  const d=el('details',null,'req');d.appendChild(el('summary',c.my_access?'F\\u00fcr eine Gruppe beantragen':'Zugriff beantragen'));
+  const f=el('form');const name='cn-for-'+c.key;
+  const opt=function(value,text,checked){const l=el('label');l.style.fontWeight='400';const i=el('input');i.type='radio';i.name=name;i.value=value;i.checked=checked;l.appendChild(i);l.appendChild(document.createTextNode(' '+text));return l;};
+  const gbox=el('div',null,'groups');
+  groups.forEach(function(g){const l=el('label');const i=el('input');i.type='checkbox';i.value=g.id;l.appendChild(i);l.appendChild(document.createTextNode(g.name));gbox.appendChild(l);});
+  if(!c.my_access)f.appendChild(opt('me','f\\u00fcr mich',true));
+  if(groups.length){f.appendChild(opt('groups','f\\u00fcr Gruppen, in denen ich Mitglied bin',c.my_access));f.appendChild(gbox);}
+  gbox.hidden=!c.my_access;
+  f.addEventListener('change',function(){const r=f.querySelector('input[type=radio]:checked');gbox.hidden=!r||r.value!=='groups';});
+  f.appendChild(el('label','Begr\\u00fcndung'));const j=el('textarea');j.required=true;j.placeholder='Wof\\u00fcr wird der Konnektor ben\\u00f6tigt?';f.appendChild(j);
+  const b=el('button','Antrag stellen');b.type='submit';const p=el('p');p.appendChild(b);f.appendChild(p);
+  f.addEventListener('submit',async function(ev){ev.preventDefault();
+    const r=f.querySelector('input[type=radio]:checked');const forGroups=r&&r.value==='groups';
+    const aud=forGroups?Array.prototype.map.call(gbox.querySelectorAll('input:checked'),function(i){return {type:'group',id:i.value};}):[];
+    if(forGroups&&!aud.length){msg('Bitte mindestens eine Gruppe w\\u00e4hlen.',true);return;}
+    b.disabled=true;
+    try{await api('/requests',{method:'POST',body:JSON.stringify({kind:'connector',connector_key:c.key,justification:j.value,audience:aud})});
+      msg('Antrag eingereicht.');loadConnectors();}catch(e){msg(e.message,true);b.disabled=false;}});
+  d.appendChild(f);return d;
+}
+function metaForm(c){
+  const d=el('details',null,'req');d.appendChild(el('summary','Katalogangaben bearbeiten (Admin)'));
+  const f=el('form');const m=c.meta;
+  const field=function(label,node){f.appendChild(el('label',label));f.appendChild(node);return node;};
+  const route=el('select');[['','\\u2013'],['direct','direkt'],['litellm','\\u00fcber LiteLLM'],['other','sonstige']].forEach(function(o){const x=el('option',o[1]);x.value=o[0];x.selected=(m.route||'')===o[0];route.appendChild(x);});
+  field('Anbindung',route);
+  const inp=function(v){const i=el('input');i.type='text';i.value=v||'';return i;};
+  const owner=field('Verantwortlich',inp(m.owner)),dc=field('Datenklasse',inp(m.data_class));
+  const notes=field('Hinweise f\\u00fcr Nutzende',el('textarea'));notes.value=m.notes||'';
+  const chk=function(text,v){const l=el('label');l.style.fontWeight='400';const i=el('input');i.type='checkbox';i.checked=v;l.appendChild(i);l.appendChild(document.createTextNode(' '+text));f.appendChild(l);return i;};
+  const req=chk('Zugriffsantr\\u00e4ge erlauben',m.requestable!==false),hid=chk('im Katalog verbergen (nur f\\u00fcr Personen mit Zugriff sichtbar)',!!m.hidden);
+  const b=el('button','Speichern');b.type='submit';const p=el('p');p.appendChild(b);f.appendChild(p);
+  f.addEventListener('submit',async function(ev){ev.preventDefault();b.disabled=true;
+    try{await api('/connectors/meta',{method:'PUT',body:JSON.stringify({key:c.key,route:route.value,owner:owner.value,data_class:dc.value,notes:notes.value,requestable:req.checked,hidden:hid.checked})});
+      msg('Katalogangaben gespeichert.');loadConnectors();}catch(e){msg(e.message,true);b.disabled=false;}});
+  d.appendChild(f);return d;
+}
+['cn-q','cn-mine','cn-models'].forEach(function(id){document.getElementById(id).addEventListener('input',renderConnectors);document.getElementById(id).addEventListener('change',renderConnectors);});
 async function submit(body,form){try{await api('/requests',{method:'POST',body:JSON.stringify(body)});form.reset();msg('Antrag eingereicht.');return true;}catch(e){msg(e.message,true);return false;}}
 document.getElementById('f-knowledge').addEventListener('submit',function(ev){ev.preventDefault();
   submit({kind:'knowledge',name:val('kb-name'),description:val('kb-desc'),justification:val('kb-just'),audience:picked('knowledge')},ev.target);});
@@ -1448,7 +2763,7 @@ function val(id){return document.getElementById(id).value;}
   if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
-    show(location.hash==='#review'&&reviewer()?'review':first);
+    show(location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':first);
   }catch(e){msg(e.message,true);}
 })();
 })();

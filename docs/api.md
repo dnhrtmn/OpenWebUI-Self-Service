@@ -1,6 +1,6 @@
 # API
 
-Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizierung wie bei Open WebUI (Sitzung bzw. `Authorization: Bearer <token>`). Alle `POST`-Aufrufe verlangen zwingend den Bearer-Header. Ist die Function deaktiviert, antworten alle API-Pfade mit `404`.
+Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizierung wie bei Open WebUI (Sitzung bzw. `Authorization: Bearer <token>`). Alle `POST`-Aufrufe verlangen zwingend den Bearer-Header. Ist die Function deaktiviert oder `portal_enabled` aus, antworten alle API-Pfade außer `/api/health` mit `404`. Der Guard bleibt aktiv.
 
 ## Übersicht
 
@@ -10,14 +10,20 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
 | GET | `/kb-antrag` | alle | Weiterleitung aufs Portal (nur wenn `route_prefix` abweicht) |
 | GET | `/self-service/api/me` | angemeldete Nutzer:innen | Rollen, wählbare Zielgruppen, aktive Antragsarten, Limits |
 | GET | `/self-service/api/my-items` | angemeldete Nutzer:innen | eigene Workspace-Modelle und Skills mit aktueller Freigabe und Kennzeichen `shareable` |
-| GET | `/self-service/api/requests?scope=mine` | angemeldete Nutzer:innen | eigene Anträge (ohne Tool-Code und Skill-Dateien) |
-| GET | `/self-service/api/requests?scope=pending` | Approver, Admins | offene und fehlgeschlagene Anträge der Arten, die die Person entscheiden darf (mit Tool-Code und Skill-Dateien) |
+| GET | `/self-service/api/health` | alle, ohne Anmeldung | Zustand für Readiness und Monitoring, siehe [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness) |
+| GET | `/self-service/api/admin/status` | Admins | Health plus Valve-Fehler, Policy-Abweichungen, Anzahl `approving` |
+| POST | `/self-service/api/admin/policy-check` | Admins | Compliance-Check der Rechte sofort ausführen |
+| GET | `/self-service/api/requests?scope=mine&page=1&per_page=20` | angemeldete Nutzer:innen | eigene Anträge, seitenweise, ohne Inhalte |
+| GET | `/self-service/api/requests?scope=pending&page=1&per_page=20` | Approver, Admins | offene und fehlgeschlagene Anträge der Arten, die die Person entscheiden darf, seitenweise, ohne Inhalte |
+| GET | `/self-service/api/requests/{id}` | Antragsteller:in, Prüfende | ein Antrag mit Tool-Code bzw. Skill-Dateien |
 | POST | `/self-service/api/tools/analyze` | angemeldete Nutzer:innen | Tool-Code prüfen, ohne ihn auszuführen |
 | POST | `/self-service/api/skills/analyze` | angemeldete Nutzer:innen | Skill prüfen (eigener Skill oder `SKILL.md`), ohne ihn auszuführen |
-| POST | `/self-service/api/requests` | angemeldete Nutzer:innen | Antrag stellen (`kind`: `knowledge`, `share`, `tool`, `skill`) |
-| POST | `/self-service/api/requests/{id}/approve` | Approver (Wissensdatenbank, Freigabe), Admins (Tool, Skill) | freigeben und ausführen |
+| GET | `/self-service/api/connectors` | angemeldete Nutzer:innen | Konnektor-Katalog mit Status je Person (ohne Zugangsdaten) |
+| PUT | `/self-service/api/connectors/meta` | Admins | Katalogangaben eines Konnektors speichern |
+| POST | `/self-service/api/requests` | angemeldete Nutzer:innen | Antrag stellen (`kind`: `knowledge`, `share`, `tool`, `skill`, `connector`) |
+| POST | `/self-service/api/requests/{id}/approve` | Approver (Wissensdatenbank, Freigabe), Admins (Tool, Skill), Konnektor je nach `connector_reviewers` | freigeben und ausführen |
 | POST | `/self-service/api/requests/{id}/reject` | wie `approve` | ablehnen |
-| POST | `/self-service/api/requests/{id}/withdraw` | Antragsteller:in | offenen Antrag zurückziehen |
+| POST | `/self-service/api/requests/{id}/withdraw` | Antragsteller:in | offenen oder fehlgeschlagenen Antrag zurückziehen |
 | POST | `/api/v1/knowledge/create` | alle | Guard vor dem nativen Endpunkt, siehe [architektur.md](architektur.md#guard) |
 
 ## `GET /self-service/api/me`
@@ -102,6 +108,48 @@ Nur eigene Objekte (Owner) und nur Typen aus `share_types` (sonst `403`, bei Ski
 - `source_skill_id`: nur eigene Skills, übernimmt alle Dateien (Stand zum Zeitpunkt der Einreichung). Ohne Quelle ist `content` Pflicht.
 - Gesamtgröße höchstens `skill_max_kb`. `SKILL.md` muss vorhanden und nicht leer sein.
 
+**Konnektor-Zugriff:**
+
+```json
+{"kind": "connector", "connector_key": "mcp:crm", "justification": "Angebote im Chat", "audience": []}
+```
+
+- `connector_key`: Katalog-Schlüssel aus `GET /api/connectors`.
+- `audience` leer = Zugriff nur für die antragstellende Person. Sonst nur `group`, und nur Gruppen, in denen die Person Mitglied ist (Teams: `400`).
+- `409`, wenn die Person schon Zugriff hat (ohne Gruppen) oder schon ein eigener Antrag für den Konnektor offen ist. `403`, wenn Anträge für den Konnektor abgeschaltet sind. `404` für unbekannte, deaktivierte oder verborgene Konnektoren.
+
+## `GET /self-service/api/connectors`
+
+```json
+{"persistent": true, "items": [{
+  "key": "mcp:crm", "tool_id": "server:mcp:crm", "name": "CRM", "description": "…",
+  "type": "mcp", "auth_type": "bearer", "auth_label": "API-Key (gemeinsam)", "personal_login": false,
+  "enabled": true,
+  "access": {"public": false, "groups": ["Vertrieb"], "persons": 2, "admins_only": false},
+  "my_access": true, "pending": false,
+  "models": [{"id": "vertriebsassistent", "name": "Vertriebsassistent", "base": false}], "hidden_models": 1,
+  "meta": {"route": "direct", "route_label": "direkt", "owner": "Team CRM", "data_class": "intern",
+           "notes": "", "requestable": true, "hidden": false},
+  "requestable": true, "not_requestable_reason": null,
+  "url": "nur für Admins", "path": "nur für Admins", "has_function_filter": "nur für Admins"
+}]}
+```
+
+- Quelle: `tool_server.connections` und `meta.toolIds` der Modelle. `key`, `headers` und OAuth-Daten der Verbindung werden nie ausgegeben.
+- `models` enthält nur Modelle, die die Person sehen darf. Die übrigen zählt `hidden_models`.
+- Nicht-Admins sehen keine deaktivierten Konnektoren und verborgene nur mit Zugriff.
+- `persistent: false` heißt: `ENABLE_PERSISTENT_CONFIG` ist aus, Anträge sind gesperrt.
+- `403`, wenn `enable_connector` aus ist.
+
+## `PUT /self-service/api/connectors/meta`
+
+```json
+{"key": "mcp:crm", "route": "litellm", "owner": "Team CRM", "data_class": "intern",
+ "notes": "Nur Lesezugriff", "requestable": true, "hidden": false}
+```
+
+`route`: `direct`, `litellm`, `other` oder leer. Ersetzt alle Angaben des Konnektors. `404` für unbekannte Schlüssel.
+
 ## `POST /self-service/api/tools/analyze`
 
 ```json
@@ -150,23 +198,36 @@ oder `{"content": "<SKILL.md>"}`. Antwort:
   "requester": {"id": "…", "name": "…", "email": "…"},
   "decided_by": null, "decision_comment": null, "knowledge_id": null,
   "created_at": 1765440000, "decided_at": null,
-  "analysis": {"ok": true, "…": "…"},
-  "content": "Tool: nur bei scope=pending",
-  "files": "Skill: nur bei scope=pending, [{path, content, encoding?}]",
-  "source_skill_id": "Skill: Quelle oder null"
-}]}
+  "analysis": {"ok": true, "flag_count": 3, "high_count": 1, "truncated": false, "…": "…"},
+  "sha256": "Tool/Skill: Hash des eingereichten Inhalts",
+  "source_skill_id": "Skill: Quelle oder null",
+  "drift": "Freigabe: {at, hash, action} nach Änderung des Objekts, sonst null",
+  "missing": "Konnektor: {at, grants}, wenn der Grant extern entfernt wurde",
+  "personal": "Konnektor: true = Zugriff nur für die antragstellende Person",
+  "connector_type": "Konnektor: mcp oder openapi"
+}], "total": 57, "page": 1, "per_page": 20}
 ```
 
-Maximal 200 Einträge, neueste zuerst.
+Neueste zuerst, `per_page` höchstens 100. Listen enthalten nie Tool-Code oder Skill-Dateien. Status ab 0.7 zusätzlich `revoked` (Freigabe entzogen).
+
+## `GET /self-service/api/requests/{id}`
+
+Ein Antrag wie oben, dazu `content` (Tool) bzw. `files` (Skill, `[{path, content, encoding?}]`). Nur für die antragstellende Person und für Personen, die die Antragsart entscheiden dürfen, sonst `404`.
+
+## `GET /self-service/api/health`
+
+Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`.
 
 ## `POST /self-service/api/requests/{id}/approve`
 
 ```json
-{"comment": "geprüft", "audience": [{"type": "group", "id": "…"}]}
+{"comment": "geprüft", "audience": [{"type": "group", "id": "…"}], "confirm": true}
 ```
 
-- `audience` ist optional. Fehlt es, gelten die beantragten Zielgruppen. Ist es gesetzt, ersetzt es sie; unbekannte Gruppen/Teams werden verworfen.
-- Wirkung je Art: Wissensdatenbank anlegen, Lesezugriffe ergänzen, Tool bzw. Skill über den nativen Handler anlegen (Owner = freigebende Admin-Person).
+- `audience` ist optional. Fehlt es, gelten die beantragten Zielgruppen; existiert eine davon nicht mehr, kommt `409`. Ist es gesetzt, ersetzt es sie. Approver dürfen nur streichen (`403` bei Erweiterung), Admins auch ergänzen.
+- `confirm` ist bei Tools und Skills Pflicht (`400` ohne).
+- Vor dem Statuswechsel prüft die Function erneut: Antragsart aktiv, `share_types`, antragstellende Person existiert und ist nicht gesperrt, Mitgliedschaft in den beantragten Zielgruppen, Konnektor beantragbar, Inhalt unverändert (SHA-256), Skill-Regeln. Abweichung = `403` oder `409`, der Antrag bleibt offen.
+- Wirkung je Art: Wissensdatenbank anlegen, Lesezugriffe ergänzen, Tool bzw. Skill über den nativen Handler anlegen (Owner = freigebende Admin-Person), beim Konnektor Lese-Grants in `tool_server.connections` ergänzen.
 - Antwort: `{"ok": true, "knowledge_id": "…" | null, "target_id": "…" | null}`
 
 ## `POST /self-service/api/requests/{id}/reject`
@@ -181,10 +242,11 @@ Maximal 200 Einträge, neueste zuerst.
 |---|---|
 | 400 | Pflichtfeld fehlt, ungültige Tool- oder Skill-ID, Code bzw. Skill nicht einreichbar, Anlage bei der Freigabe fehlgeschlagen (Antrag dann `failed`) |
 | 401 | nicht angemeldet oder Rolle nicht freigeschaltet |
-| 403 | keine Berechtigung für diese Antragsart, Bearer-Header fehlt, Vier-Augen-Prinzip, Antragsart deaktiviert, Guard hat den nativen Aufruf abgefangen |
-| 404 | Antrag nicht gefunden, fremdes Modell/Skill (auch als Skill-Quelle) oder Function deaktiviert |
-| 409 | Antrag nicht mehr offen, Tool- oder Skill-ID vergeben oder schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
-| 413 | Tool-Code größer als `tool_max_kb` bzw. Skill größer als `skill_max_kb` |
+| 403 | keine Berechtigung für diese Antragsart, Bearer-Header fehlt, Vier-Augen-Prinzip, Antragsart oder Freigabetyp deaktiviert (auch bei der Freigabe), Approver erweitert Zielgruppen, Guard hat den nativen Aufruf abgefangen |
+| 404 | Antrag nicht gefunden, fremdes Modell/Skill (auch als Skill-Quelle), Function deaktiviert oder `portal_enabled` aus |
+| 409 | Prüfung zum Freigabezeitpunkt: Person gesperrt, nicht mehr Mitglied einer Zielgruppe, Zielgruppe gelöscht, Inhalt verändert, Skill verletzt die Regeln (Antrag bleibt offen); Konnektor bei der Freigabe nicht mehr vorhanden oder Config nicht persistent (Antrag dann `failed`), schon Zugriff, eigener Konnektor-Antrag offen, Antrag nicht mehr offen, Tool- oder Skill-ID vergeben oder schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
+| 413 | Tool-Code größer als `tool_max_kb`, Skill größer als `skill_max_kb` oder mit mehr als `skill_max_files` Dateien |
 | 422 | ungültige Eingabe, z. B. unbekannter Zielgruppen-Typ |
-| 429 | zu viele offene Anträge |
+| 429 | zu viele offene Anträge (inklusive fehlgeschlagener) oder Rate-Limit `rate_limit_per_minute` |
 | 500 | unerwarteter Fehler bei der Freigabe, Antrag steht auf `failed` und kann erneut freigegeben werden |
+| 503 | Guard kann Valves oder Gruppen nicht lesen (nur Nicht-Admins), Prüfung dauert länger als 10 Sekunden, Health mit `problems` |

@@ -7,11 +7,17 @@
 | Start (`system.startup.completed`) | Feuert auf jeder Replica, jede hängt Portal, API und Guard ein, legt bei Bedarf die Tabelle an und ergänzt fehlende Spalten |
 | Function aktivieren, Code oder Valves speichern | Event kommt nur auf der Replica an, die den Klick verarbeitet. Diese hängt sofort neu ein, die anderen spätestens beim nächsten Event, das sie verarbeiten. Für sofortige Wirkung: Rolling Restart. |
 | Valves ändern | Jede Replica liest die Valves bei Bedarf aus der Datenbank (Cache 15 s), wirkt also überall innerhalb von 15 s. Ausnahme: `route_prefix` (Neustart). |
-| Function deaktivieren | Jede Replica prüft den Aktiv-Status aus der Datenbank (Cache 15 s): API antwortet `404`, Guard lässt durch. Die Routen selbst verschwinden erst beim Neustart. |
+| Function deaktivieren | Jede Replica prüft den Aktiv-Status aus der Datenbank (Cache 15 s): API antwortet `404`, der Guard blockiert weiter (fail-closed, ab 0.7). Die Routen selbst verschwinden erst beim Neustart. |
 | Gleichzeitige Freigabe | Atomarer Statuswechsel in der Datenbank, genau ein Aufruf gewinnt, die anderen erhalten `409` |
 | Tool-Freigabe | Der native Handler legt das Tool an und lädt das Modul auf der Replica, die die Freigabe verarbeitet. Die anderen Replicas laden es wie jedes Tool beim ersten Gebrauch aus der Datenbank. |
+| Konnektor-Freigabe | Schreibt `tool_server.connections` in der Datenbank. Open WebUI liest die Liste bei jeder Zugriffsprüfung neu, die Freigabe wirkt sofort auf allen Replicas. |
+| Gleichzeitige Anträge | Limit und Eindeutigkeit prüft eine Transaktion mit `pg_advisory_xact_lock` je Person, partielle Unique-Indizes fangen den Rest ab (ab 0.7) |
+| Hintergrund-Task | Läuft auf jeder Replica: alle 10 Minuten Abgleich hängender Freigaben, stündlich Drift-Erkennung, Konnektor-Abgleich, Compliance-Check. Meldungen gehen trotzdem nur einmal raus (Tabelle `selfservice_state`). |
+| Rate-Limit | Mit Redis (`app.state.redis` von Open WebUI) über alle Replicas, sonst je Replica |
 
-Redis ist für die Function nicht nötig.
+Redis ist für die Function nicht nötig, wird für das Rate-Limit aber genutzt, wenn Open WebUI es verwendet.
+
+Health-Endpunkt, Readiness und Podman-Healthcheck: siehe [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness).
 
 ## Updates der Function
 
@@ -27,15 +33,28 @@ Redis ist für die Function nicht nötig.
 - Starten mehrere Replicas gleichzeitig, kann eine `ALTER TABLE` scheitern, weil eine andere Replica schneller war. Die Function loggt das und läuft weiter.
 - Logger und Audit-Komponente heißen jetzt `workspace_self_service` statt `kb_self_service`. Log-Auswertungen entsprechend anpassen.
 
+### Update auf 0.6.0
+
+- Beim ersten Start legt die Function die Tabelle `selfservice_connector_meta` an. Bestehende Anträge bleiben unverändert.
+- Neue Valves `enable_connector` (an) und `connector_reviewers` (`admins`). Wer den Katalog erst später freigeben will, schaltet `enable_connector` vor dem Update aus.
+
+### Update auf 0.7.0
+
+- Beim ersten Start legt die Function die Tabelle `selfservice_state` und zwei partielle Unique-Indizes an. Gibt es schon doppelte offene Anträge (gleiche Tool- oder Skill-ID, gleiches Freigabe-Ziel), scheitert der Index: Log-Warnung `Index … nicht angelegt`, Health-Warnung `unique_indexes_missing`. Duplikate ablehnen oder zurückziehen, dann neu starten.
+- Neue Valves mit sicheren Standardwerten, darunter `share_drift_action = revoke`. Bestehende Modellfreigaben bekommen ihren Fingerabdruck beim ersten Abgleich, spätestens nach einer Stunde.
+- Tool- und Skill-Freigaben brauchen jetzt die Bestätigung „Inhalt und Hinweise geprüft“. Skills mit Binärdateien oder anderen Endungen als `skill_allowed_extensions` lassen sich nicht mehr einreichen und nicht mehr freigeben.
+- `author_group_ids` setzen, sonst meldet der Compliance-Check jede Gruppe mit `workspace.models` oder `workspace.skills`.
+- Healthcheck nach [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness) einrichten.
+
 ## Upgrades von Open WebUI
 
 Der Guard überdeckt eine Core-Route, und die Function nutzt interne Schnittstellen. Vor jedem Upgrade die [Upgrade-Checkliste](kompatibilitaet.md#upgrade-checkliste) abarbeiten. Nach dem Start der neuen Version im Log nach dieser Warnung suchen:
 
 ```
-self-service: Core-Handler create_new_knowledge nicht gefunden – Upgrade prüfen!
+self-service: Core-Handler create_new_knowledge nicht gefunden – Guard womöglich wirkungslos, Upgrade prüfen!
 ```
 
-Taucht sie auf, ist der Guard wirkungslos oder der Pfad hat sich geändert. Dann `guard_native_create` prüfen und die Function anpassen.
+Taucht sie auf, ist der Guard wirkungslos oder der Pfad hat sich geändert. Der Health-Endpunkt antwortet dann mit `503` und `guard: degraded`. Die Function anpassen, bevor die Replica wieder Traffic bekommt.
 
 ## Audit-Log
 
@@ -54,7 +73,15 @@ AUDIT {"component": "workspace_self_service", "action": "approved", "kind": "too
 | `approved` | Freigabe erfolgreich (Wissensdatenbank angelegt, Freigabe gesetzt, Tool installiert bzw. Skill veröffentlicht) |
 | `rejected` | Ablehnung |
 | `withdrawn` | Antragsteller:in hat zurückgezogen |
-| `failed` | Ausführung der Freigabe fehlgeschlagen |
+| `failed` | Ausführung der Freigabe fehlgeschlagen (mit `detail`) |
+| `connector_meta` | Admin hat Katalogangaben gespeichert |
+| `connector_write` | vor dem Schreiben einer Konnektor-Freigabe: `grants_before`, `grants_added`, `list_sha256_before`, `list_sha256_after` |
+| `reconciled_approved`, `reconciled_failed` | Abgleich einer unterbrochenen Freigabe |
+| `revoked_drift` | Freigabe nach Änderung des Objekts entzogen (`revoked` = entzogene Grants) |
+| `drift_notified` | Änderung gemeldet (`share_drift_action = notify`) |
+| `revoked_externally` | Konnektor-Grant nicht mehr in den Verbindungen (`missing`) |
+
+Ab 0.7 enthält jede Zeile `sha256` (Tool-Code bzw. Skill-Dateien, sonst `null`). Bei `approved` mit geänderter Zielgruppe steht die beantragte Fassung in `audience_requested`.
 
 Auswerten z. B. mit:
 
@@ -123,14 +150,29 @@ Bei gesetztem `DATABASE_SCHEMA` den Tabellennamen entsprechend qualifizieren.
 | Tool-Freigabe endet mit „Anlage fehlgeschlagen: …“ | Modul lädt nicht (Importfehler, fehlende Pakete, pip offline) | Ursache in der Meldung und im Log, Paket bereitstellen, erneut freigeben oder ablehnen |
 | Skill-Freigabe endet mit „Anlage fehlgeschlagen: …“ | ID oder Name inzwischen vergeben, ungültige Datei | Antrag ablehnen und mit anderer ID/anderem Namen neu einreichen lassen |
 | Freigabe endet mit `409` „existiert nicht mehr“ / „nicht mehr Owner“ | Modell/Skill gelöscht oder Owner gewechselt | Antrag ablehnen, ggf. neu stellen lassen |
-| `429 Zu viele offene Anträge` | Limit erreicht (alle Arten zusammen) | Entscheidung abwarten oder `max_open_requests_per_user` erhöhen |
+| `429 Zu viele offene Anträge` | Limit erreicht (alle Arten zusammen, inklusive fehlgeschlagener) | Entscheidung abwarten oder `max_open_requests_per_user` erhöhen |
 | Antrag steht auf „Fehler“ | Ausführung der Freigabe gescheitert | Log prüfen, danach erneut freigeben |
 | Antragsteller:in kann die freigegebene Wissensdatenbank nicht öffnen | nicht in KB-Pflege oder Gruppe ohne `workspace.knowledge` | `maintainer_group_id` und Gruppenrechte prüfen |
+| Konnektor-Freigabe ist nach kurzer Zeit wieder weg | Admin hat zeitgleich in den Einstellungen die Verbindungen gespeichert (ältere Ansicht überschreibt die Liste) | Antrag erneut stellen und freigeben. Der Audit-Log zeigt die erste Freigabe. |
+| Konnektor steht auf „nutzbar“, im Chat passiert nichts | Eigene OAuth-Anmeldung beim Dienst fehlt, oder der Tool-Server ist nicht erreichbar | Im Chat beim Konnektor anmelden, Log auf `Access denied`/Verbindungsfehler prüfen |
+| Konnektor fehlt im Katalog | deaktiviert, verborgen oder Valve `enable_connector` aus | Admin-Ansicht im Portal prüfen |
+| Nicht-Admins erhalten `503` beim Anlegen einer Wissensdatenbank | Guard kann Valves oder Gruppen nicht lesen (Datenbank) | Log auf `Guard ohne Entscheidungsgrundlage` prüfen |
+| Health meldet `valves_invalid` | gespeicherte Valves passen nicht zum Schema (z. B. Text statt Zahl) | Valves korrigieren; bis dahin gelten Standardwerte, Guard im Modus `block` |
+| Freigabe endet mit `400` „Bitte bestätigen …“ | Tool- und Skill-Freigaben brauchen die Bestätigung | Haken in der Prüfkarte setzen |
+| Freigabe endet mit `409` „nicht mehr Mitglied in …“ | Antragsteller:in hat die Gruppe verlassen | Zielgruppe in der Prüfkarte abwählen oder ablehnen |
+| Freigabe endet mit `403` „nur einschränken“ | Approver hat eine Zielgruppe ergänzt | nur Admins dürfen erweitern |
+| Freigabe endet mit `409` „Inhalt wurde … verändert“ | Antragsdaten in der Datenbank wurden geändert | ablehnen, Vorfall prüfen |
+| Modellfreigabe steht auf „entzogen“ | Owner hat das Modell nach der Freigabe geändert (`share_drift_action = revoke`) | neuen Freigabe-Antrag stellen |
+| Konnektor-Zugriff steht auf „entzogen“ | Grant in den Verbindungen entfernt oder überschrieben | absichtlich: nichts tun; versehentlich: neu beantragen |
+| Portalseite bleibt leer, Konsole meldet CSP-Verstoß | Open WebUI setzt per `CONTENT_SECURITY_POLICY` eine eigene CSP, die Inline-Skripte verbietet | CSP für das Portal lockern oder Variable entfernen |
+| `429 Zu viele Aufrufe` | Rate-Limit `rate_limit_per_minute` erreicht | eine Minute warten oder Valve erhöhen |
 | Owner kann die Zielgruppe nicht ändern | gewollt: ohne Sharing-Recht nur vollständiges Entfernen möglich | neuen Antrag stellen oder Admin ändert die Freigabe |
 
 ## Rückbau
 
-1. Function deaktivieren. Die API antwortet ab sofort `404`, der Guard lässt durch (natives Verhalten).
-2. Function löschen und alle Replicas neu starten, damit die Routen verschwinden.
-3. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`.
-4. Angelegte Wissensdatenbanken, gesetzte Freigaben, installierte Tools und veröffentlichte Skills bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.
+1. `guard_native_create` ausschalten und speichern, 15 Sekunden warten. Ab jetzt gilt das native Verhalten beim Anlegen von Wissensdatenbanken. Ohne diesen Schritt blockiert der Guard bis zum Neustart weiter (fail-closed).
+2. Function deaktivieren. Die API antwortet ab sofort `404`.
+3. Healthcheck auf `/self-service/api/health` aus Load Balancer und Quadlet entfernen.
+4. Function löschen und alle Replicas neu starten, damit die Routen verschwinden.
+5. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`, `DROP TABLE selfservice_connector_meta;` und `DROP TABLE selfservice_state;`.
+6. Angelegte Wissensdatenbanken, gesetzte Freigaben, installierte Tools, veröffentlichte Skills und Konnektor-Zugriffe bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.

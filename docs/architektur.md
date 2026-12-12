@@ -2,7 +2,7 @@
 
 ## Ausgangslage
 
-Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene Modelle teilen sowie Tools und Skills einreichen können. Wirksam wird ein Antrag erst nach einer Prüfung. Rahmenbedingungen:
+Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene Modelle teilen, Tools und Skills einreichen sowie Zugriff auf Konnektoren beantragen können. Wirksam wird ein Antrag erst nach einer Prüfung. Rahmenbedingungen:
 
 - nur Open WebUI, keine externen Dienste (kein n8n, keine Mail-Gateways)
 - air-gapped Betrieb, keine Ressourcen aus dem Internet
@@ -11,13 +11,13 @@ Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene M
 
 ## Antragsarten im Überblick
 
-| | Wissensdatenbank | Freigabe Modell | Tool | Skill |
-|---|---|---|---|---|
-| Was wird genehmigt | das Anlegen | das Teilen mit Gruppen/Teams | Code und Installation | Inhalt und Veröffentlichung |
-| Natives Recht für Nutzer:innen | `workspace.knowledge` über Pflege-Gruppe, Anlegen per Guard gesperrt | `workspace.models` nur für Autorengruppe, `sharing.models` aus | `workspace.tools` aus | `workspace.skills` nur für Autorengruppe, `sharing.skills` aus |
-| Prüfende | Approver-Gruppe | Approver-Gruppe | nur Admins | nur Admins |
-| Owner nach Freigabe | Antragsteller:in | unverändert (Antragsteller:in) | freigebende Admin-Person | freigebende Admin-Person (veröffentlichte Fassung) |
-| Eingriff in Core-Routen | Guard auf `POST /api/v1/knowledge/create` | keiner | keiner | keiner |
+| | Wissensdatenbank | Freigabe Modell | Tool | Skill | Konnektor-Zugriff |
+|---|---|---|---|---|---|
+| Was wird genehmigt | das Anlegen | das Teilen mit Gruppen/Teams | Code und Installation | Inhalt und Veröffentlichung | Lesezugriff auf eine bestehende Verbindung |
+| Natives Recht für Nutzer:innen | `workspace.knowledge` über Pflege-Gruppe, Anlegen per Guard gesperrt | `workspace.models` nur für Autorengruppe, `sharing.models` aus | `workspace.tools` aus | `workspace.skills` nur für Autorengruppe, `sharing.skills` aus | keins (Verbindungen pflegen nur Admins) |
+| Prüfende | Approver-Gruppe | Approver-Gruppe | nur Admins | nur Admins | Admins (Valve `connector_reviewers`) |
+| Owner nach Freigabe | Antragsteller:in | unverändert (Antragsteller:in) | freigebende Admin-Person | freigebende Admin-Person (veröffentlichte Fassung) | – |
+| Eingriff in Core-Routen | Guard auf `POST /api/v1/knowledge/create` | keiner | keiner | keiner | keiner, schreibt `tool_server.connections` |
 
 Functions sind bewusst keine Antragsart: Sie lassen sich nur von Admins anlegen und wirken für alle Nutzer:innen. Für Code ist ein Pull Request im Plugin-Repository der bessere Freigabeschritt.
 
@@ -100,6 +100,30 @@ Tools sind Python-Code, der im Open-WebUI-Prozess läuft:
 - Nur Admins prüfen und geben frei. Die Freigabe ruft den nativen Handler `create_new_tools` auf, wie es auch das Chat-Built-in tut. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff.
 - Änderungen an einem installierten Tool sind im Entwurf nicht als Antrag vorgesehen. Sie laufen über Admins oder eine neue Einreichung unter neuer ID.
 
+## Konnektoren: Katalog und Zugriffsanträge
+
+**Problem.** Tool-Server (MCP und OpenAPI) stehen in Open WebUI als Liste in der Config `tool_server.connections`. Jede Verbindung trägt ihre Zugriffsrechte unter `config.access_grants`. Leer heißt: nur Admins. Ob ein Konnektor in einem Modell steckt, steht in `meta.toolIds` des Modells (`server:mcp:<id>` bzw. `server:<id oder Position>`). Fehlt einer Person der Zugriff, überspringt Open WebUI den Konnektor im Chat und schreibt nur eine Warnung ins Log. Für Nutzer:innen ist das nicht nachvollziehbar.
+
+**Katalog.** Die Function liest `tool_server.connections` und die Modelle und zeigt je Verbindung:
+
+- Typ (MCP/OpenAPI), Name, Beschreibung, Anmeldeart in Klartext (gemeinsamer API-Key, Open-WebUI-Sitzung, Open-WebUI-OAuth, eigene OAuth-2.1-Anmeldung, keine)
+- Zugriff: alle, Gruppennamen, Anzahl Einzelpersonen oder nur Admins
+- eigener Status: nutzbar, Antrag offen, kein Zugriff. Die Prüfung nutzt Open WebUIs eigene `has_connection_access`.
+- Modelle, in denen der Konnektor hinterlegt ist. Namen nur für Modelle, die die Person sehen darf, der Rest als Anzahl. Hinweis, wenn ein sichtbares Modell den Konnektor nutzt, die Person aber keinen Zugriff hat.
+- Katalogangaben der Admins aus der eigenen Tabelle `selfservice_connector_meta`: Anbindung (direkt, über LiteLLM, sonstige), Verantwortlich, Datenklasse, Hinweise, Anträge erlaubt, im Katalog verbergen
+
+Nie ausgegeben werden `key`, `headers` und OAuth-Daten. Die URL sehen nur Admins. Deaktivierte Verbindungen sehen nur Admins, verborgene nur Personen mit Zugriff.
+
+LiteLLM ist bewusst nicht angebunden. Ob ein Konnektor über LiteLLM läuft, tragen Admins als Katalogangabe ein.
+
+**Antrag und Freigabe.** Beantragt wird Lesezugriff für sich selbst oder für Gruppen, in denen die Person Mitglied ist. Teams gehen nicht, weil Open WebUI bei Verbindungen nur Personen und Gruppen prüft. Bei der Freigabe liest die Function `tool_server.connections` unmittelbar vorher neu, sucht die Verbindung über den Katalog-Schlüssel und ergänzt nur deren `access_grants`. Alle anderen Felder und Verbindungen bleiben unverändert, auch `key` und `headers`. Ein Altformat `access_control` wird dabei wie in Open WebUI selbst nach `access_grants` überführt. Anschließend publiziert die Function `config.tool_servers.updated`.
+
+**Wirkung.** Open WebUI prüft den Zugriff bei jedem Aufruf direkt aus der Config in der Datenbank. Die Freigabe wirkt deshalb sofort auf allen Replicas, ohne Neustart und ohne Cache-Refresh. Voraussetzung ist `ENABLE_PERSISTENT_CONFIG=True` (Standard). Ist es aus, sind Anträge gesperrt.
+
+**Katalog-Schlüssel.** `<typ>:<info.id>`, z. B. `mcp:crm`. Verbindungen ohne ID bekommen `<typ>:url-<Hash aus URL und Pfad>`, damit der Schlüssel beim Umsortieren stabil bleibt und die URL nicht preisgibt. Empfehlung: jeder Verbindung eine ID geben. Open WebUI selbst adressiert OpenAPI-Verbindungen ohne ID über die Listenposition, Modelle verlieren beim Umsortieren also ihre Zuordnung.
+
+**Restrisiko.** Open WebUI speichert die Verbindungsliste als Ganzes. Speichert eine Admin-Person in den Einstellungen im selben Moment eine ältere Ansicht der Liste, überschreibt sie die Freigabe. Das Fenster ist klein, weil die Function direkt vor dem Schreiben neu liest. Abhilfe ist erneutes Freigeben, der Audit-Log zeigt die Freigabe.
+
 ## Komponenten
 
 ```mermaid
@@ -115,11 +139,13 @@ flowchart LR
     end
     G -->|Admin / Approver| CORE[nativer Handler<br/>create_new_knowledge]
     API -->|Wissensdatenbank| KB[Knowledges.insert_new_knowledge]
-    API -->|Freigabe| AGR[AccessGrants.set_access_grants]
+    API -->|Freigabe| AGR[AccessGrants.grant_access<br/>je Grant]
     API -->|Tool| TL[create_new_tools<br/>Owner = Admin]
     API -->|Skill| SK[create_new_skill<br/>Owner = Admin]
     API --> IN[Inbox<br/>system.announcement]
     API --> LOG[Audit-Log stdout]
+    BG[Hintergrund-Task je Replica<br/>Abgleich, Drift, Policy] --> T
+    API --> H[/self-service/api/health/]
 ```
 
 ## Ablauf (am Beispiel Tool)
@@ -157,11 +183,17 @@ stateDiagram-v2
     pending --> withdrawn: Zurückziehen
     approving --> approved: erfolgreich
     approving --> failed: fehlgeschlagen
+    approving --> approved: Abgleich, Ergebnis vorhanden
+    approving --> failed: Abgleich, kein Ergebnis
     failed --> approving: erneute Freigabe
     failed --> rejected: Ablehnung
+    failed --> withdrawn: Zurückziehen
+    approved --> revoked: Objekt geändert / Grant extern entfernt
 ```
 
 Jeder Übergang ist ein `UPDATE … WHERE status IN (…) RETURNING`. Nur ein Aufruf gewinnt. Ein zweiter Klick auf „freigeben“, auch auf einer anderen Replica, erhält `409`. Ein Fehler bei der Freigabe (z. B. Tool lädt nicht, Owner hat gewechselt) setzt den Antrag auf `failed`, die Ursache steht in der Antwort und im Log.
+
+Ab 0.7: Steht ein Antrag länger als 10 Minuten auf `approving` (z. B. Neustart mitten in der Freigabe), prüft der Abgleich, ob das Ergebnis schon existiert, und setzt `approved` oder `failed`. Alle Handler sind idempotent: Eine erneute Freigabe legt nichts doppelt an. `revoked` setzt die Drift-Erkennung, siehe [sicherheit.md](sicherheit.md).
 
 ## Datenmodell
 
@@ -171,20 +203,34 @@ Tabelle `kb_selfservice_request` in der Open-WebUI-Datenbank (Schema aus `DATABA
 |---|---|---|
 | `id` | Text, PK | UUID des Antrags |
 | `user_id` | Text, Index | Antragsteller:in |
-| `kind` | Text | `knowledge`, `share`, `tool`, `skill` (leer = `knowledge`, Altbestand) |
+| `kind` | Text | `knowledge`, `share`, `tool`, `skill`, `connector` (leer = `knowledge`, Altbestand) |
 | `name` | Text | Name der Wissensdatenbank, des Modells, des Tools bzw. des veröffentlichten Skills (max. 120) |
 | `description` | Text | Beschreibung (max. 2000) |
 | `justification` | Text | Begründung (max. 2000) |
 | `audience` | JSON | `[{"type": "group"\|"team", "id": "…"}]`, erhalten Lesezugriff |
 | `status` | Text, Index | `pending`, `approving`, `approved`, `rejected`, `failed`, `withdrawn` |
 | `source` | Text | `portal` oder `native` (abgefangener nativer Dialog) |
-| `target_type` | Text | `model`, `skill` (Freigabe), `tool` bzw. `skill` (Einreichung) |
-| `target_id` | Text | ID des Modells/Skills (Freigabe) bzw. die beantragte Tool- oder Skill-ID |
-| `payload` | JSON | Tool: `{"content", "analysis"}`. Skill: `{"files", "analysis", "source_skill_id", "source_version_id"}` |
+| `target_type` | Text | `model`, `skill` (Freigabe), `tool` bzw. `skill` (Einreichung), `connector` |
+| `target_id` | Text | ID des Modells/Skills (Freigabe), die beantragte Tool- oder Skill-ID bzw. der Katalog-Schlüssel des Konnektors |
+| `payload` | JSON | Tool: `{"content", "analysis"}`. Skill: `{"files", "analysis", "source_skill_id", "source_version_id"}`. Konnektor: `{"personal", "type"}` |
 | `decided_by` | Text | Entscheider:in |
 | `decision_comment` | Text | Kommentar zur Entscheidung |
 | `knowledge_id` | Text | ID der angelegten Wissensdatenbank |
 | `created_at`, `decided_at` | BigInteger | Unix-Zeit |
+
+Tabelle `selfservice_connector_meta` (ab 0.6.0) für die Katalogangaben:
+
+| Spalte | Typ | Inhalt |
+|---|---|---|
+| `connector_key` | Text, PK | Katalog-Schlüssel, z. B. `mcp:crm` |
+| `data` | JSON | `route` (`direct`, `litellm`, `other`), `owner`, `data_class`, `notes`, `requestable`, `hidden` |
+| `updated_by`, `updated_at` | Text, BigInteger | letzte Änderung |
+
+Tabelle `selfservice_state` (ab 0.7.0): Schlüssel-Wert-Speicher, damit nur eine Replica eine Meldung verschickt (z. B. `policy` mit dem Fingerabdruck der letzten Abweichungen).
+
+Partielle Unique-Indizes (ab 0.7.0) auf offene Anträge (`pending`, `failed`, `approving`): `uq_wss_open_target` auf Art, Zieltyp und Ziel-ID für Tools, Skills und Freigaben, `uq_wss_open_connector` auf Konnektor und Person.
+
+`payload` ab 0.7.0 zusätzlich: Tool und Skill `sha256` (Hash des eingereichten Inhalts). Freigabe `granted` (die gesetzten Grants), `baseline` (Fingerabdruck des Objekts bei Freigabe), ggf. `drift`. Konnektor `granted`, ggf. `missing`.
 
 ## Vorbild Prune (Classic298)
 
@@ -198,21 +244,27 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 - **CSRF:** Alle `POST`-Aufrufe nur mit `Authorization: Bearer`, nie allein per Cookie.
 - **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Tool- und Skill-Einreichungen entscheiden ausschließlich Admins. Die Liste „Zu prüfen“ zeigt nur die Arten, die die Person entscheiden darf.
 - **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden, auch nicht von Admins (abschaltbar über `allow_self_approval`).
-- **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Approver können beim Freigeben über die API jede existierende Gruppe oder jedes Team setzen. Öffentliche Freigaben (`anyone`) sind nicht möglich.
-- **Freigaben:** Nur Owner können eine Freigabe beantragen. Vor dem Setzen prüft die Function erneut, ob das Objekt noch existiert und der Owner unverändert ist.
-- **Tools:** Code wird bis zur Admin-Freigabe nicht ausgeführt, nur geparst. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit, Belegung und laufende Einreichungen geprüft.
-- **Skills:** Nur eigene Skills taugen als Quelle. Größenlimit `skill_max_kb` über alle Dateien. Skill-ID und Name werden auf Belegung und laufende Einreichungen geprüft. Veröffentlicht wird der Stand zum Zeitpunkt der Einreichung, nicht der aktuelle Stand des Originals.
+- **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Bei der Freigabe prüft die Function die Mitgliedschaft erneut. Approver dürfen Zielgruppen nur streichen, erweitern dürfen nur Admins. Öffentliche Freigaben (`anyone`) sind nicht möglich.
+- **Prüfung zum Freigabezeitpunkt:** Antragsart aktiv, `share_types`, antragstellende Person existiert und ist nicht gesperrt, Zielgruppen existieren, Konnektor beantragbar, Inhalt unverändert (SHA-256), Skill-Regeln. Abweichung = `403`/`409`, der Antrag bleibt offen.
+- **Guard fail-closed:** Der Guard hängt nicht am Aktiv-Status der Function. Fehler beim Lesen von Valves oder Gruppen ergeben `503` statt Durchlass. Ungültige Valves schalten auf den Modus `block`.
+- **Freigaben:** Nur Owner können eine Freigabe beantragen. Vor dem Setzen prüft die Function erneut, ob das Objekt noch existiert und der Owner unverändert ist. Grants werden einzeln ergänzt, nie als ganze Liste zurückgeschrieben. Ändert der Owner das Objekt danach, entzieht die Function die Freigabe (Valve `share_drift_action`).
+- **Konnektoren:** Der Katalog gibt keine Zugangsdaten aus, URLs nur an Admins. Freigaben ergänzen ausschließlich Lese-Grants der einen Verbindung, nie öffentlichen Zugriff. Katalogangaben ändern nur Admins.
+- **Tools:** Code wird bis zur Admin-Freigabe nicht ausgeführt, nur geparst (im Thread-Pool mit Zeitlimit). Die Durchsicht ist ein Hinweis, keine Sicherheitsprüfung: Freigeben verlangt eine ausdrückliche Bestätigung. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit, Belegung und laufende Einreichungen geprüft.
+- **Skills:** Nur eigene Skills taugen als Quelle. Erlaubte Endungen per Valve, Binärdateien standardmäßig abgelehnt, Pfade nur relativ ohne `..`, höchstens `skill_max_files` Dateien. Alle Hinweise werden gezählt. Skill-ID und Name werden auf Belegung und laufende Einreichungen geprüft. Veröffentlicht wird der Stand zum Zeitpunkt der Einreichung, nicht der aktuelle Stand des Originals.
 - **Rechte-Bypass mit Absicht:** Anlage und Freigabe laufen über interne Funktionen. Die Sharing-Rechte der antragstellenden Person greifen dabei nicht, über die Zielgruppe entscheiden die Prüfenden.
-- **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML.
-- **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person über alle Arten.
+- **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML. Die Portalseite sendet eine strikte CSP mit Nonce je Aufruf, `frame-ancestors 'none'` und `nosniff`. `route_prefix` ist auf `/[a-z0-9-]` beschränkt.
+- **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person über alle Arten (inklusive fehlgeschlagener), atomar geprüft. Rate-Limit je Person für Prüf- und Antragsaufrufe. Listen seitenweise ohne Inhalte.
 - **Vertrauenswürdiger Code:** Event-Functions laufen im Open-WebUI-Prozess mit vollen Rechten. Installation nur durch Admins, Code vor dem Einspielen prüfen.
-- **Nachvollziehbarkeit:** Jede Aktion erzeugt eine JSON-Zeile im Log, die Tabelle hält Antrag, Code und Entscheidung dauerhaft fest.
+- **Nachvollziehbarkeit:** Jede Aktion erzeugt eine JSON-Zeile im Log, mit SHA-256 des Inhalts bei Tools und Skills. Konnektor-Freigaben protokollieren vorher die alten Grants und den Hash der Verbindungsliste. Die Tabelle hält Antrag, Code und Entscheidung fest.
+- **Rechte-Policy:** Ein eingebauter Compliance-Check vergleicht Standardrechte und alle Gruppen mit der Policy des Self-Service, siehe [sicherheit.md](sicherheit.md).
 
 ## Bewusste Grenzen
 
 - Eigene Event-Namen lehnt Open WebUI ab (`event_name()` prüft gegen den Katalog). Benachrichtigt wird deshalb direkt über die Inbox.
-- Die Prüfansicht übernimmt die beantragten Zielgruppen unverändert. Anpassen geht nur über die API (`audience` im Freigabe-Aufruf).
+- In der Prüfansicht lassen sich Zielgruppen nur abwählen. Erweitern geht nur für Admins über die API (`audience` im Freigabe-Aufruf).
 - Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool- und Skill-Einreichungen gehen an alle Admins.
 - „Eigene Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
-- Änderungen an geteilten Modellen sind nicht antragspflichtig. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
+- Änderungen an geteilten Modellen erkennt die Drift-Erkennung und entzieht die Freigabe. Eine versionierte Kopie wie bei Skills folgt in Phase 2. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
+- Konnektoren: Zugriff entziehen geht nur nativ in den Admin-Einstellungen. Eine Anfrage nach einem neuen Konnektor ist noch keine Antragsart.
+- Konnektoren: Für Konnektoren mit eigener OAuth-Anmeldung regelt die Freigabe nur, wer den Konnektor sehen darf. Die Anmeldung beim Dienst selbst bleibt persönlich.
 - Admins können veröffentlichte Skills und Tools nativ bearbeiten. Das umgeht die Prüfung bewusst und ist nur über das Rollenkonzept abgesichert.
