@@ -25,23 +25,25 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | Modul | Verwendet |
 |---|---|
 | `open_webui.env` | `DATABASE_SCHEMA` |
-| `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `EVENTS.CONFIG_TOOL_SERVERS_UPDATED`, `publish_event` |
+| `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `EVENTS.CONFIG_TOOL_SERVERS_UPDATED`, `publish_event`; empfangen ab 0.7: `model.updated`, `skill.updated`, `config.tool_servers.updated`, `user.permissions_updated`, `group.updated`, `group.created` |
+| `open_webui.config` (optional) | `DEFAULT_USER_PERMISSIONS` (Compliance-Check) |
 | `open_webui.internal.db` | `get_async_db_context`, `engine` |
-| `open_webui.models.access_grants` | `AccessGrants.set_access_grants` |
-| `open_webui.models.config` | `Config.get`, `Config.upsert` (Schlüssel `tool_server.connections`), `Config.persistent_enabled_for` |
+| `open_webui.models.access_grants` | `AccessGrants.grant_access`, `AccessGrants.revoke_access` (ab 0.7; `set_access_grants` wird nicht mehr genutzt) |
+| `open_webui.models.config` | `Config.get`, `Config.upsert` (Schlüssel `tool_server.connections`, lesend `user.permissions`), `Config.persistent_enabled_for` |
 | `open_webui.models.functions` | `Functions.get_function_by_id`, `Functions.get_function_valves_by_id` |
 | `open_webui.models.groups` | `Groups.get_groups_by_member_id`, `get_group_user_ids_by_id`, `get_all_groups`, `add_users_to_group` |
-| `open_webui.models.knowledge` | `KnowledgeForm`, `Knowledges.insert_new_knowledge` |
+| `open_webui.models.knowledge` | `KnowledgeForm`, `Knowledges.insert_new_knowledge`, `Knowledges.get_knowledge_by_id`, ORM-Klasse `Knowledge` (Abgleich, optional) |
 | `open_webui.models.models` | `Models.get_models`, `get_all_models`, `get_model_by_id`, `update_model_updated_at_by_id` |
 | `open_webui.models.notifications` | `insert_notifications`, `emit_changes` |
 | `open_webui.models.skills` | `SkillForm`, `Skills.get_skills`, `get_skill_by_id`, `get_skill_by_name` |
 | `open_webui.models.teams` (ab 0.14, optional) | `Teams.get_teams_by_member_id`, `Teams.get_all_teams` |
 | `open_webui.models.tools` | `ToolForm`, `Tools.get_tool_by_id` |
-| `open_webui.models.users` | `Users.get_user_by_id`, `Users.get_users` (Filter `roles`) |
+| `open_webui.models.users` | `Users.get_user_by_id`, `Users.get_users` (Filter `roles`), `Users.get_users_by_user_ids` |
 | `open_webui.routers.knowledge` | `create_new_knowledge` (Guard), `embed_knowledge_base_metadata` |
 | `open_webui.routers.skills` | `create_new_skill` (Skill-Freigabe) |
 | `open_webui.routers.tools` | `create_new_tools` (Tool-Freigabe) |
-| `open_webui.utils.access_control` | `has_access`, `has_connection_access`, `migrate_access_control` |
+| `open_webui.utils.access_control` | `has_access`, `has_connection_access`, `migrate_access_control`, `fill_missing_permissions` (optional) |
+| `app.state.redis` (optional) | Rate-Limit über alle Replicas |
 | `open_webui.utils.auth` | `bearer_security`, `get_current_user`, `get_verified_user` |
 | `open_webui.utils.plugin` | `extract_frontmatter` (reiner Textparser, optional) |
 | `open_webui.utils.skill_files` | `frontmatter` (YAML-Frontmatter per `safe_load`, optional, sonst eigener Parser) |
@@ -53,9 +55,10 @@ Vor jedem Upgrade von Open WebUI:
 1. **Create-Endpunkt Wissensdatenbanken:** Heißt er noch `POST /api/v1/knowledge/create`, und ist er weiterhin der einzige Weg für Nicht-Admins, eine Wissensdatenbank anzulegen? (`grep -rn "insert_new_knowledge\|create_new_knowledge" backend/open_webui`, auch in `tools/builtin.py`)
 2. **Berechtigungen:** Gibt es inzwischen eigene „Anlegen“-Rechte? Hängt das Anlegen von Tools und Skills weiterhin an `workspace.tools`/`workspace.tools_import` bzw. `workspace.skills`/`workspace.skills_import`, auch in den Chat-Built-ins? Gelten die Sharing-Rechte weiterhin beim Anlegen, Importieren und Ändern von Modellen?
 3. **Skills:** Werden Skills weiterhin automatisch im Systemprompt angeboten (`utils/middleware.py`)? Hat sich das Dateiformat (`SkillFile`: `path`, `content`, `encoding`) oder die Eindeutigkeit von ID und Name geändert?
-4. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_tools`, `create_new_skill` und `AccessGrants.set_access_grants`.
+4. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_tools`, `create_new_skill`, `AccessGrants.grant_access` und `AccessGrants.revoke_access`.
 5. **Konnektoren:** Liegen Verbindungen weiterhin unter `tool_server.connections` mit `config.access_grants` und `info.id`? Lesen die Zugriffsprüfungen in `utils/tools.py` und `routers/tools.py` die Config weiterhin bei jedem Aufruf? Bilden Modelle Konnektoren weiterhin als `server:mcp:<id>` bzw. `server:<id>` in `meta.toolIds` ab?
-6. **Event-Namen:** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
-7. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
-8. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
-9. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Warnung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
+6. **Event-Namen und Rechte:** Heißen die empfangenen Events noch gleich (`model.updated`, `user.permissions_updated`, `group.updated`)? Gibt es neue Rechte unter `workspace.*` oder `sharing.*`, die in die Policy gehören?
+7. **Event-Namen (Katalog):** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
+8. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
+9. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
+10. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.

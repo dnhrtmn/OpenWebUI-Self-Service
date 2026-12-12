@@ -124,8 +124,10 @@ In der Gruppenverwaltung des Admin-Panels (Berechtigungen der Gruppe):
 | `guard_mode` | `capture` (nativer Dialog wird zum Antrag) oder `block` (nur Hinweis) |
 | `enable_share`, `enable_tool`, `enable_skill` | Antragsarten nach Bedarf ein- oder ausschalten |
 | `share_types` | `model` (Skills laufen über die Einreichung) |
+| `author_group_ids` | IDs der Modell- und Skill-Autorengruppen (für den Compliance-Check) |
+| `share_drift_action` | `revoke` (Standard) oder `notify` |
 
-Alle weiteren Valves sind im [README](../README.md#valves) beschrieben.
+Alle weiteren Valves sind im [README](../README.md#valves) beschrieben. Für den ersten produktiven Stand empfiehlt die Sicherheitsstrategie `enable_tool` und `enable_skill` aus und `guard_mode` = `block`.
 
 ### 4. Replicas neu starten
 
@@ -134,6 +136,8 @@ Beim Aktivieren oder Speichern hängt nur die Replica, die den Klick verarbeitet
 ```
 self-service bereit unter /self-service (guard=True/capture, arten=knowledge,share,tool,skill)
 ```
+
+Danach den Healthcheck einrichten (Quadlet und Load Balancer), siehe [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). Prüfen: `curl -s http://<replica>:8080/self-service/api/health` liefert JSON mit `"status": "ok"`.
 
 ### 5. Abnahmetest
 
@@ -185,3 +189,15 @@ self-service bereit unter /self-service (guard=True/capture, arten=knowledge,sha
 | 22 | Als Admin in „Zu prüfen“ freigeben | Admin-Einstellungen → Verbindungen: Person steht in den Zugriffsrechten der Verbindung |
 | 23 | Als Antragsteller:in einen Chat öffnen | Konnektor ist im Werkzeug-Menü wählbar bzw. im Modell aktiv, ohne Neustart, auf allen Replicas |
 | 24 | Antrag für eine eigene Gruppe stellen und freigeben | Gruppe steht in den Zugriffsrechten, andere Felder der Verbindung (Key, Header) unverändert |
+
+**Härtung (ab 0.7)**
+
+| # | Schritt | Erwartung |
+|---|---|---|
+| 25 | `/self-service/api/health` ohne Anmeldung abrufen | `"status": "ok"`, `"guard": "active"`, `code_sha256` passt zum Repository (`sha256sum functions/workspace_self_service.py`) |
+| 26 | Function deaktivieren, als Nutzer:in nativ eine Wissensdatenbank anlegen | abgelehnt („derzeit gesperrt“), Health meldet `function_inactive`; danach wieder aktivieren |
+| 27 | Antrag mit Gruppe stellen, Person aus der Gruppe entfernen, freigeben | `409` „nicht mehr Mitglied“; nach Abwählen der Gruppe in der Prüfkarte klappt die Freigabe |
+| 28 | Als Approver beim Freigeben per API eine zusätzliche Gruppe setzen | `403` „nur einschränken“ |
+| 29 | Freigegebenes Modell im Workspace ändern (z. B. Systemprompt) | spätestens nach einer Stunde Status „entzogen“, Gruppe hat keinen Zugriff mehr, Inbox an Owner und Approver |
+| 30 | Einer Gruppe testweise `workspace.tools` geben, im Reiter „Betrieb“ „Rechte jetzt prüfen“ | Abweichung gelistet, Health-Warnung `policy_violations`, Inbox an Admins; danach zurücksetzen |
+| 31 | Tool freigeben ohne Haken „geprüft“ | Freigabe abgelehnt mit Hinweis |

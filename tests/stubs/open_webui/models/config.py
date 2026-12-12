@@ -27,6 +27,8 @@ STORE = {
         },
     ],
 }
+STORE['user.permissions'] = {'workspace': {'models': False, 'knowledge': False, 'tools': False},
+                             'sharing': {'models': False, 'knowledge': False}}
 PERSISTENT = {'value': True}
 UPSERTS = []
 

@@ -14,4 +14,6 @@ class _U:
         roles = (filter or {}).get('roles') or []
         users = [u for u in USERS.values() if not roles or u.role in roles]
         return {'users': users, 'total': len(users)}
+    async def get_users_by_user_ids(self, user_ids, db=None):
+        return [USERS[i] for i in user_ids if i in USERS]
 Users = _U()

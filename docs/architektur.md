@@ -139,11 +139,13 @@ flowchart LR
     end
     G -->|Admin / Approver| CORE[nativer Handler<br/>create_new_knowledge]
     API -->|Wissensdatenbank| KB[Knowledges.insert_new_knowledge]
-    API -->|Freigabe| AGR[AccessGrants.set_access_grants]
+    API -->|Freigabe| AGR[AccessGrants.grant_access<br/>je Grant]
     API -->|Tool| TL[create_new_tools<br/>Owner = Admin]
     API -->|Skill| SK[create_new_skill<br/>Owner = Admin]
     API --> IN[Inbox<br/>system.announcement]
     API --> LOG[Audit-Log stdout]
+    BG[Hintergrund-Task je Replica<br/>Abgleich, Drift, Policy] --> T
+    API --> H[/self-service/api/health/]
 ```
 
 ## Ablauf (am Beispiel Tool)
@@ -181,11 +183,17 @@ stateDiagram-v2
     pending --> withdrawn: Zurückziehen
     approving --> approved: erfolgreich
     approving --> failed: fehlgeschlagen
+    approving --> approved: Abgleich, Ergebnis vorhanden
+    approving --> failed: Abgleich, kein Ergebnis
     failed --> approving: erneute Freigabe
     failed --> rejected: Ablehnung
+    failed --> withdrawn: Zurückziehen
+    approved --> revoked: Objekt geändert / Grant extern entfernt
 ```
 
 Jeder Übergang ist ein `UPDATE … WHERE status IN (…) RETURNING`. Nur ein Aufruf gewinnt. Ein zweiter Klick auf „freigeben“, auch auf einer anderen Replica, erhält `409`. Ein Fehler bei der Freigabe (z. B. Tool lädt nicht, Owner hat gewechselt) setzt den Antrag auf `failed`, die Ursache steht in der Antwort und im Log.
+
+Ab 0.7: Steht ein Antrag länger als 10 Minuten auf `approving` (z. B. Neustart mitten in der Freigabe), prüft der Abgleich, ob das Ergebnis schon existiert, und setzt `approved` oder `failed`. Alle Handler sind idempotent: Eine erneute Freigabe legt nichts doppelt an. `revoked` setzt die Drift-Erkennung, siehe [sicherheit.md](sicherheit.md).
 
 ## Datenmodell
 
@@ -218,6 +226,12 @@ Tabelle `selfservice_connector_meta` (ab 0.6.0) für die Katalogangaben:
 | `data` | JSON | `route` (`direct`, `litellm`, `other`), `owner`, `data_class`, `notes`, `requestable`, `hidden` |
 | `updated_by`, `updated_at` | Text, BigInteger | letzte Änderung |
 
+Tabelle `selfservice_state` (ab 0.7.0): Schlüssel-Wert-Speicher, damit nur eine Replica eine Meldung verschickt (z. B. `policy` mit dem Fingerabdruck der letzten Abweichungen).
+
+Partielle Unique-Indizes (ab 0.7.0) auf offene Anträge (`pending`, `failed`, `approving`): `uq_wss_open_target` auf Art, Zieltyp und Ziel-ID für Tools, Skills und Freigaben, `uq_wss_open_connector` auf Konnektor und Person.
+
+`payload` ab 0.7.0 zusätzlich: Tool und Skill `sha256` (Hash des eingereichten Inhalts). Freigabe `granted` (die gesetzten Grants), `baseline` (Fingerabdruck des Objekts bei Freigabe), ggf. `drift`. Konnektor `granted`, ggf. `missing`.
+
 ## Vorbild Prune (Classic298)
 
 Übernommen: Routen über `__app__` bei `system.startup.completed` bzw. beim Aktivieren registrieren, eigene Routen vor den SPA-Catch-all stellen, Seite nur nach Sitzungsprüfung ausliefern, bei jedem Aufruf den Aktiv-Status prüfen, veraltete Routen nach Code-Updates entfernen, zustandsändernde Aufrufe nur mit `Authorization: Bearer`.
@@ -230,24 +244,27 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 - **CSRF:** Alle `POST`-Aufrufe nur mit `Authorization: Bearer`, nie allein per Cookie.
 - **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Tool- und Skill-Einreichungen entscheiden ausschließlich Admins. Die Liste „Zu prüfen“ zeigt nur die Arten, die die Person entscheiden darf.
 - **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden, auch nicht von Admins (abschaltbar über `allow_self_approval`).
-- **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Approver können beim Freigeben über die API jede existierende Gruppe oder jedes Team setzen. Öffentliche Freigaben (`anyone`) sind nicht möglich.
-- **Freigaben:** Nur Owner können eine Freigabe beantragen. Vor dem Setzen prüft die Function erneut, ob das Objekt noch existiert und der Owner unverändert ist.
+- **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Bei der Freigabe prüft die Function die Mitgliedschaft erneut. Approver dürfen Zielgruppen nur streichen, erweitern dürfen nur Admins. Öffentliche Freigaben (`anyone`) sind nicht möglich.
+- **Prüfung zum Freigabezeitpunkt:** Antragsart aktiv, `share_types`, antragstellende Person existiert und ist nicht gesperrt, Zielgruppen existieren, Konnektor beantragbar, Inhalt unverändert (SHA-256), Skill-Regeln. Abweichung = `403`/`409`, der Antrag bleibt offen.
+- **Guard fail-closed:** Der Guard hängt nicht am Aktiv-Status der Function. Fehler beim Lesen von Valves oder Gruppen ergeben `503` statt Durchlass. Ungültige Valves schalten auf den Modus `block`.
+- **Freigaben:** Nur Owner können eine Freigabe beantragen. Vor dem Setzen prüft die Function erneut, ob das Objekt noch existiert und der Owner unverändert ist. Grants werden einzeln ergänzt, nie als ganze Liste zurückgeschrieben. Ändert der Owner das Objekt danach, entzieht die Function die Freigabe (Valve `share_drift_action`).
 - **Konnektoren:** Der Katalog gibt keine Zugangsdaten aus, URLs nur an Admins. Freigaben ergänzen ausschließlich Lese-Grants der einen Verbindung, nie öffentlichen Zugriff. Katalogangaben ändern nur Admins.
-- **Tools:** Code wird bis zur Admin-Freigabe nicht ausgeführt, nur geparst. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit, Belegung und laufende Einreichungen geprüft.
-- **Skills:** Nur eigene Skills taugen als Quelle. Größenlimit `skill_max_kb` über alle Dateien. Skill-ID und Name werden auf Belegung und laufende Einreichungen geprüft. Veröffentlicht wird der Stand zum Zeitpunkt der Einreichung, nicht der aktuelle Stand des Originals.
+- **Tools:** Code wird bis zur Admin-Freigabe nicht ausgeführt, nur geparst (im Thread-Pool mit Zeitlimit). Die Durchsicht ist ein Hinweis, keine Sicherheitsprüfung: Freigeben verlangt eine ausdrückliche Bestätigung. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit, Belegung und laufende Einreichungen geprüft.
+- **Skills:** Nur eigene Skills taugen als Quelle. Erlaubte Endungen per Valve, Binärdateien standardmäßig abgelehnt, Pfade nur relativ ohne `..`, höchstens `skill_max_files` Dateien. Alle Hinweise werden gezählt. Skill-ID und Name werden auf Belegung und laufende Einreichungen geprüft. Veröffentlicht wird der Stand zum Zeitpunkt der Einreichung, nicht der aktuelle Stand des Originals.
 - **Rechte-Bypass mit Absicht:** Anlage und Freigabe laufen über interne Funktionen. Die Sharing-Rechte der antragstellenden Person greifen dabei nicht, über die Zielgruppe entscheiden die Prüfenden.
-- **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML.
-- **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person über alle Arten.
+- **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML. Die Portalseite sendet eine strikte CSP mit Nonce je Aufruf, `frame-ancestors 'none'` und `nosniff`. `route_prefix` ist auf `/[a-z0-9-]` beschränkt.
+- **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person über alle Arten (inklusive fehlgeschlagener), atomar geprüft. Rate-Limit je Person für Prüf- und Antragsaufrufe. Listen seitenweise ohne Inhalte.
 - **Vertrauenswürdiger Code:** Event-Functions laufen im Open-WebUI-Prozess mit vollen Rechten. Installation nur durch Admins, Code vor dem Einspielen prüfen.
-- **Nachvollziehbarkeit:** Jede Aktion erzeugt eine JSON-Zeile im Log, die Tabelle hält Antrag, Code und Entscheidung dauerhaft fest.
+- **Nachvollziehbarkeit:** Jede Aktion erzeugt eine JSON-Zeile im Log, mit SHA-256 des Inhalts bei Tools und Skills. Konnektor-Freigaben protokollieren vorher die alten Grants und den Hash der Verbindungsliste. Die Tabelle hält Antrag, Code und Entscheidung fest.
+- **Rechte-Policy:** Ein eingebauter Compliance-Check vergleicht Standardrechte und alle Gruppen mit der Policy des Self-Service, siehe [sicherheit.md](sicherheit.md).
 
 ## Bewusste Grenzen
 
 - Eigene Event-Namen lehnt Open WebUI ab (`event_name()` prüft gegen den Katalog). Benachrichtigt wird deshalb direkt über die Inbox.
-- Die Prüfansicht übernimmt die beantragten Zielgruppen unverändert. Anpassen geht nur über die API (`audience` im Freigabe-Aufruf).
+- In der Prüfansicht lassen sich Zielgruppen nur abwählen. Erweitern geht nur für Admins über die API (`audience` im Freigabe-Aufruf).
 - Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool- und Skill-Einreichungen gehen an alle Admins.
 - „Eigene Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
-- Änderungen an geteilten Modellen sind nicht antragspflichtig. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
+- Änderungen an geteilten Modellen erkennt die Drift-Erkennung und entzieht die Freigabe. Eine versionierte Kopie wie bei Skills folgt in Phase 2. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
 - Konnektoren: Zugriff entziehen geht nur nativ in den Admin-Einstellungen. Eine Anfrage nach einem neuen Konnektor ist noch keine Antragsart.
 - Konnektoren: Für Konnektoren mit eigener OAuth-Anmeldung regelt die Freigabe nur, wer den Konnektor sehen darf. Die Anmeldung beim Dienst selbst bleibt persönlich.
 - Admins können veröffentlichte Skills und Tools nativ bearbeiten. Das umgeht die Prüfung bewusst und ist nur über das Rollenkonzept abgesichert.

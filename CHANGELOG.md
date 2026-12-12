@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0 – 2026-12-12 (Härtung, Phase 1 der Sicherheitsstrategie)
+
+- **Guard fail-closed (S04):** hängt nicht mehr am Aktiv-Status der Function, Fehler beim Lesen von Valves oder Gruppen ergeben `503`, ungültige Valves schalten auf `block`. Neues Valve `portal_enabled`. Neues Abbau-Verfahren (erst `guard_native_create` aus).
+- **Health-Endpunkt** `GET /api/health` ohne Anmeldung für Readiness und Monitoring, mit Code-Hash. Admin-Reiter „Betrieb“ mit `GET /api/admin/status` und `POST /api/admin/policy-check`.
+- **Prüfung zum Freigabezeitpunkt (S07, S08):** Antragsart, `share_types`, Person, Gruppenmitgliedschaft, Zielgruppen, Konnektor-Status, Inhalt (SHA-256) und Skill-Regeln. Antrag bleibt bei Abweichung offen.
+- **Zielgruppen (S15):** Approver dürfen nur streichen, erweitern nur Admins. Prüfkarte mit Auswahl.
+- **Atomare Anträge (S06):** Limit und Eindeutigkeit in einer Transaktion mit Advisory Lock, partielle Unique-Indizes, Limit zählt auch `failed` und `approving`. Fehlgeschlagene Anträge lassen sich zurückziehen.
+- **Grants einzeln (S10):** `AccessGrants.grant_access` statt `set_access_grants`.
+- **Recovery (S09):** Abgleich von Anträgen, die länger als 10 Minuten auf `approving` stehen; idempotente Handler.
+- **Drift-Erkennung (S03, K2):** Fingerabdruck geteilter Modelle und Skills, bei Änderung Entzug (`share_drift_action`). Extern entfernte Konnektor-Grants werden gemeldet, nicht wiederhergestellt. Neuer Status `revoked`.
+- **Compliance-Check (S12):** Standardrechte und alle Gruppen gegen die Rechte-Policy, Meldung an Admins nur bei Änderung. Neues Valve `author_group_ids`.
+- **Skills (S11):** Endungs-Allowlist, Binärdateien standardmäßig abgelehnt, Pfadregeln, Dateizahl begrenzt, alle Hinweise gezählt.
+- **Analyse und Audit (S02, K3):** Hinweise mit hohem Risiko markiert, Freigabe von Tools und Skills nur mit Bestätigung, SHA-256 in Prüfung und Audit-Log, Audit `connector_write` mit alten Grants und Listen-Hash.
+- **Last (S05):** Listen seitenweise ohne Inhalte, Detail-Endpunkt `GET /api/requests/{id}`, Analyse im Thread-Pool mit Zeitlimit, Rate-Limit je Person (Redis, sonst je Replica), Nutzer in einer Abfrage.
+- **Web (S14):** CSP mit Nonce, `nosniff`, `frame-ancestors 'none'`, Allowlist für `route_prefix`.
+- Konnektor-Katalog: Gruppennamen optional nur für Mitglieder (`catalog_group_names`).
+- Neue Tabelle `selfservice_state`, Hintergrund-Task je Replica.
+
 ## 0.6.0 – 2026-12-11
 
 - **Konnektor-Katalog** als neuer Reiter: alle Tool-Server aus `tool_server.connections` (MCP und OpenAPI) mit Anmeldeart, Zugriff, eigenem Status und den Modellen, in denen sie hinterlegt sind. Hinweis, wenn ein Modell einen Konnektor nutzt, auf den die Person keinen Zugriff hat. Keine Zugangsdaten, URLs nur für Admins.

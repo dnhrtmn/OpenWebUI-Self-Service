@@ -12,7 +12,7 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 0.6.0, Entwurf des Portals. Gegen den Quellcode von Open WebUI 0.13.0 und 0.14.0 geprüft und mit Smoke-Tests gegen nachgebaute Schnittstellen getestet (121 Checks je Profil). Wissensdatenbank-, Freigabe- und Tool-Anträge laufen auf einer echten Instanz. Skill-Einreichung und Konnektor-Katalog sind dort noch nicht getestet.
+> **Status:** Version 0.7.0 mit der Härtung aus Phase 1 der Sicherheitsstrategie ([docs/sicherheit.md](docs/sicherheit.md)). Gegen den Quellcode von Open WebUI 0.13.0 und 0.14.0 geprüft und mit Smoke-Tests gegen nachgebaute Schnittstellen getestet (178 Checks je Profil). Wissensdatenbank-, Freigabe- und Tool-Anträge laufen auf einer echten Instanz. Skill-Einreichung, Konnektor-Katalog und die Härtung aus 0.7 sind dort noch nicht getestet.
 
 ## Warum so und nicht nativ?
 
@@ -32,6 +32,7 @@ Details: [docs/architektur.md](docs/architektur.md).
 - **Skills:** Einreichung aus einem eigenen Skill (mit allen Dateien) oder als eingefügte `SKILL.md`. Prüfung ohne Ausführung: Dateien, Skripte, Binärdateien, Netzwerk- und Shell-Befehle, URLs, Zugangsdaten, möglicher Prompt-Injection-Text. Admins sehen jede Datei mit Zeilennummern.
 - **Tools:** Prüfung beim Einreichen ohne Ausführung (Syntax, Klasse `Tools`, Methoden, auffällige Imports und Aufrufe, `requirements` im Frontmatter), Code-Ansicht mit Zeilennummern für Admins
 - **Konnektoren:** Katalog aller Tool-Server aus `tool_server.connections` mit Anmeldeart, Zugriff, eigenem Status und den Modellen, in denen sie hinterlegt sind. Zugangsdaten und URLs sehen nur Admins (URL) bzw. niemand (Schlüssel, Header). Admins ergänzen Katalogangaben (Anbindung, Verantwortlich, Datenklasse, Hinweise), schalten Anträge pro Konnektor ab oder verbergen ihn. Zugriff beantragen für sich oder eigene Gruppen.
+- **Härtung (ab 0.7):** Guard fail-closed mit Health-Endpunkt für Readiness, Prüfung zum Freigabezeitpunkt, Approver dürfen Zielgruppen nur einschränken, atomare Anträge, Grants einzeln, Recovery unterbrochener Freigaben, Drift-Erkennung für geteilte Modelle und Konnektor-Grants, Compliance-Check der Open-WebUI-Rechte, Skill-Dateiregeln, SHA-256 im Audit-Log, Rate-Limit, CSP. Admin-Reiter „Betrieb“. Details: [docs/sicherheit.md](docs/sicherheit.md).
 - **Für alle Arten:** Vier-Augen-Prinzip, Inbox-Benachrichtigungen, Audit-Log als JSON auf stdout, atomare Statuswechsel über mehrere Replicas, erneute Freigabe nach Fehlern
 
 ## Kompatibilität
@@ -56,7 +57,8 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 
 | Valve | Standard | Bedeutung |
 |---|---|---|
-| `route_prefix` | `/self-service` | Pfad des Portals. `/kb-antrag` leitet dorthin um. |
+| `route_prefix` | `/self-service` | Pfad des Portals, nur `a-z`, `0-9`, `-`. `/kb-antrag` leitet dorthin um. |
+| `portal_enabled` | an | Portal und API. Aus = nur noch der Guard wirkt. |
 | `enable_knowledge` | an | Anträge auf Wissensdatenbanken |
 | `enable_share` | an | Freigabe-Anträge für eigene Objekte |
 | `share_types` | `model` | Per Freigabe-Antrag teilbare Typen (`model`, `skill`). Skills standardmäßig nicht. |
@@ -66,13 +68,21 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 | `admins_can_approve` | an | Admins genehmigen Wissensdatenbanken und Freigaben (und Konnektor-Zugriffe bei `connector_reviewers=approvers`). Tools und Skills prüfen Admins immer. |
 | `allow_self_approval` | aus | Aus = Vier-Augen-Prinzip für alle Antragsarten |
 | `maintainer_group_id` | leer | Gruppe, in die Antragsteller:innen bei Freigabe einer Wissensdatenbank aufgenommen werden |
-| `guard_native_create` | an | Nativen Create-Endpunkt für Wissensdatenbanken abfangen |
+| `guard_native_create` | an | Nativen Create-Endpunkt für Wissensdatenbanken abfangen. Wirkt auch bei deaktivierter Function; zum Abbau zuerst hier ausschalten. |
 | `guard_mode` | `capture` | `capture`: nativer Dialog wird zum Antrag. `block`: Hinweis aufs Portal. |
-| `max_open_requests_per_user` | 3 | Offene Anträge pro Person, alle Arten zusammen |
+| `max_open_requests_per_user` | 3 | Offene Anträge pro Person, alle Arten zusammen, inklusive fehlgeschlagener |
 | `tool_max_kb` | 256 | Maximale Größe eingereichten Tool-Codes |
 | `skill_max_kb` | 1024 | Maximale Gesamtgröße eines eingereichten Skills |
 | `enable_connector` | an | Konnektor-Katalog und Zugriffsanträge |
 | `connector_reviewers` | `admins` | Wer Konnektor-Zugriffe entscheidet: `admins` oder `approvers` (Approver-Gruppen) |
+| `catalog_group_names` | `all` | Konnektor-Katalog: Gruppennamen allen zeigen oder nur Mitgliedern (`members`) |
+| `author_group_ids` | leer | Gruppen-IDs, die eigene Modelle und Skills bauen dürfen (Compliance-Check) |
+| `share_drift_action` | `revoke` | Geteiltes Modell oder Skill nach der Freigabe geändert: Freigabe entziehen oder nur melden (`notify`) |
+| `policy_check` | an | Rechte stündlich und bei Änderungen gegen die Policy prüfen |
+| `skill_allowed_extensions` | `.md,.txt,.py,.json,.yaml,.yml,.csv` | Erlaubte Dateiendungen in Skills |
+| `skill_allow_binary` | aus | Binärdateien in Skills zulassen |
+| `skill_max_files` | 50 | Maximale Dateien je Skill |
+| `rate_limit_per_minute` | 30 | Prüf- und Antragsaufrufe je Person und Minute, 0 = aus |
 | `notify_inbox` | an | Benachrichtigungen über die Open-WebUI-Inbox |
 
 ## Repository
@@ -84,6 +94,7 @@ docs/installation.md                  Rechtekonzept, Installation, Abnahmetest
 docs/betrieb.md                       Replicas, Updates, Migration, Audit-Log, Fehlersuche, Rückbau
 docs/api.md                           Endpunkte des Portals und des Guards
 docs/kompatibilitaet.md               Unterschiede 0.13 / 0.14, genutzte Schnittstellen, Upgrade-Checkliste
+docs/sicherheit.md                    Härtung: Review-Befunde, Guard, Health, Drift, Recovery, Compliance-Check
 tests/smoke_test.py                   Smoke-Test gegen nachgebaute Schnittstellen (Profile 0.13 und 0.14)
 ```
 
