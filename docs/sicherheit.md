@@ -1,8 +1,21 @@
 # Sicherheit und Härtung
 
-Version 0.7.0 setzt Phase 1 der Sicherheitsstrategie zur Security-Review vom 12.12.2026 um (geprüfter Stand dort: 0.5.0). Diese Seite beschreibt, was die Function selbst absichert und was im Betrieb dazugehört.
+Version 0.7.0 setzt Phase 1, Version 0.8.0 Phase 2 der Sicherheitsstrategie zur Security-Review vom 12.12.2026 um (geprüfter Stand dort: 0.5.0). Diese Seite beschreibt, was die Function selbst absichert und was im Betrieb dazugehört.
 
-## Befunde und Umsetzung
+## Phase 2 (0.8.0)
+
+| Nr. | Befund | Umsetzung in 0.8 | Valve / Ort |
+|---|---|---|---|
+| S03 | Geteilte Modelle bleiben änderbar | Versionierte Freigabe: Schnappschuss beim Antrag, Diff in der Prüfung, veröffentlichte Kopie mit eigenem Owner, Historie in Open WebUI, Original bleibt privat | `share_mode`, `publisher_user_id` |
+| S13 | Keine Aufbewahrungsregeln | Inhalte entschiedener Anträge nach Frist löschen, Hash, Zählungen und Entscheidung bleiben | `retention_days` |
+| S15 | Approver organisationsweit | Zuständigkeit je Zielgruppe (Fachbereich) und je Konnektor (Datenverantwortliche), Pflege im Reiter „Betrieb“ | Tabelle `selfservice_responsibility` |
+| K5 | Zugriffe werden nie überprüft | Reiter „Rezertifizierung“: Liste und Entzug je Konnektor, Erinnerung per Inbox | `recertify_days` |
+| – | Anwendung braucht DDL-Rechte | `sql/postgresql/schema.sql` vorab einspielen, `auto_migrate` aus; Health meldet ein unvollständiges Schema | `auto_migrate` |
+| – | Nur Stubs getestet | Integrationstests gegen echte Instanzen 0.13.0 und 0.14.0 (zwei Replicas, PostgreSQL, Redis), siehe [integrationstests.md](integrationstests.md) | `tests/integration/` |
+
+## Phase 1 (0.7.0)
+
+### Befunde und Umsetzung
 
 | Nr. | Befund | Umsetzung in 0.7 | Valve / Endpunkt |
 |---|---|---|---|
@@ -111,9 +124,9 @@ Zeitpunkte: beim Start (spätestens nach 30 Sekunden), stündlich, bei `user.per
 
 Jede Replica startet nach `system.startup.completed` einen Task (erster Lauf nach 30 Sekunden): alle 10 Minuten Abgleich hängender Freigaben, stündlich Drift-Erkennung, Konnektor-Abgleich und Compliance-Check. Mehrere Replicas stören sich nicht: Statuswechsel sind atomar, Meldungen werden über die Tabelle `selfservice_state` nur einmal verschickt. Ein Code-Update beendet den alten Task.
 
-## Was 0.7 nicht abdeckt
+## Was offen bleibt
 
 - Phase-0-Konfiguration bleibt nötig: `enable_tool` und `enable_skill` in Produktion aus, Request-Body-Limit am Reverse Proxy.
-- Versionierte Modellkopien, Approver je Fachbereich, Aufbewahrungsfristen und Integrationstests gegen echte Replicas folgen in Phase 2.
 - Tools als isolierte MCP-Server folgen in Phase 3.
+- Skills im Freigabe-Antrag (`share_types` mit `skill`) laufen weiter über das Original mit Drift-Erkennung, nicht über eine Kopie. Empfohlen bleibt die Skill-Einreichung.
 - Setzt Open WebUI über `CONTENT_SECURITY_POLICY` eine eigene CSP, ersetzt sie die der Portalseite. Sie muss dann Inline-Skripte und -Styles der Portalseite erlauben, sonst bleibt die Seite leer.

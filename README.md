@@ -12,7 +12,7 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 0.7.0 mit der Härtung aus Phase 1 der Sicherheitsstrategie ([docs/sicherheit.md](docs/sicherheit.md)). Gegen den Quellcode von Open WebUI 0.13.0 und 0.14.0 geprüft und mit Smoke-Tests gegen nachgebaute Schnittstellen getestet (178 Checks je Profil). Wissensdatenbank-, Freigabe- und Tool-Anträge laufen auf einer echten Instanz. Skill-Einreichung, Konnektor-Katalog und die Härtung aus 0.7 sind dort noch nicht getestet.
+> **Status:** Version 0.8.0 mit Phase 1 und 2 der Sicherheitsstrategie ([docs/sicherheit.md](docs/sicherheit.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL und Redis: je 58 von 58 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Dazu Smoke-Tests gegen nachgebaute Schnittstellen (224 Checks je Profil).
 
 ## Warum so und nicht nativ?
 
@@ -33,6 +33,7 @@ Details: [docs/architektur.md](docs/architektur.md).
 - **Tools:** Prüfung beim Einreichen ohne Ausführung (Syntax, Klasse `Tools`, Methoden, auffällige Imports und Aufrufe, `requirements` im Frontmatter), Code-Ansicht mit Zeilennummern für Admins
 - **Konnektoren:** Katalog aller Tool-Server aus `tool_server.connections` mit Anmeldeart, Zugriff, eigenem Status und den Modellen, in denen sie hinterlegt sind. Zugangsdaten und URLs sehen nur Admins (URL) bzw. niemand (Schlüssel, Header). Admins ergänzen Katalogangaben (Anbindung, Verantwortlich, Datenklasse, Hinweise), schalten Anträge pro Konnektor ab oder verbergen ihn. Zugriff beantragen für sich oder eigene Gruppen.
 - **Härtung (ab 0.7):** Guard fail-closed mit Health-Endpunkt für Readiness, Prüfung zum Freigabezeitpunkt, Approver dürfen Zielgruppen nur einschränken, atomare Anträge, Grants einzeln, Recovery unterbrochener Freigaben, Drift-Erkennung für geteilte Modelle und Konnektor-Grants, Compliance-Check der Open-WebUI-Rechte, Skill-Dateiregeln, SHA-256 im Audit-Log, Rate-Limit, CSP. Admin-Reiter „Betrieb“. Details: [docs/sicherheit.md](docs/sicherheit.md).
+- **Phase 2 (ab 0.8):** versionierte Modellfreigaben (geprüfte Kopie mit Diff, Original bleibt privat, Historie in Open WebUI), Zuständigkeiten je Zielgruppe und Konnektor, Rezertifizierung von Konnektor-Zugriffen, Aufbewahrungsfristen, SQL-Skript statt DDL zur Laufzeit, Integrationstests.
 - **Für alle Arten:** Vier-Augen-Prinzip, Inbox-Benachrichtigungen, Audit-Log als JSON auf stdout, atomare Statuswechsel über mehrere Replicas, erneute Freigabe nach Fehlern
 
 ## Kompatibilität
@@ -83,6 +84,11 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 | `skill_allow_binary` | aus | Binärdateien in Skills zulassen |
 | `skill_max_files` | 50 | Maximale Dateien je Skill |
 | `rate_limit_per_minute` | 30 | Prüf- und Antragsaufrufe je Person und Minute, 0 = aus |
+| `share_mode` | `copy` | Modelle teilen: geprüfte Kopie (`copy`) oder Original freigeben (`grant`) |
+| `publisher_user_id` | leer | Owner der Modellkopien, z. B. ein Service-Konto. Leer = freigebende Person. |
+| `retention_days` | 0 | Inhalte entschiedener Anträge nach N Tagen löschen, 0 = nie |
+| `recertify_days` | 0 | Datenverantwortliche alle N Tage an Konnektor-Zugriffe erinnern, 0 = aus |
+| `auto_migrate` | an | Tabellen beim Start selbst anlegen. Aus = `sql/postgresql/schema.sql` vorab einspielen. |
 | `notify_inbox` | an | Benachrichtigungen über die Open-WebUI-Inbox |
 
 ## Repository
@@ -95,6 +101,9 @@ docs/betrieb.md                       Replicas, Updates, Migration, Audit-Log, F
 docs/api.md                           Endpunkte des Portals und des Guards
 docs/kompatibilitaet.md               Unterschiede 0.13 / 0.14, genutzte Schnittstellen, Upgrade-Checkliste
 docs/sicherheit.md                    Härtung: Review-Befunde, Guard, Health, Drift, Recovery, Compliance-Check
+docs/integrationstests.md             Tests gegen echte Instanzen, Podman-Testumgebung
+sql/postgresql/schema.sql             Tabellen und Indizes als SQL (für auto_migrate aus)
+tests/integration/                    Integrationstest und Testumgebungen (Podman, lokal)
 tests/smoke_test.py                   Smoke-Test gegen nachgebaute Schnittstellen (Profile 0.13 und 0.14)
 ```
 
@@ -108,4 +117,4 @@ pip install "fastapi==0.136.3"                              # Profil 0.13
 python tests/smoke_test.py --profile 0.13
 ```
 
-Die Stubs unter `tests/stubs/open_webui` bilden nur die Schnittstellen nach, die die Function nutzt. Sie ersetzen keinen Test gegen eine echte Instanz.
+Die Stubs unter `tests/stubs/open_webui` bilden nur die Schnittstellen nach, die die Function nutzt. Gegen echte Instanzen prüft `tests/integration/run_integration.py`, siehe [docs/integrationstests.md](docs/integrationstests.md).

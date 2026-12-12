@@ -99,6 +99,8 @@ In der Gruppenverwaltung des Admin-Panels (Berechtigungen der Gruppe):
 3. Bei Bedarf **Modell-Autoren** und **Skill-Autoren** wie oben beschrieben anlegen.
 4. Die **IDs** von KB-Freigabe und KB-Pflege notieren. Die Valves erwarten IDs, keine Namen. Abrufbar z. B. als Admin über `GET /api/v1/groups/`.
 
+Für den Kopie-Modus zusätzlich ein Service-Konto anlegen (Admin-Panel → Benutzer, Rolle `user`, z. B. `self-service@…`). Es besitzt die veröffentlichten Modellkopien und braucht keine weiteren Rechte.
+
 ### 2. Function einspielen
 
 **Neuinstallation:**
@@ -126,6 +128,10 @@ In der Gruppenverwaltung des Admin-Panels (Berechtigungen der Gruppe):
 | `share_types` | `model` (Skills laufen über die Einreichung) |
 | `author_group_ids` | IDs der Modell- und Skill-Autorengruppen (für den Compliance-Check) |
 | `share_drift_action` | `revoke` (Standard) oder `notify` |
+| `share_mode` | `copy` (Standard ab 0.8): veröffentlichte Kopie, Original bleibt privat |
+| `publisher_user_id` | ID eines Service-Kontos als Owner der Kopien (Schritt 1) |
+| `retention_days` | Frist nach Vorgabe von Datenschutz und Revision, 0 = unbegrenzt |
+| `recertify_days` | z. B. `90`, 0 = keine Erinnerung |
 
 Alle weiteren Valves sind im [README](../README.md#valves) beschrieben. Für den ersten produktiven Stand empfiehlt die Sicherheitsstrategie `enable_tool` und `enable_skill` aus und `guard_mode` = `block`.
 
@@ -136,6 +142,8 @@ Beim Aktivieren oder Speichern hängt nur die Replica, die den Klick verarbeitet
 ```
 self-service bereit unter /self-service (guard=True/capture, arten=knowledge,share,tool,skill)
 ```
+
+Danach Zuständigkeiten im Reiter „Betrieb“ setzen, falls Fachbereiche selbst entscheiden sollen (Zielgruppe → Approver-Gruppe, Konnektor → Datenverantwortliche).
 
 Danach den Healthcheck einrichten (Quadlet und Load Balancer), siehe [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). Prüfen: `curl -s http://<replica>:8080/self-service/api/health` liefert JSON mit `"status": "ok"`.
 
@@ -201,3 +209,13 @@ Danach den Healthcheck einrichten (Quadlet und Load Balancer), siehe [sicherheit
 | 29 | Freigegebenes Modell im Workspace ändern (z. B. Systemprompt) | spätestens nach einer Stunde Status „entzogen“, Gruppe hat keinen Zugriff mehr, Inbox an Owner und Approver |
 | 30 | Einer Gruppe testweise `workspace.tools` geben, im Reiter „Betrieb“ „Rechte jetzt prüfen“ | Abweichung gelistet, Health-Warnung `policy_violations`, Inbox an Admins; danach zurücksetzen |
 | 31 | Tool freigeben ohne Haken „geprüft“ | Freigabe abgelehnt mit Hinweis |
+
+**Phase 2 (ab 0.8)**
+
+| # | Schritt | Erwartung |
+|---|---|---|
+| 32 | Modell-Autor:in beantragt die Freigabe eines eigenen Modells, Approver gibt frei | Kopie `<ID>-freigabe` mit Owner Service-Konto, Zielgruppe sieht nur die Kopie, Original bleibt privat |
+| 33 | Original ändern (Systemprompt), neuen Antrag stellen, in der Prüfkarte „Änderungen …“ öffnen | Diff zeigt alten und neuen Systemprompt; nach Freigabe Version 2, Modell-Historie der Kopie zeigt „Self-Service: Version 2“ |
+| 34 | Zielgruppe einem Fachbereich zuordnen, Antrag mit dieser Zielgruppe stellen | Inbox an den Fachbereich; zentrale Approver erhalten `403`, Fachbereich gibt frei |
+| 35 | Konnektor Datenverantwortlichen zuordnen, Zugriff beantragen und freigeben, dann im Reiter „Rezertifizierung“ entziehen | Grant verschwindet aus der Verbindung, Antragsteller:in erhält Inbox |
+| 36 | Integrationstest gegen die Testumgebung ([integrationstests.md](integrationstests.md)) | alle Prüfungen bestanden |

@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FUNCTION = ROOT / "functions" / "workspace_self_service.py"
+STUBS = str(ROOT / "tests" / "stubs")
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--profile", choices=["0.13", "0.14"], default="0.14")
@@ -112,7 +113,8 @@ class _AuditCapture(logging.Handler):
 logging.getLogger("workspace_self_service").addHandler(_AuditCapture())
 ev = mod.Event()
 F.VALVES.update(approver_group_ids="g-approve", maintainer_group_id="g-pflege", guard_mode="capture",
-                max_open_requests_per_user=50, rate_limit_per_minute=0)
+                max_open_requests_per_user=50, rate_limit_per_minute=0,
+                share_mode="grant")  # Teilen bis 0.7; Kopie-Modus testet ein eigener Abschnitt
 ev.valves = ev.Valves(**F.VALVES)
 asyncio.run(ev.event({}, __event_name__="system.startup.completed", __app__=app, __id__="workspace_self_service"))
 c = TestClient(app)
@@ -608,7 +610,7 @@ mod._is_approver = orig_is_approver
 # Health und Admin-Status
 r = c.get(f"{P}/api/health")
 check("Health ohne Anmeldung: ok, Version, Code-Hash",
-      r.status_code == 200 and r.json()["status"] == "ok" and r.json()["version"] == "0.7.0"
+      r.status_code == 200 and r.json()["status"] == "ok" and r.json()["version"] == mod.VERSION
       and r.json()["code_sha256"] == hashlib.sha256(b"# function code").hexdigest(), r.text)
 check("Health ohne personenbezogene Daten", all(k not in r.text for k in ("u-1", "anna", "Vertrieb")), r.text)
 mod._STATE["core_handler"] = False
@@ -817,6 +819,190 @@ check("Policy: Standardrechte mit sharing.models erkannt", any(x["scope"] == "St
 CFG.STORE["user.permissions"]["sharing"]["models"] = False
 G.PERMISSIONS.pop("g-sales")
 run(mod._policy_check(v))
+
+# ---------------------------------------------------------------------------
+# Phase 2 (0.8): versionierte Modellfreigaben, Zuständigkeiten, Rezertifizierung, Retention, Migration
+# ---------------------------------------------------------------------------
+import subprocess  # noqa: E402
+
+# Versionierte Modellfreigabe (Kopie)
+F.VALVES["share_mode"] = "copy"
+v = settings()
+M.MODELS["m-4"] = type(M.MODELS["m-3"])(id="m-4", name="Angebotsassistent", user_id="u-1", base_model_id="llm",
+                                        meta={"description": "Angebote", "toolIds": []}, params={"system": "Sei kurz."},
+                                        access_grants=[])
+cbody = {"kind": "share", "target_type": "model", "target_id": "m-4", "justification": "Vertrieb",
+         "audience": [{"type": "group", "id": "g-sales"}]}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=cbody)
+check("Kopie: Antrag speichert den Stand beim Einreichen", r.status_code == 200, r.text)
+c1 = r.json()["id"]
+rec_c1 = run(mod._get(c1))
+check("Kopie: Payload mit Snapshot, Hash und Ziel-ID", rec_c1["payload"]["mode"] == "copy"
+      and rec_c1["payload"]["published_id"] == "m-4-freigabe" and rec_c1["payload"]["snapshot"]["params"] == {"system": "Sei kurz."})
+d = c.get(f"{P}/api/requests/{c1}", headers=H("u-appr")).json()
+check("Kopie: Prüfung zeigt erste Veröffentlichung mit Systemprompt",
+      d["release"]["exists"] is False and any(x["field"] == "Systemprompt" and x["after"] == "Sei kurz." for x in d["release"]["changes"]), d.get("release"))
+M.MODELS["m-4"].params = {"system": "Nach dem Antrag geändert."}  # Owner ändert nach dem Einreichen
+r = c.post(f"{P}/api/requests/{c1}/approve", headers=H("u-appr"), json={})
+pub = M.MODELS.get("m-4-freigabe")
+check("Kopie: Freigabe legt Kopie mit dem eingereichten Stand an",
+      r.status_code == 200 and pub is not None and pub.params == {"system": "Sei kurz."}, r.text)
+check("Kopie: Owner = freigebende Person (publisher_user_id leer), Zielgruppe liest",
+      pub.user_id == "u-appr" and {(g.principal_type, g.principal_id) for g in pub.access_grants} == {("group", "g-sales")})
+check("Kopie: Version 1 und Historien-Eintrag", pub.meta["self_service"]["version"] == 1
+      and M.HISTORY[-1] == ("m-4-freigabe", f"Self-Service: Version 1, Antrag {c1}"))
+check("Kopie: Original bleibt privat", M.MODELS["m-4"].access_grants == [])
+it4 = next(i for i in c.get(f"{P}/api/my-items", headers=H("u-1")).json()["items"] if i["id"] == "m-4")
+check("Kopie: 'Modell freigeben' zeigt Version und Zielgruppe", it4["published"]["version"] == 1
+      and it4["published"]["audience"][0]["id"] == "g-sales", it4)
+run(ev.event({"subject": {"id": "m-4"}}, __event_name__="model.updated", __app__=app, __id__="workspace_self_service"))
+check("Kopie: Änderung am Original entzieht nichts", status_of(c1) == "approved")
+F.VALVES["publisher_user_id"] = "u-adm"
+v = settings()
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=cbody)
+c2 = r.json()["id"]
+d = c.get(f"{P}/api/requests/{c2}", headers=H("u-appr")).json()
+check("Kopie: neue Version zeigt Diff gegen die veröffentlichte Fassung",
+      d["release"]["exists"] and d["release"]["version"] == 1
+      and [x for x in d["release"]["changes"] if x["field"] == "Systemprompt"][0]["before"] == "Sei kurz.", d.get("release"))
+r = c.post(f"{P}/api/requests/{c2}/approve", headers=H("u-appr"), json={})
+pub = M.MODELS["m-4-freigabe"]
+check("Kopie: Version 2 aktualisiert dieselbe Kopie, Owner bleibt",
+      r.status_code == 200 and pub.meta["self_service"]["version"] == 2 and pub.params == {"system": "Nach dem Antrag geändert."}
+      and pub.user_id == "u-appr", r.text)
+run(mod._sweep_share_drift(v))
+check("Kopie: frühere Freigabe gilt für die neue Version (kein Entzug)", status_of(c1) == "approved" and status_of(c2) == "approved")
+pub.params = {"system": "Admin hat die Kopie direkt geändert."}
+run(ev.event({"subject": {"id": "m-4-freigabe"}}, __event_name__="model.updated", __app__=app, __id__="workspace_self_service"))
+check("Kopie: Änderung an der Kopie außerhalb des Self-Service entzieht die Freigaben",
+      status_of(c1) == "revoked" and status_of(c2) == "revoked" and pub.access_grants == [])
+M.MODELS["m-5"] = type(M.MODELS["m-3"])(id="m-5", name="Belegt", user_id="u-1", base_model_id="llm", meta={}, params={},
+                                        access_grants=[])
+M.MODELS["m-5-freigabe"] = type(M.MODELS["m-3"])(id="m-5-freigabe", name="Fremd", user_id="u-2", base_model_id="llm",
+                                                 meta={}, params={}, access_grants=[])
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**cbody, "target_id": "m-5"})
+check("Kopie: Ziel-ID fremd belegt -> 409", r.status_code == 409 and "belegt" in r.json()["detail"], r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json=cbody)
+c3 = r.json()["id"]
+rec = run(mod._get(c3))
+run(mod._set_values(c3, {"payload": {**rec["payload"], "snapshot": {**rec["payload"]["snapshot"], "name": "Manipuliert"}}}))
+r = c.post(f"{P}/api/requests/{c3}/approve", headers=H("u-appr"), json={})
+check("Kopie: Stand nach Einreichen verändert -> 409", r.status_code == 409 and "verändert" in r.json()["detail"], r.text)
+c.post(f"{P}/api/requests/{c3}/reject", headers=H("u-appr"), json={})
+F.VALVES["share_mode"] = "grant"
+F.VALVES["publisher_user_id"] = ""
+v = settings()
+
+# Zuständigkeiten je Zielgruppe und Konnektor (S15, K5)
+G.GROUPS["g-dept"] = ("Fachbereich Vertrieb", {"u-2"})
+mod._STATE["names"] = {}
+rs = {"scope_type": "group", "scope_id": "g-sales", "approver_group_id": "g-dept"}
+check("Zuständigkeiten: nur Admins", c.put(f"{P}/api/admin/responsibilities", headers=H("u-1"), json=rs).status_code == 403)
+r = c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json=rs)
+check("Zuständigkeiten: Admin ordnet Vertrieb dem Fachbereich zu", r.status_code == 200, r.text)
+check("Zuständigkeiten: unbekannte Gruppe -> 404", c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"),
+      json={**rs, "approver_group_id": "g-gibtsnicht"}).status_code == 404)
+lst = c.get(f"{P}/api/admin/responsibilities", headers=H("u-adm")).json()
+check("Zuständigkeiten: Liste zeigt Zuordnung", next(g for g in lst["groups"] if g["id"] == "g-sales")["approver_group_id"] == "g-dept")
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "Fachbereich KB", "justification": "x",
+                                                       "audience": [{"type": "group", "id": "g-sales"}]})
+fb = r.json()["id"]
+check("Zuständigkeiten: Inbox an den Fachbereich statt an zentrale Approver", N.SENT[-1][0] == {"u-2": "system.announcement"}, N.SENT[-1][0])
+me2 = c.get(f"{P}/api/me", headers=H("u-2")).json()
+check("Zuständigkeiten: Fachbereichs-Approver sieht 'Zu prüfen'", me2["is_approver"] is True)
+pend2 = c.get(f"{P}/api/requests?scope=pending", headers=H("u-2")).json()
+check("Zuständigkeiten: Fachbereich sieht nur Anträge seiner Zielgruppen",
+      any(p["id"] == fb for p in pend2["items"]) and all(any(a["id"] == "g-sales" for a in p["audience"]) for p in pend2["items"]),
+      [p["name"] for p in pend2["items"]])
+r = c.post(f"{P}/api/requests/{fb}/approve", headers=H("u-appr"), json={})
+check("Zuständigkeiten: zentrale Approver dürfen zugeordnete Gruppen nicht freigeben", r.status_code == 403
+      and "anderer Fachbereich" in r.json()["detail"], r.text)
+r = c.post(f"{P}/api/requests/{fb}/approve", headers=H("u-2"), json={})
+check("Zuständigkeiten: Fachbereich gibt frei", r.status_code == 200, r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "Gemischt", "justification": "x",
+                                                       "audience": [{"type": "group", "id": "g-sales"}, {"type": "group", "id": "g-pflege"}]})
+gm = r.json()["id"]
+r = c.post(f"{P}/api/requests/{gm}/approve", headers=H("u-2"), json={})
+check("Zuständigkeiten: Fachbereich darf fremde Zielgruppe nicht mitfreigeben", r.status_code == 403 and "KB-Pflege" in r.json()["detail"], r.text)
+r = c.post(f"{P}/api/requests/{gm}/approve", headers=H("u-2"), json={"audience": [{"type": "group", "id": "g-sales"}]})
+check("Zuständigkeiten: nach Abwählen klappt die Freigabe", r.status_code == 200, r.text)
+c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**rs, "scope_type": "connector", "scope_id": "mcp:crm"})
+c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:crm", "requestable": True})  # oben abgeschaltet
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:crm", "justification": "Angebote", "audience": []})
+crm_req = r.json()["id"]
+check("Datenverantwortliche: Inbox beim Konnektor-Antrag", r.status_code == 200 and N.SENT[-1][0] == {"u-2": "system.announcement"}, r.text)
+check("Datenverantwortliche: andere Approver dürfen nicht entscheiden",
+      c.post(f"{P}/api/requests/{crm_req}/approve", headers=H("u-appr"), json={}).status_code == 403)
+r = c.post(f"{P}/api/requests/{crm_req}/approve", headers=H("u-2"), json={})
+check("Datenverantwortliche: geben Konnektor-Zugriff frei", r.status_code == 200
+      and {"principal_type": "user", "principal_id": "u-3", "permission": "read"} in conn_cfg("crm")["access_grants"], r.text)
+
+# Rezertifizierung (K5)
+check("Rezertifizierung: Reiter für Datenverantwortliche", c.get(f"{P}/api/me", headers=H("u-2")).json()["recert"] is True
+      and c.get(f"{P}/api/me", headers=H("u-3")).json()["recert"] is False)
+rc = c.get(f"{P}/api/recert", headers=H("u-2")).json()["items"]
+check("Rezertifizierung: Liste nur eigener Konnektoren", [x["key"] for x in rc] == ["mcp:crm"]
+      and any(g["request_id"] == crm_req for g in rc[0]["grants"]), rc)
+check("Rezertifizierung: Fremde dürfen nicht entziehen",
+      c.post(f"{P}/api/recert/{crm_req}/revoke", headers=H("u-3"), json={}).status_code == 403)
+crm_key = next(cn for cn in CFG.STORE["tool_server.connections"] if (cn.get("info") or {}).get("id") == "crm")["key"]
+r = c.post(f"{P}/api/recert/{crm_req}/revoke", headers=H("u-2"), json={"comment": "nicht mehr nötig"})
+check("Rezertifizierung: Entzug entfernt nur diesen Grant", r.status_code == 200 and status_of(crm_req) == "revoked"
+      and {"principal_type": "user", "principal_id": "u-3", "permission": "read"} not in conn_cfg("crm")["access_grants"]
+      and any(g["principal_id"] == "g-sales" for g in conn_cfg("crm")["access_grants"]), conn_cfg("crm"))
+check("Rezertifizierung: Zugangsdaten unverändert, Antragsteller:in informiert",
+      crm_key == "GEHEIM-CRM" and N.SENT[-1][0] == {"u-3": "system.announcement"} and "nicht mehr nötig" in N.SENT[-1][2]["message"])
+check("Rezertifizierung: zweiter Entzug -> 409", c.post(f"{P}/api/recert/{crm_req}/revoke", headers=H("u-2"), json={}).status_code == 409)
+check("Rezertifizierung: 'Meine Anträge' zeigt den Grund",
+      next(m for m in mine("u-3") if m["id"] == crm_req)["recert"]["comment"] == "nicht mehr nötig")
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:crm", "justification": "neu", "audience": []})
+c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-2"), json={})
+F.VALVES["recertify_days"] = 30
+v = settings()
+sent = len(N.SENT)
+n1, n2 = run(mod._recert_remind(v)), run(mod._recert_remind(v))
+check("Rezertifizierung: Erinnerung einmal je Frist", n1 == 1 and n2 == 0 and len(N.SENT) == sent + 1
+      and N.SENT[-1][0] == {"u-2": "system.announcement"}, (n1, n2))
+F.VALVES["recertify_days"] = 0
+c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**rs, "approver_group_id": ""})
+c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**rs, "scope_type": "connector", "scope_id": "mcp:crm", "approver_group_id": ""})
+v = settings()
+
+# Aufbewahrungsfristen (S13)
+tool_rec = next(x for x in run(mod._list(mod.T.c.kind == "tool", mod.T.c.status == "approved")) if x["target_id"] == "wetter_abfrage")
+run(mod._set_values(tool_rec["id"], {"decided_at": 1000}))
+F.VALVES["retention_days"] = 30
+v = settings()
+n = run(mod._purge(v))
+pr = run(mod._get(tool_rec["id"]))
+check("Retention: Code, Fundstellen und Begründung gelöscht, Hash und Zählungen bleiben",
+      n >= 1 and "content" not in pr["payload"] and pr["payload"]["sha256"] and pr["justification"] == ""
+      and "flags" not in pr["payload"]["analysis"] and pr["payload"]["analysis"]["flag_count"] >= 1, pr["payload"])
+check("Retention: zweiter Lauf ändert nichts", run(mod._purge(v)) == 0)
+check("Retention: offene Anträge bleiben", all(x["justification"] for x in run(mod._list(mod.T.c.status == "pending"))))
+F.VALVES["retention_days"] = 0
+v = settings()
+
+# Trennbare Migrationen
+out = subprocess.run([sys.executable, str(ROOT / "sql" / "generate_schema.py"), "--check"], capture_output=True, text=True,
+                     env={**os.environ, "PYTHONPATH": STUBS})
+check("SQL-Skript sql/postgresql/schema.sql ist aktuell", out.returncode == 0, out.stdout + out.stderr)
+mod._STATE["table_ready"] = False
+run(mod._ensure_table(False))
+check("auto_migrate aus: vollständiges Schema erkannt", mod._STATE["schema_error"] is None and mod._STATE["unique_indexes"] is True)
+mod.T_RESP.drop(engine)
+mod._STATE["table_ready"] = False
+run(mod._ensure_table(False))
+code, hb = run(mod._health())
+check("auto_migrate aus: fehlende Tabelle -> Health 503 schema_missing", code == 503 and "schema_missing" in hb["problems"]
+      and "selfservice_responsibility" in mod._STATE["schema_error"], hb)
+mod._STATE["table_ready"] = False
+run(mod._ensure_table(True))
+check("auto_migrate an: Tabelle wieder angelegt", mod._STATE["schema_error"] is None and mod._STATE["table_ready"])
+r = c.post(f"{P}/api/admin/maintenance", headers=H("u-adm"))
+check("Wartung per Admin-Endpunkt", r.status_code == 200 and {"reconciled", "drift", "purged"} <= set(r.json()), r.text)
+check("Wartung: nur Admins", c.post(f"{P}/api/admin/maintenance", headers=H("u-1")).status_code == 403)
+
 
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten

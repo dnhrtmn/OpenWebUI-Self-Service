@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 – 2026-12-12 (Phase 2 der Sicherheitsstrategie)
+
+- **Versionierte Modellfreigaben (S03):** neuer Standard `share_mode = copy`. Der Antrag speichert einen Schnappschuss, die Prüfkarte zeigt den Diff zur veröffentlichten Fassung, die Freigabe schreibt eine Kopie `<ID>-freigabe` (Owner `publisher_user_id`). Jede neue Freigabe ist eine neue Version derselben Kopie mit Eintrag in der Modell-Historie von Open WebUI. Das Original bleibt privat. `share_mode = grant` behält das Verhalten bis 0.7.
+- **Zuständigkeiten (S15):** Zielgruppe → Approver-Gruppe des Fachbereichs, Konnektor → Datenverantwortliche. Prüfliste, Freigaberecht und Inbox richten sich danach. Pflege im Reiter „Betrieb“, Tabelle `selfservice_responsibility`.
+- **Rezertifizierung (K5):** Reiter „Rezertifizierung“ für Datenverantwortliche und Admins, Entzug einzelner Konnektor-Zugriffe, Erinnerung per Inbox (`recertify_days`).
+- **Aufbewahrungsfristen (S13):** `retention_days` löscht Code, Skill-Dateien, Fundstellen und Begründung entschiedener Anträge; Hash, Zählungen und Entscheidung bleiben.
+- **Migrationen:** `sql/postgresql/schema.sql` (erzeugt mit `sql/generate_schema.py`), Valve `auto_migrate`, Health `schema_missing`.
+- **Wartung:** `POST /api/admin/maintenance` und Knopf im Reiter „Betrieb“.
+- **Integrationstests** gegen echte Instanzen (`tests/integration/`): je 58 Prüfungen gegen Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL 16 und Redis 7 bestanden. Testumgebungen für Podman und ohne Container.
+
 ## 0.7.0 – 2026-12-12 (Härtung, Phase 1 der Sicherheitsstrategie)
 
 - **Guard fail-closed (S04):** hängt nicht mehr am Aktiv-Status der Function, Fehler beim Lesen von Valves oder Gruppen ergeben `503`, ungültige Valves schalten auf `block`. Neues Valve `portal_enabled`. Neues Abbau-Verfahren (erst `guard_native_create` aus).

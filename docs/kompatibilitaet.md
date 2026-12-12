@@ -1,5 +1,7 @@
 # Kompatibilität
 
+Ab 0.8 zusätzlich gegen laufende Instanzen 0.13.0 und 0.14.0 getestet (zwei Replicas, PostgreSQL, Redis), siehe [integrationstests.md](integrationstests.md).
+
 Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 
 ## Unterschiede 0.13 / 0.14
@@ -33,7 +35,7 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | `open_webui.models.functions` | `Functions.get_function_by_id`, `Functions.get_function_valves_by_id` |
 | `open_webui.models.groups` | `Groups.get_groups_by_member_id`, `get_group_user_ids_by_id`, `get_all_groups`, `add_users_to_group` |
 | `open_webui.models.knowledge` | `KnowledgeForm`, `Knowledges.insert_new_knowledge`, `Knowledges.get_knowledge_by_id`, ORM-Klasse `Knowledge` (Abgleich, optional) |
-| `open_webui.models.models` | `Models.get_models`, `get_all_models`, `get_model_by_id`, `update_model_updated_at_by_id` |
+| `open_webui.models.models` | `Models.get_models`, `get_all_models`, `get_model_by_id`, `update_model_updated_at_by_id`; ab 0.8 `ModelForm`, `Models.insert_new_model`, `Models.update_model_by_id` (legt einen Historien-Eintrag an) |
 | `open_webui.models.notifications` | `insert_notifications`, `emit_changes` |
 | `open_webui.models.skills` | `SkillForm`, `Skills.get_skills`, `get_skill_by_id`, `get_skill_by_name` |
 | `open_webui.models.teams` (ab 0.14, optional) | `Teams.get_teams_by_member_id`, `Teams.get_all_teams` |
@@ -61,4 +63,5 @@ Vor jedem Upgrade von Open WebUI:
 7. **Event-Namen (Katalog):** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
 8. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
 9. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
-10. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
+10. **Integrationstest:** `tests/integration/run_integration.py` gegen die neue Version in der Testumgebung, siehe [integrationstests.md](integrationstests.md).
+11. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
