@@ -27,13 +27,13 @@
 <p><button type="submit">Freigabe beantragen</button></p></form></section>
 
 <section data-tab="tool" hidden><h2>Tool einreichen</h2>
-<p class="muted small">Tools sind Python-Code, der auf dem Server l&auml;uft. Ein Admin pr&uuml;ft den Code und installiert das Tool. Sie erhalten danach Lesezugriff, &Auml;nderungen laufen &uuml;ber eine neue Einreichung.</p>
+<p class="muted small">Reichen Sie Code oder einen Entwurf f&uuml;r ein Tool ein. Das Portal installiert nichts: Das AI-Team pr&uuml;ft die Einreichung und setzt das Tool selbst um, zum Beispiel als MCP-Server. Sie werden &uuml;ber die Entscheidung informiert.</p>
 <form id="f-tool">
-<div class="row"><div><label for="tl-id">Tool-ID *</label><input id="tl-id" type="text" maxlength="64" placeholder="z. B. wetter_abfrage" required></div>
+<div class="row"><div><label for="tl-id">Tool-ID (Vorschlag) *</label><input id="tl-id" type="text" maxlength="64" placeholder="z. B. wetter_abfrage" required></div>
 <div><label for="tl-name">Name *</label><input id="tl-name" type="text" maxlength="120" required></div></div>
 <label for="tl-desc">Beschreibung</label><textarea id="tl-desc" maxlength="2000"></textarea>
 <label for="tl-just">Begr&uuml;ndung / Einsatzzweck *</label><textarea id="tl-just" maxlength="2000" required></textarea>
-<label>Lesezugriff f&uuml;r Gruppen / Teams</label><div class="groups" data-aud="tool"></div>
+<label>Wer soll das Tool nutzen? (Gruppen / Teams)</label><div class="groups" data-aud="tool"></div>
 <label for="tl-code">Code *</label><textarea id="tl-code" class="code" spellcheck="false" required></textarea>
 <div id="tl-analysis" class="small"></div>
 <p><button type="button" class="sec" id="tl-check">Code pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>

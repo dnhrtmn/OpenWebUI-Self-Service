@@ -44,7 +44,7 @@ class ResponsibilityBody(BaseModel):
 class DecisionBody(BaseModel):
     comment: str = Field(default="", max_length=2000)
     audience: Optional[list[AudienceRef]] = None  # nur einschränken; erweitern nur Admins
-    confirm: bool = False  # Tools/Skills: Inhalt und alle Hinweise geprüft
+    confirm: bool = False  # Skills: alle Dateien und Hinweise geprüft (CONFIRM_KINDS)
 
 
 class AnalyzeBody(BaseModel):

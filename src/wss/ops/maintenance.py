@@ -1,14 +1,15 @@
 """Hintergrund-Task je Replica.
 
-Abgleich hängender Freigaben alle MAINT_INTERVAL Sekunden, stündlich zusätzlich Drift,
-Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check und Aufbewahrung."""
+Alle MAINT_INTERVAL Sekunden: Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
+Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check
+und Aufbewahrung."""
 
 import asyncio
 import time
 
 from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, _STATE, log, _now
 from ..settings import _kind_enabled, _settings
-from ..recert import _recert_remind
+from ..recert import _recert_remind, _resume_revocations
 from .recovery import _reconcile
 from .drift import _check_connector_grants, _sweep_share_drift
 from .policy import _policy_check
@@ -16,7 +17,7 @@ from .retention import _purge
 
 
 async def _maintenance_once(v: dict, hourly: bool) -> dict:
-    out = {"reconciled": await _reconcile(v)}
+    out = {"reconciled": await _reconcile(v), "revocations_resumed": await _resume_revocations(v)}
     if hourly:
         out["drift"] = await _sweep_share_drift(v)
         if _kind_enabled("connector", v):

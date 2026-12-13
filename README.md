@@ -6,20 +6,20 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 |---|---|---|
 | **Wissensdatenbank** | Wissensdatenbank wird angelegt, Antragsteller:in wird Owner, Zielgruppen bekommen Lesezugriff | Approver-Gruppe |
 | **Freigabe für ein Modell** | Ein eigenes, bisher privates Modell wird mit Gruppen/Teams geteilt (Lesezugriff) | Approver-Gruppe |
-| **Tool-Einreichung** | Der eingereichte Python-Code wird als Tool installiert. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff. | nur Admins |
+| **Tool-Einreichung** | Ab 1.0 nur Einreichung: Admins nehmen Code oder Entwurf an, das AI-Team setzt das Tool selbst um (z. B. als MCP-Server). Das Portal installiert nichts und lädt keinen Code. | nur Admins |
 | **Skill-Einreichung** | Ein eigener Skill oder eine eingefügte `SKILL.md` wird nach Inhaltsprüfung als neuer Skill veröffentlicht. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff. | nur Admins |
 | **Konnektor-Zugriff** | Die Person oder gewählte Gruppen bekommen Lesezugriff auf einen bestehenden MCP- oder OpenAPI-Tool-Server. Die Function ergänzt dazu die Zugriffsrechte der Verbindung. | Admins (umstellbar auf Approver) |
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 0.9.0 mit Phase 1 und 2 der Sicherheitsstrategie ([docs/sicherheit.md](docs/sicherheit.md)), Quellcode ab 0.9 in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL und Redis: je 58 von 58 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Dazu Smoke-Tests gegen nachgebaute Schnittstellen (226 Checks je Profil).
+> **Status:** Version 1.0.0, Stabilisierung nach der Aufwand-Nutzen-Bewertung des Security-Reviews ([docs/sicherheit.md](docs/sicherheit.md)). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL und Redis: je 64 von 64 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Smoke-Tests gegen nachgebaute Schnittstellen (247 Checks je Profil) und CI bei jedem Push.
 
 ## Warum so und nicht nativ?
 
 - **Wissensdatenbanken:** `workspace.knowledge` schaltet Oberfläche und Anlegen gleichzeitig frei. Eine eigene „Anlegen“-Berechtigung gibt es nicht. Deshalb fängt ein Guard den nativen Create-Endpunkt ab.
 - **Modelle:** Ein privates Modell ist nur für die Person selbst sichtbar. Geregelt wird deshalb das **Teilen**, über das native Recht `sharing.models` (aus) und einen Freigabe-Antrag im Portal. Eigene Modelle bauen nur ausgewählte Personen (Autorengruppe).
 - **Skills:** Skills werden in Chats automatisch angeboten und können das Modell anleiten, Skripte oder Befehle mit den Werkzeugen der Nutzer:innen auszuführen. Sie laufen deshalb wie Tools über eine **Einreichung mit Admin-Prüfung**. Veröffentlicht wird eine geprüfte Fassung mit Admin als Owner, spätere Änderungen am Original wirken nicht nach.
-- **Tools:** Tools sind Python-Code, der im Open-WebUI-Prozess läuft, schon beim Anlegen und bei jeder Änderung. Nutzer:innen bekommen deshalb kein `workspace.tools`. Sie reichen Code ein, Admins prüfen und installieren.
+- **Tools:** Tools sind Python-Code, der im Open-WebUI-Prozess läuft, schon beim Anlegen und bei jeder Änderung. Nutzer:innen bekommen deshalb kein `workspace.tools`. Sie reichen Code ein, Admins prüfen, und das AI-Team setzt das Tool selbst um. Das Portal ist keine Plattform zur Ausführung von Code.
 - **Konnektoren:** Wer welchen Tool-Server nutzen darf, steht nur in den Admin-Einstellungen. Ob ein Konnektor in einem Modell hinterlegt ist, sieht man nur im Modell-Editor. Fehlt der Zugriff, überspringt Open WebUI den Konnektor im Chat ohne Hinweis. Der Katalog macht das sichtbar, der Antrag ersetzt das manuelle Nachtragen von Gruppen.
 
 Details: [docs/architektur.md](docs/architektur.md).
@@ -99,6 +99,8 @@ src/wss/                              Quellcode der Function in Modulen (ab 0.9)
 ui/                                   Portalseite: index.html, style.css, app.js
 tools/build.py                        baut die Function aus src/ und ui/, prüft Regeln, ordnet Traceback-Zeilen zu
 tools/compare_ast.py                  Vergleich zweier Fassungen auf Syntaxbaum-Ebene (Reviews)
+tools/check.sh                        alle Prüfungen für jeden Commit (lokal und in der CI)
+.github/workflows/ci.yml              CI: Build, Build-Regeln, SQL-Schema, Smoke-Tests beider Profile
 docs/entwicklung.md                   Aufbau der Quellen, Build, Regeln, Fehlersuche
 docs/architektur.md                   Entscheidungen, Abläufe, Datenmodell, Sicherheit
 docs/installation.md                  Rechtekonzept, Installation, Abnahmetest
@@ -118,6 +120,8 @@ tests/test_build.py                   Test der Build-Regeln
 ## Tests
 
 ```bash
+tools/check.sh                                              # alles, was auch die CI prüft
+
 python tools/build.py --check && python tests/test_build.py # Bundle aktuell, Build-Regeln (ohne Pakete)
 
 pip install -r tests/requirements.txt "fastapi==0.163.2"   # Profil 0.14

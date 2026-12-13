@@ -173,6 +173,26 @@ async def _list(*where, limit: int = 200, offset: int = 0) -> list[dict]:
         return [_row(r) for r in (await db.execute(q)).all()]
 
 
+# Kleine Payload-Felder, die Listen brauchen. Code, Dateien und Snapshots bleiben in der Datenbank (S34).
+LIST_PAYLOAD_KEYS = ("analysis", "sha256", "drift", "mode", "published_id", "version", "purged_at", "recert",
+                     "missing", "source_skill_id", "personal", "type", "interrupted")
+
+
+async def _list_light(*where, limit: int = 200, offset: int = 0) -> list[dict]:
+    """Wie _list, aber die Payload nur mit LIST_PAYLOAD_KEYS, direkt in SQL ausgelesen."""
+    cols = [c for c in T.c if c.name != "payload"] + [T.c.payload[k].label(f"payload__{k}") for k in LIST_PAYLOAD_KEYS]
+    async with get_async_db_context() as db:
+        q = select(*cols).where(*where).order_by(T.c.created_at.desc()).limit(limit).offset(offset)
+        out = []
+        for r in (await db.execute(q)).all():
+            d = dict(r._mapping)
+            light = {k: d.pop(f"payload__{k}") for k in LIST_PAYLOAD_KEYS}
+            d["payload"] = {k: x for k, x in light.items() if x is not None}
+            d["kind"] = d.get("kind") or "knowledge"
+            out.append(d)
+        return out
+
+
 async def _count(*where) -> int:
     async with get_async_db_context() as db:
         return int((await db.execute(select(func.count()).select_from(T).where(*where))).scalar() or 0)

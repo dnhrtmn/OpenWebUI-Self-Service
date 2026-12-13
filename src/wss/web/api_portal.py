@@ -4,7 +4,7 @@ import json
 
 from fastapi import Depends, HTTPException, Request
 
-from ..core import ADMIN_KINDS, KINDS
+from ..core import CONFIRM_KINDS, KINDS
 from ..settings import _kind_enabled, _settings
 from ..access import (
     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
@@ -38,7 +38,7 @@ def _routes_portal(router, prefix: str) -> None:
             "skill_max_kb": v["skill_max_kb"],
             "connector_reviewers": v.get("connector_reviewers", "admins"),
             "is_admin": user.role == "admin",
-            "confirm_kinds": list(ADMIN_KINDS),
+            "confirm_kinds": list(CONFIRM_KINDS),
         }
 
     # ---- Konnektor-Katalog ----

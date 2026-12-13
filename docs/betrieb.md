@@ -57,6 +57,17 @@ Health-Endpunkt, Readiness und Podman-Healthcheck: siehe [sicherheit.md](sicherh
 
 Reiner Umbau des Quellcodes, kein geändertes Verhalten, keine neuen Tabellen oder Valves. Eingespielt wird wie bisher `functions/workspace_self_service.py`. Die Datei ist jetzt gebaut (aus `src/wss/` und `ui/`, siehe [entwicklung.md](entwicklung.md)), deshalb ändert sich `code_sha256`.
 
+### Update auf 1.0.0
+
+Stabilisierung nach der Aufwand-Nutzen-Bewertung des Security-Reviews. Keine neuen Tabellen, Spalten oder Valves.
+
+- **Tools werden nicht mehr installiert.** Annehmen übergibt die Einreichung an das AI-Team, das das Tool selbst umsetzt (z. B. als MCP-Server). Bereits installierte Tools bleiben unverändert. Im Portal heißt der Knopf „annehmen“, der Status „angenommen“.
+- **Ungültige Valves schalten das Portal ab** (bisher lief es mit Standardwerten weiter). Health `error` mit `valves_invalid`, der Guard sperrt.
+- **Konnektor-Zugriffe:** Freigabe und Entzug schreiben die Verbindungsliste jetzt in einer Transaktion mit Zeilensperre. Parallele Freigaben auf mehreren Replicas und gleichzeitiges Speichern in den Admin-Einstellungen überschreiben sich nicht mehr gegenseitig.
+- **Entzug** läuft über den neuen Status `revoking`. Hängt ein Entzug (Replica abgestürzt), setzt die Wartung ihn nach 10 Minuten fort; Health warnt mit `revocation_stuck`, wenn das auch nach 20 Minuten nicht geklappt hat.
+- **Modellkopien:** Erreicht eine Kopie mehrere Fachbereiche, geben neue Versionen nur noch die zentralen Approver frei. Eine vorhandene Kopie `<ID>-freigabe` muss `publisher_user_id` oder einer Person gehören, die eine Freigabe dieser Kopie entschieden hat, sonst `409`.
+- Rolling Restart wie immer. Wer eine interne CI nutzt: `tools/check.sh` dort aufrufen.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:
@@ -99,17 +110,17 @@ AUDIT {"component": "workspace_self_service", "action": "approved", "kind": "too
 | `action` | Auslöser |
 |---|---|
 | `submitted` | Antrag über das Portal oder den abgefangenen nativen Dialog |
-| `approved` | Freigabe erfolgreich (Wissensdatenbank angelegt, Freigabe gesetzt, Tool installiert bzw. Skill veröffentlicht) |
+| `approved` | Freigabe erfolgreich (Wissensdatenbank angelegt, Freigabe gesetzt, Skill veröffentlicht; Tool ab 1.0 angenommen, nicht installiert) |
 | `rejected` | Ablehnung |
 | `withdrawn` | Antragsteller:in hat zurückgezogen |
 | `failed` | Ausführung der Freigabe fehlgeschlagen (mit `detail`) |
 | `connector_meta` | Admin hat Katalogangaben gespeichert |
-| `connector_write` | vor dem Schreiben einer Konnektor-Freigabe: `grants_before`, `grants_added`, `list_sha256_before`, `list_sha256_after` |
+| `connector_write` | vor dem Schreiben einer Konnektor-Freigabe bzw. eines Entzugs: `grants_before`, `grants_added` bzw. `grants_removed`, `list_sha256_before`, `list_sha256_after` |
 | `reconciled_approved`, `reconciled_failed` | Abgleich einer unterbrochenen Freigabe |
 | `revoked_drift` | Freigabe nach Änderung des Objekts entzogen (`revoked` = entzogene Grants) |
 | `drift_notified` | Änderung gemeldet (`share_drift_action = notify`) |
 | `revoked_externally` | Konnektor-Grant nicht mehr in den Verbindungen (`missing`) |
-| `revoked_recert` | Zugriff bei der Rezertifizierung entzogen (`comment`) |
+| `revoked_recert` | Zugriff bei der Rezertifizierung entzogen (`comment`; ab 1.0 `resumed`, wenn die Wartung den Entzug fortgesetzt hat) |
 | `responsibility` | Admin hat eine Zuständigkeit gesetzt oder entfernt |
 | `purged` | Inhalte nach `retention_days` gelöscht (`count`) |
 
@@ -145,7 +156,7 @@ JOIN "user" u      ON u.id = r.user_id
 LEFT JOIN "user" a ON a.id = r.decided_by
 ORDER BY r.created_at DESC;
 
--- Freigegebener Tool-Code (Revision: was genau wurde installiert?)
+-- Angenommener Tool-Code (was genau wurde eingereicht und übernommen?)
 SELECT target_id, to_timestamp(decided_at), payload->>'content'
 FROM kb_selfservice_request WHERE kind = 'tool' AND status = 'approved';
 
@@ -192,7 +203,9 @@ Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<strin
 | Konnektor fehlt im Katalog | deaktiviert, verborgen oder Valve `enable_connector` aus | Admin-Ansicht im Portal prüfen |
 | Nicht-Admins erhalten `503` beim Anlegen einer Wissensdatenbank | Guard kann Valves oder Gruppen nicht lesen (Datenbank) | Log auf `Guard ohne Entscheidungsgrundlage` prüfen |
 | Health meldet `valves_invalid` | gespeicherte Valves passen nicht zum Schema (z. B. Text statt Zahl) | Valves korrigieren; bis dahin gelten Standardwerte, Guard im Modus `block` |
-| Freigabe endet mit `400` „Bitte bestätigen …“ | Tool- und Skill-Freigaben brauchen die Bestätigung | Haken in der Prüfkarte setzen |
+| Freigabe endet mit `400` „Bitte bestätigen …“ | Skill-Freigaben brauchen die Bestätigung | Haken in der Prüfkarte setzen |
+| Health-Warnung `revocation_stuck` | Entzug hängt auf `revoking`, auch die Wartung konnte ihn nicht abschließen (z. B. Datenbank nicht erreichbar) | Log `Entzug … nicht fortgesetzt` prüfen, Ursache beheben, `POST /api/admin/maintenance` |
+| Prüfkarte zeigt „Freigabe unterbrochen“ | Replica während der Freigabe abgebrochen, der Abgleich fand kein Ergebnis | Ist-Zustand in Open WebUI prüfen, dann erneut freigeben oder ablehnen. Es gibt keinen automatischen Neuversuch. |
 | Freigabe endet mit `409` „nicht mehr Mitglied in …“ | Antragsteller:in hat die Gruppe verlassen | Zielgruppe in der Prüfkarte abwählen oder ablehnen |
 | Freigabe endet mit `403` „nur einschränken“ | Approver hat eine Zielgruppe ergänzt | nur Admins dürfen erweitern |
 | Freigabe endet mit `409` „Inhalt wurde … verändert“ | Antragsdaten in der Datenbank wurden geändert | ablehnen, Vorfall prüfen |
@@ -214,4 +227,4 @@ Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<strin
 3. Healthcheck auf `/self-service/api/health` aus Load Balancer und Quadlet entfernen.
 4. Function löschen und alle Replicas neu starten, damit die Routen verschwinden.
 5. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`, `DROP TABLE selfservice_connector_meta;`, `DROP TABLE selfservice_state;` und `DROP TABLE selfservice_responsibility;`. Veröffentlichte Modellkopien (`…-freigabe`) bleiben als normale Modelle bestehen.
-6. Angelegte Wissensdatenbanken, gesetzte Freigaben, installierte Tools, veröffentlichte Skills und Konnektor-Zugriffe bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.
+6. Angelegte Wissensdatenbanken, gesetzte Freigaben, bis 0.9 installierte Tools, veröffentlichte Skills und Konnektor-Zugriffe bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.

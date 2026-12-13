@@ -1,6 +1,26 @@
 # Sicherheit und Härtung
 
-Version 0.7.0 setzt Phase 1, Version 0.8.0 Phase 2 der Sicherheitsstrategie zur Security-Review vom 12.12.2026 um (geprüfter Stand dort: 0.5.0). Diese Seite beschreibt, was die Function selbst absichert und was im Betrieb dazugehört.
+Version 0.7.0 setzt Phase 1, Version 0.8.0 Phase 2 der Sicherheitsstrategie zur Security-Review vom 12.12.2026 um (geprüfter Stand dort: 0.5.0). Version 1.0.0 setzt die Stabilisierung aus der Aufwand-Nutzen-Bewertung vom 13.12.2026 um. Diese Seite beschreibt, was die Function selbst absichert und was im Betrieb dazugehört.
+
+## Stabilisierung (1.0.0)
+
+Leitlinie der Bewertung: wenige Befunde mit hohem realem Schadenspotenzial und geringem Aufwand beheben, komplexere Risiken über Konfiguration, vorhandene Plattformkomponenten und klare Zuständigkeiten abdecken. Die Function soll keine eigene Governance-Plattform werden.
+
+| Nr. | Befund | Umsetzung in 1.0 | Nachweis |
+|---|---|---|---|
+| S01/S02 | Tool-Code läuft im Open-WebUI-Prozess | Tools werden nur noch eingereicht und angenommen, nie installiert oder geladen. Umsetzung durch das AI-Team, z. B. als MCP-Server | Smoke- und Integrationstest „nichts installiert“ |
+| S21 | Unsichere Rückfallwerte | Ungültige Valves schalten das Portal ab, Guard sperrt, Health `error` | Smoke-Test |
+| S28 | Fachbereichsübergreifende Modelländerung | Erreicht eine Modellkopie nach der Freigabe mehr als einen Fachbereich (bisherige und neue Zielgruppen), entscheidet die zentrale Freigabe | Smoke-Test |
+| S29 | Owner der Modellkopie nicht geprüft | Vorhandene Kopie muss `publisher_user_id` oder einer Person gehören, die eine Freigabe dieser Kopie entschieden hat. Vorab angelegte Kopien werden nicht übernommen | Smoke- und Integrationstest |
+| S34 | Prüfliste lädt große Payloads | Rolle vor der Abfrage, Listen lesen nur die nötigen Felder per SQL, Tool-/Skill-Einreichungen nur für Admins | Smoke- und Integrationstest (PostgreSQL) |
+| S17 | Diff abgeschnitten | Vollständige Werte und Zeilen-Diff für lange Felder | Smoke-Test |
+| S30 | Skill-Abgleich nur über SKILL.md | Recovery und Idempotenz vergleichen alle Dateien | Smoke-Test |
+| S16/S33 | Entzug nicht zuverlässig | Status `revoking`, Fortsetzen durch die Wartung, Health-Warnung, Grants anderer aktiver Anträge bleiben | Smoke- und Integrationstest |
+| – | Parallele Konnektor-Freigaben | Lesen, Ändern und Schreiben von `tool_server.connections` in einer Transaktion mit Zeilensperre | Integrationstest: vier Freigaben gleichzeitig auf zwei Replicas. Mit 0.9 gingen in fünf Runden 10 von 20 (0.14) bzw. 11 von 20 (0.13) Grants verloren, mit 1.0 keiner |
+| S09/S20/S26/S35 | Recovery-Engine | Keine Lease/Heartbeat-Engine: unterbrochene Freigaben landen sichtbar als „unterbrochen“ bei den Prüfenden, kein automatischer Neuversuch | Smoke- und Integrationstest |
+| S40 | Keine CI | `tools/check.sh` und `.github/workflows/ci.yml`: Build, Build-Regeln, SQL-Schema, Smoke-Tests beider Profile bei jedem Push. Integrationstests bei Releases und Open-WebUI-Upgrades | GitHub Actions |
+
+Bewusst zurückgestellt: eigene Sandbox für Tools, mehrstufige Genehmigungen, eine allgemeine Recovery-Engine, ein Grant-Journal für Konnektoren, Skalierung über 5.000 Freigaben (Warnung reicht), weitere Build-Prüfungen bei Gelegenheit. Gegen bösartige Admins schützt die Function nicht: Ein Open-WebUI-Admin kann ohnehin alles ändern.
 
 ## Phase 2 (0.8.0)
 
@@ -19,7 +39,7 @@ Version 0.7.0 setzt Phase 1, Version 0.8.0 Phase 2 der Sicherheitsstrategie zur 
 
 | Nr. | Befund | Umsetzung in 0.7 | Valve / Endpunkt |
 |---|---|---|---|
-| S01 | Tool-Code läuft im Open-WebUI-Prozess | unverändert, in Produktion `enable_tool` aus. Isolierte MCP-Server sind Phase 3. | `enable_tool` |
+| S01 | Tool-Code läuft im Open-WebUI-Prozess | unverändert, in Produktion `enable_tool` aus. Isolierte MCP-Server sind Phase 3. Ab 1.0 installiert die Function keine Tools mehr. | `enable_tool` |
 | S02 | Statische Analyse ist keine Sicherheitsgrenze | Oberfläche nennt sie „Hinweise, keine Sicherheitsprüfung“, Hinweise mit hohem Risiko markiert, Freigabe nur mit Bestätigung, SHA-256 des Inhalts in Prüfung und Audit-Log | `confirm` beim Freigeben |
 | S03 | Geteilte Modelle bleiben änderbar | Drift-Erkennung: Fingerabdruck bei Freigabe, Abgleich bei `model.updated`/`skill.updated` und stündlich, Freigabe wird entzogen | `share_drift_action` |
 | S04 | Guard fällt offen aus | Guard hängt nicht am Aktiv-Status, Fehler ergeben `503`, ungültige Valves schalten auf `block`, Health-Endpunkt für Readiness | `portal_enabled`, `/api/health` |

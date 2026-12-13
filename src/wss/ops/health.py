@@ -1,6 +1,7 @@
 """Zustand für /api/health und den Admin-Status, ohne personenbezogene Daten."""
 
-from ..core import _STATE, VERSION, log, _now
+from ..core import RECOVERY_AFTER, _STATE, VERSION, log, _now
+from ..db import T, _list
 from ..settings import _settings
 
 
@@ -27,6 +28,12 @@ async def _health() -> tuple[int, dict]:
         warnings.append("portal_disabled")
     if _STATE["unique_indexes"] is False:
         warnings.append("unique_indexes_missing")
+    try:  # Entzug, den auch die Wartung nicht abschließen konnte (S16/S33)
+        if any(int(((r.get("payload") or {}).get("recert") or {}).get("at") or 0) < _now() - 2 * RECOVERY_AFTER
+               for r in await _list(T.c.status == "revoking", limit=50)):
+            warnings.append("revocation_stuck")
+    except Exception as e:
+        log.warning("self-service: Health ohne Entzugsstatus: %s", e)
     policy = _STATE["policy"]
     if policy and policy["violations"]:
         warnings.append("policy_violations")

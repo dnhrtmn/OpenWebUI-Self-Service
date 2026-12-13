@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.0 – 2026-12-13 (Stabilisierung)
+
+Umsetzung des pragmatischen Backlogs aus der Aufwand-Nutzen-Bewertung des Security-Reviews: wenige Befunde mit hohem realem Risiko beheben, keine neue Plattform bauen. Keine neuen Tabellen, Spalten oder Valves.
+
+- **Tools nur noch einreichen (S01/S02):** Annehmen legt nichts an und lädt keinen Code, das AI-Team setzt das Tool selbst um (z. B. als MCP-Server). Keine Bestätigung mehr nötig, die Tool-ID ist ein Vorschlag. Bereits installierte Tools bleiben.
+- **Konnektor-Schreibzugriffe abgesichert:** Freigabe und Entzug lesen, ändern und schreiben `tool_server.connections` in einer Transaktion mit Zeilensperre (PostgreSQL `SELECT … FOR UPDATE`). Vorher gingen bei vier gleichzeitigen Freigaben auf zwei Replicas in fünf Runden 10 bzw. 11 von 20 Grants verloren, jetzt keiner.
+- **Zuverlässiger Entzug (S16/S33):** neuer Status `revoking`, die Wartung setzt abgebrochene Entzüge fort, Health-Warnung `revocation_stuck`. Grants, die ein anderer aktiver Antrag trägt, bleiben erhalten.
+- **Modellkopien (S28, S29):** Erreicht eine Kopie mehrere Fachbereiche, entscheidet die zentrale Freigabe. Eine vorhandene Kopie muss dem Veröffentlichungskonto gehören, vorab angelegte Kopien werden nicht übernommen.
+- **Vollständige Prüfung (S17, S30):** Diffs werden nicht mehr abgeschnitten, lange Felder kommen als Zeilen-Diff. Skill-Abgleich und Idempotenz vergleichen alle Dateien.
+- **Prüfliste (S34):** Rolle vor der Datenbankabfrage, Listen lesen nur die nötigen Felder per SQL.
+- **Sichere Standardwerte (S21):** Ungültige Valves schalten das Portal ab.
+- **Unterbrochene Freigaben** erscheinen in der Prüfkarte als „unterbrochen“, ohne automatischen Neuversuch.
+- **CI (S40):** `tools/check.sh` und `.github/workflows/ci.yml`.
+- Tests: Smoke-Tests 247 je Profil, Integrationstests je 64 gegen Open WebUI 0.13.0 und 0.14.0.
+
 ## 0.9.0 – 2026-12-12 (Quellcode in Modulen)
 
 Reiner Umbau, kein geändertes Verhalten. Eingespielt wird weiterhin eine Datei.

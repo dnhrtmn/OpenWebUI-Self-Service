@@ -19,6 +19,7 @@ from ..connectors import _conn_config
 from ..notify import _describe, _inbox
 from ..fingerprint import _item_hash
 from ..kinds.share import _release_meta, _release_of
+from ..kinds.skill import _skill_matches
 from ..kinds.connector import _connector_status, _connector_wanted
 
 
@@ -63,17 +64,13 @@ async def _probe(rec: dict) -> Optional[dict]:
             return {"payload": {**p, "granted": _grants(rec["audience"]), "baseline": _item_hash(rec["target_type"], item),
                                 "baseline_at": _now()}}
         return None
-    if kind == "tool":
-        from open_webui.models.tools import Tools
-
-        t = await Tools.get_tool_by_id(rec["target_id"])
-        return {} if t is not None and getattr(t, "content", None) == p.get("content") else None
+    if kind == "tool":  # Annehmen legt nichts an (ab 1.0), nichts abzugleichen
+        return {}
     if kind == "skill":
         from open_webui.models.skills import Skills
 
         s_ = await Skills.get_skill_by_id(rec["target_id"])
-        content = next((f.get("content") for f in p.get("files") or [] if f.get("path") == "SKILL.md"), None)
-        return {} if s_ is not None and getattr(s_, "content", None) == content else None
+        return {} if s_ is not None and _skill_matches(s_, p.get("files") or []) else None
     if kind == "connector":
         conn, _ = await _connector_status(rec["target_id"])
         if conn is None:
@@ -104,7 +101,10 @@ async def _reconcile(v: dict) -> int:
                 await _inbox({done["user_id"]}, f"Ihr Antrag auf {_describe(done)} wurde freigegeben.",
                              f"wss:{done['id']}:approved", v)
         else:
-            done = await _transition(rec["id"], ("approving",), {"status": "failed", "decision_comment": comment})
+            # Kein automatischer Neuversuch: Die Prüfkarte zeigt "unterbrochen", Admins prüfen den Ist-Zustand.
+            done = await _transition(rec["id"], ("approving",), {"status": "failed", "decision_comment": comment,
+                                                                 "payload": {**(rec.get("payload") or {}),
+                                                                             "interrupted": _now()}})
             if done:
                 _audit("reconciled_failed", done, None)
                 if done.get("decided_by"):

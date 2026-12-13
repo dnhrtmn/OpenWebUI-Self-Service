@@ -15,7 +15,8 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | Ort der Functions im UI | Admin-Panel → Functions | Einstellungen → Functions | nur Installationsanleitung |
 | Chat-Built-ins legen Modelle, Skills, Tools an | gibt es nicht | ja, über direkte Python-Aufrufe | kein Einfluss: Modelle/Skills bleiben ohne Sharing-Recht privat, Tools scheitern ohne `workspace.tools` |
 | `POST /api/v1/knowledge/create` | unverändert | unverändert | Guard funktioniert in beiden |
-| `create_new_tools(request, form_data, user, db)` | unverändert | unverändert | Tool-Freigabe ruft ihn mit `db=None` auf, wie das Chat-Built-in |
+| `create_new_tools(request, form_data, user, db)` | unverändert | unverändert | bis 0.9 von der Tool-Freigabe genutzt, ab 1.0 nicht mehr |
+| `Config.get(key, default)` | ohne `db` | mit optionalem `db` | ab 1.0 liest die Function die Zeile `tool_server.connections` selbst (`SELECT … FOR UPDATE`) und schreibt mit `Config.upsert(…, db=…)`, das gibt es in beiden Versionen |
 | `create_new_skill(request, form_data, user, db)` | unverändert | unverändert | Skill-Freigabe ruft ihn mit `db=None` auf, wie das Chat-Built-in |
 | Skills im Systemprompt | alle zugänglichen Skills werden bei aktiven Skill-Built-ins aufgelistet | ebenso | Grund für die Skill-Einreichung mit Admin-Prüfung |
 | eigene Event-Namen in `publish_event` | abgelehnt | abgelehnt | Benachrichtigung über die Inbox |
@@ -39,11 +40,9 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | `open_webui.models.notifications` | `insert_notifications`, `emit_changes` |
 | `open_webui.models.skills` | `SkillForm`, `Skills.get_skills`, `get_skill_by_id`, `get_skill_by_name` |
 | `open_webui.models.teams` (ab 0.14, optional) | `Teams.get_teams_by_member_id`, `Teams.get_all_teams` |
-| `open_webui.models.tools` | `ToolForm`, `Tools.get_tool_by_id` |
 | `open_webui.models.users` | `Users.get_user_by_id`, `Users.get_users` (Filter `roles`), `Users.get_users_by_user_ids` |
 | `open_webui.routers.knowledge` | `create_new_knowledge` (Guard), `embed_knowledge_base_metadata` |
 | `open_webui.routers.skills` | `create_new_skill` (Skill-Freigabe) |
-| `open_webui.routers.tools` | `create_new_tools` (Tool-Freigabe) |
 | `open_webui.utils.access_control` | `has_access`, `has_connection_access`, `migrate_access_control`, `fill_missing_permissions` (optional) |
 | `app.state.redis` (optional) | Rate-Limit über alle Replicas |
 | `open_webui.utils.auth` | `bearer_security`, `get_current_user`, `get_verified_user` |
@@ -57,7 +56,7 @@ Vor jedem Upgrade von Open WebUI:
 1. **Create-Endpunkt Wissensdatenbanken:** Heißt er noch `POST /api/v1/knowledge/create`, und ist er weiterhin der einzige Weg für Nicht-Admins, eine Wissensdatenbank anzulegen? (`grep -rn "insert_new_knowledge\|create_new_knowledge" backend/open_webui`, auch in `tools/builtin.py`)
 2. **Berechtigungen:** Gibt es inzwischen eigene „Anlegen“-Rechte? Hängt das Anlegen von Tools und Skills weiterhin an `workspace.tools`/`workspace.tools_import` bzw. `workspace.skills`/`workspace.skills_import`, auch in den Chat-Built-ins? Gelten die Sharing-Rechte weiterhin beim Anlegen, Importieren und Ändern von Modellen?
 3. **Skills:** Werden Skills weiterhin automatisch im Systemprompt angeboten (`utils/middleware.py`)? Hat sich das Dateiformat (`SkillFile`: `path`, `content`, `encoding`) oder die Eindeutigkeit von ID und Name geändert?
-4. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_tools`, `create_new_skill`, `AccessGrants.grant_access` und `AccessGrants.revoke_access`.
+4. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_skill`, `AccessGrants.grant_access`, `AccessGrants.revoke_access` und `Config.upsert(…, db=…)`. Die Tabelle `config` muss weiterhin eine Zeile je Schlüssel (`key`, `value`) haben, sonst greift die Zeilensperre für Konnektor-Freigaben nicht.
 5. **Konnektoren:** Liegen Verbindungen weiterhin unter `tool_server.connections` mit `config.access_grants` und `info.id`? Lesen die Zugriffsprüfungen in `utils/tools.py` und `routers/tools.py` die Config weiterhin bei jedem Aufruf? Bilden Modelle Konnektoren weiterhin als `server:mcp:<id>` bzw. `server:<id>` in `meta.toolIds` ab?
 6. **Event-Namen und Rechte:** Heißen die empfangenen Events noch gleich (`model.updated`, `user.permissions_updated`, `group.updated`)? Gibt es neue Rechte unter `workspace.*` oder `sharing.*`, die in die Policy gehören?
 7. **Event-Namen (Katalog):** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).

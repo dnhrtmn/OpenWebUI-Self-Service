@@ -1,7 +1,7 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 0.9.0
+version: 1.0.0
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
@@ -17,10 +17,10 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   share      Eigenes Modell mit Gruppen/Teams teilen (Objekttypen per Valve
 #              share_types, Standard nur Modelle).
 #              Voraussetzung: sharing.models für Nutzer:innen aus.
-#   tool       Tool-Code einreichen. Nur Admins prüfen und geben frei; Owner wird
-#              die freigebende Admin-Person, Antragsteller:in erhält Lesezugriff.
-#   skill      Skill einreichen (eigener Skill oder SKILL.md). Wie Tools: nur Admins
-#              prüfen, Owner wird die freigebende Admin-Person. Skills werden in
+#   tool       Tool-Code einreichen. Nur Admins prüfen und nehmen an; ab 1.0 wird
+#              nichts installiert, das AI-Team setzt das Tool selbst um.
+#   skill      Skill einreichen (eigener Skill oder SKILL.md). Nur Admins prüfen
+#              und geben frei, Owner wird die freigebende Admin-Person. Skills werden in
 #              Chats automatisch angeboten und können Ausführungswerkzeuge anleiten.
 #   connector  Zugriff auf einen bestehenden Konnektor (MCP- oder OpenAPI-Tool-Server)
 #              beantragen, für sich oder eigene Gruppen. Freigabe ergänzt die

@@ -1,7 +1,7 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 0.9.0
+version: 1.0.0
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
@@ -17,10 +17,10 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   share      Eigenes Modell mit Gruppen/Teams teilen (Objekttypen per Valve
 #              share_types, Standard nur Modelle).
 #              Voraussetzung: sharing.models für Nutzer:innen aus.
-#   tool       Tool-Code einreichen. Nur Admins prüfen und geben frei; Owner wird
-#              die freigebende Admin-Person, Antragsteller:in erhält Lesezugriff.
-#   skill      Skill einreichen (eigener Skill oder SKILL.md). Wie Tools: nur Admins
-#              prüfen, Owner wird die freigebende Admin-Person. Skills werden in
+#   tool       Tool-Code einreichen. Nur Admins prüfen und nehmen an; ab 1.0 wird
+#              nichts installiert, das AI-Team setzt das Tool selbst um.
+#   skill      Skill einreichen (eigener Skill oder SKILL.md). Nur Admins prüfen
+#              und geben frei, Owner wird die freigebende Admin-Person. Skills werden in
 #              Chats automatisch angeboten und können Ausführungswerkzeuge anleiten.
 #   connector  Zugriff auf einen bestehenden Konnektor (MCP- oder OpenAPI-Tool-Server)
 #              beantragen, für sich oder eigene Gruppen. Freigabe ergänzt die
@@ -88,7 +88,7 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "0.9.0"
+VERSION = "1.0.0"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
@@ -105,6 +105,7 @@ PREFIX_RE = re.compile(r"^/[a-z0-9][a-z0-9-]{0,39}$")
 VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
 KINDS = ("knowledge", "share", "tool", "skill", "connector")
 ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
+CONFIRM_KINDS = ("skill",)  # Freigabe macht den Inhalt sofort wirksam -> ausdrückliche Bestätigung (S02)
 KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool", "skill": "Skill",
               "connector": "Konnektor-Zugriff"}
 AUTH_LABEL = {
@@ -313,6 +314,26 @@ async def _list(*where, limit: int = 200, offset: int = 0) -> list[dict]:
         return [_row(r) for r in (await db.execute(q)).all()]
 
 
+# Kleine Payload-Felder, die Listen brauchen. Code, Dateien und Snapshots bleiben in der Datenbank (S34).
+LIST_PAYLOAD_KEYS = ("analysis", "sha256", "drift", "mode", "published_id", "version", "purged_at", "recert",
+                     "missing", "source_skill_id", "personal", "type", "interrupted")
+
+
+async def _list_light(*where, limit: int = 200, offset: int = 0) -> list[dict]:
+    """Wie _list, aber die Payload nur mit LIST_PAYLOAD_KEYS, direkt in SQL ausgelesen."""
+    cols = [c for c in T.c if c.name != "payload"] + [T.c.payload[k].label(f"payload__{k}") for k in LIST_PAYLOAD_KEYS]
+    async with get_async_db_context() as db:
+        q = select(*cols).where(*where).order_by(T.c.created_at.desc()).limit(limit).offset(offset)
+        out = []
+        for r in (await db.execute(q)).all():
+            d = dict(r._mapping)
+            light = {k: d.pop(f"payload__{k}") for k in LIST_PAYLOAD_KEYS}
+            d["payload"] = {k: x for k, x in light.items() if x is not None}
+            d["kind"] = d.get("kind") or "knowledge"
+            out.append(d)
+        return out
+
+
 async def _count(*where) -> int:
     async with get_async_db_context() as db:
         return int((await db.execute(select(func.count()).select_from(T).where(*where))).scalar() or 0)
@@ -446,12 +467,12 @@ async def _settings() -> tuple[dict, bool]:
         valves = Event.Valves(**(raw or {})).model_dump()
         _STATE["valves_error"] = None
     except Exception as e:
-        # Kein stiller Rückfall (S14): Fehler melden, Health auf "error", Guard im strengsten Modus.
+        # Kein stiller Rückfall (S14, S21): Fehler melden, Health auf "error", Portal aus, Guard sperrt.
         if _STATE["valves_error"] is None:
-            log.error("self-service: Valves ungültig, Standardwerte mit Guard im Modus block: %s", e)
+            log.error("self-service: Valves ungültig, Portal aus, Guard sperrt: %s", e)
         _STATE["valves_error"] = str(e)[:500]
         valves = Event.Valves().model_dump()
-        valves.update(guard_native_create=True, guard_mode="block")
+        valves.update(guard_native_create=True, guard_mode="block", portal_enabled=False)
     if fn is not None and getattr(fn, "content", None):
         _STATE["code_sha256"] = hashlib.sha256(fn.content.encode()).hexdigest()
     active = bool(fn and fn.is_active)
@@ -807,7 +828,9 @@ async def _owned_items(user) -> list[dict]:
 # Verbindungsdaten nur für Freigaben anfasst. Der Katalog gibt keine Geheimnisse aus (key, headers,
 # OAuth-Daten).
 
+# import asyncio
 # import hashlib
+# import json
 # import re
 
 # from pydantic import BaseModel
@@ -822,10 +845,62 @@ from sqlalchemy import insert, select, update
 # from .access import _audience_names, _grant_tuples
 
 
+CONNECTIONS_KEY = "tool_server.connections"
+_CONN_LOCK = asyncio.Lock()  # serialisiert Schreibzugriffe im Prozess (SQLite kennt keine Zeilensperre)
+
+
 async def _connections() -> list[dict]:
     from open_webui.models.config import Config
 
-    return [dict(c) for c in (await Config.get("tool_server.connections", []) or []) if isinstance(c, dict)]
+    return [dict(c) for c in (await Config.get(CONNECTIONS_KEY, []) or []) if isinstance(c, dict)]
+
+
+def _list_sha(conns: list) -> str:
+    return hashlib.sha256(json.dumps(conns, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+async def _edit_connection(key: str, edit, before_write=None):
+    """Eine Verbindung in tool_server.connections ändern, ohne parallele Änderungen zu verlieren.
+
+    Open WebUI speichert alle Verbindungen als eine Liste in einer Zeile der Tabelle config. Lesen,
+    Ändern und Schreiben laufen deshalb in einer Transaktion: PostgreSQL sperrt die Zeile
+    (SELECT ... FOR UPDATE), ein zweiter Schreiber wartet und liest danach den neuen Stand. Das gilt
+    für Freigaben und Entzüge auf anderen Replicas ebenso wie für Speichern in den Admin-Einstellungen.
+
+    edit(config) ändert die config der Verbindung und liefert ein Ergebnis. before_write(ergebnis,
+    hash_vorher, hash_nachher) läuft vor dem Schreiben (Audit mit Rollback-Information, K3).
+    Rückgabe: Ergebnis von edit. LookupError, wenn die Verbindung nicht mehr existiert.
+    """
+    from open_webui.internal.db import engine
+    from open_webui.models.config import Config
+
+    async with _CONN_LOCK:
+        async with get_async_db_context() as db:
+            pg = engine.dialect.name == "postgresql"
+            if pg:
+                row = (await db.execute(
+                    select(Config).where(Config.key == CONNECTIONS_KEY).with_for_update())).scalar_one_or_none()
+                raw = row.value if row is not None else []
+            else:
+                raw = await Config.get(CONNECTIONS_KEY, [])
+            conns = [dict(c) for c in (raw or []) if isinstance(c, dict)]
+            idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == key), None)
+            if idx is None:
+                raise LookupError("Konnektor existiert nicht mehr.")
+            sha_before = _list_sha(conns)
+            conn = dict(conns[idx])
+            config = _conn_config(conn)
+            result = edit(config)
+            conn["config"] = config
+            conns[idx] = conn
+            sha_after = _list_sha(conns)
+            if sha_after != sha_before:
+                if before_write is not None:
+                    before_write(result, sha_before, sha_after)
+                await Config.upsert({CONNECTIONS_KEY: conns}, db=db if pg else None)
+            if pg:
+                await db.commit()
+    return result
 
 
 def _conn_key(conn: dict, idx: int) -> tuple[str, str]:
@@ -1441,6 +1516,7 @@ async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v
 # share_mode copy (Standard ab 0.8): versionierte, geprüfte Kopie mit der ID <Original-ID>-freigabe,
 # das Original bleibt privat. share_mode grant: das Original selbst freigeben (Verhalten bis 0.7).
 
+import difflib
 # import hashlib
 # import json
 # from typing import Optional
@@ -1451,6 +1527,7 @@ async def _do_knowledge(request: Request, approver, rec: dict, audience: list, v
 
 # from ..core import RELEASE_SUFFIX, SOURCE, TARGET_LABEL, log, _now
 # from ..db import T, _list, _set_values
+# from ..settings import _settings
 # from ..access import _grant_each, _grant_tuples, _grants
 # from ..items import _get_item
 # from ..notify import _describe
@@ -1477,7 +1554,13 @@ def _release_meta(model) -> dict:
 
 
 async def _release_of(model_id: str):
-    """Veröffentlichte Kopie zu einem Original, None wenn es keine gibt. LookupError, wenn die ID fremd belegt ist."""
+    """Veröffentlichte Kopie zu einem Original, None wenn es keine gibt.
+
+    LookupError, wenn die ID fremd belegt ist oder die Kopie nicht dem Veröffentlichungskonto gehört
+    (S29). Zulässige Owner: publisher_user_id oder wer eine Freigabe dieser Kopie entschieden hat
+    (Rückfall ohne Service-Konto). Wer das Modell <ID>-freigabe vorab selbst anlegt, behielte sonst
+    Schreibrechte an der geprüften Fassung.
+    """
     from open_webui.models.models import Models
 
     pub = await Models.get_model_by_id(_release_id(model_id))
@@ -1485,6 +1568,15 @@ async def _release_of(model_id: str):
         return None
     if _release_meta(pub).get("source_model_id") != model_id:
         raise LookupError(f"Die ID {_release_id(model_id)} ist von einem anderen Modell belegt.")
+    owner = getattr(pub, "user_id", None)
+    v, _ = await _settings()
+    if owner and owner == v.get("publisher_user_id"):
+        return pub
+    deciders = {r.get("decided_by") for r in await _list(
+        T.c.kind == "share", T.c.target_id == model_id, T.c.status.in_(("approving", "approved", "failed", "revoked")),
+        limit=1000) if (r.get("payload") or {}).get("published_id") == pub.id}
+    if owner not in deciders - {None}:
+        raise LookupError(f"Die Kopie {pub.id} gehört nicht dem Veröffentlichungskonto. Bitte das Admin-Team prüfen lassen.")
     return pub
 
 
@@ -1502,12 +1594,20 @@ def _changes(before: Optional[dict], after: dict) -> list[dict]:
         return out
 
     def show(val) -> str:
-        txt = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)
-        return txt if len(txt) <= 4000 else txt[:4000] + " …"
+        return val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, sort_keys=True, indent=1, default=str)
+
+    def entry(k: str) -> dict:
+        old, new = None if k not in b else show(b[k]), None if k not in a else show(a[k])
+        out = {"field": k, "before": old, "after": new}
+        # Lange oder mehrzeilige Werte vollständig als Zeilen-Diff (S17): nichts wird abgeschnitten,
+        # auch Änderungen weit hinten im Systemprompt sind sichtbar.
+        if old is not None and new is not None and (len(old) > 300 or len(new) > 300 or "\n" in old or "\n" in new):
+            out["diff"] = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), "bisher", "neu",
+                                                         n=2, lineterm=""))
+        return out
 
     b, a = flat(before), flat(after)
-    return [{"field": k, "before": None if k not in b else show(b[k]), "after": None if k not in a else show(a[k])}
-            for k in sorted(set(b) | set(a)) if b.get(k) != a.get(k)]
+    return [entry(k) for k in sorted(set(b) | set(a)) if b.get(k) != a.get(k)]
 
 
 async def _publish_copy(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
@@ -1599,49 +1699,48 @@ async def _do_share(request: Request, approver, rec: dict, audience: list, v: di
 # ===========================================================================
 # src/wss/kinds/tool.py
 # ===========================================================================
-# Eingereichtes Tool anlegen. Owner wird die freigebende Admin-Person, die antragstellende
-# Person erhält Lesezugriff.
+# Tool-Einreichungen annehmen (ab 1.0 ohne Installation).
+#
+# Die Function legt kein Tool an und lädt keinen Code. Annehmen heißt: Das AI-Team übernimmt die
+# Einreichung und entscheidet selbst über die Umsetzung, z. B. als MCP-Server. Den Code und die
+# Prüfhinweise zeigt die Prüfkarte, die Function wird damit keine Plattform zur Ausführung von Code.
+
 
 # from fastapi import Request
 
-# from ..access import _grant_each, _grant_tuples, _grants
 # from ..notify import _describe
 
 
 async def _do_tool(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
-    from open_webui.models.tools import ToolForm, Tools
-    from open_webui.routers import tools as core_tools
-
-    content = (rec.get("payload") or {}).get("content") or ""
-    grants = [{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}] + _grants(audience)
-    existing = await Tools.get_tool_by_id(rec["target_id"])
-    if existing is not None:
-        if getattr(existing, "content", None) != content:
-            raise LookupError("Die Tool-ID ist inzwischen mit anderem Code belegt.")
-        # Unterbrochene frühere Freigabe (S09): nicht erneut laden, nur Rechte ergänzen.
-        await _grant_each("tool", existing.id, grants, set(_grant_tuples(getattr(existing, "access_grants", []))))
-        tool = existing
-    else:
-        form = ToolForm(id=rec["target_id"], name=rec["name"], content=content,
-                        meta={"description": rec["description"]}, access_grants=grants)
-        # Wie das Chat-Built-in: Original-Handler mit db=None. Owner = freigebende Admin-Person.
-        # Achtung: Der Handler lädt das Modul, d. h. der Code wird hier zum ersten Mal ausgeführt.
-        tool = await core_tools.create_new_tools(request, form, approver, None)
     return {
-        "values": {"target_id": getattr(tool, "id", rec["target_id"])},
-        "message": f"Ihr {_describe(rec)} wurde geprüft und installiert. Es steht im Chat zur Verfügung.",
+        "values": {},
+        "message": f"Ihr {_describe(rec)} wurde angenommen. Das AI-Team setzt es um und meldet sich, sobald es "
+                   "verfügbar ist.",
     }
 
 
 # ===========================================================================
 # src/wss/kinds/skill.py
 # ===========================================================================
-# Eingereichten Skill anlegen. Wie bei Tools wird die freigebende Admin-Person Owner.
+# Eingereichten Skill anlegen. Owner wird die freigebende Admin-Person.
 
 # from fastapi import Request
 
 # from ..access import _grant_each, _grant_tuples, _grants
 # from ..notify import _describe
+
+
+def _skill_files_key(files) -> list:
+    return sorted((f.get("path"), f.get("encoding") or None, f.get("content")) for f in files or [] if isinstance(f, dict))
+
+
+def _skill_matches(skill, files: list) -> bool:
+    """Vorhandener Skill entspricht genau den eingereichten Dateien, nicht nur der SKILL.md (S30)."""
+    data = getattr(skill, "data", None)
+    stored = data.get("files") if isinstance(data, dict) else None
+    if stored is None:  # Fassung ohne Dateiliste: nur SKILL.md vergleichbar
+        return getattr(skill, "content", None) == next((f.get("content") for f in files if f.get("path") == "SKILL.md"), None)
+    return _skill_files_key(stored) == _skill_files_key(files)
 
 
 async def _do_skill(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
@@ -1653,7 +1752,7 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
     grants = [{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}] + _grants(audience)
     existing = await Skills.get_skill_by_id(rec["target_id"])
     if existing is not None:
-        if getattr(existing, "content", None) != content:
+        if not _skill_matches(existing, files):
             raise LookupError("Die Skill-ID ist inzwischen mit anderem Inhalt belegt.")
         await _grant_each("skill", existing.id, grants, set(_grant_tuples(getattr(existing, "access_grants", []))))
         skill = existing
@@ -1675,8 +1774,6 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
 # Zugriff auf einen Konnektor: ergänzt die access_grants der Verbindung in
 # tool_server.connections.
 
-# import hashlib
-# import json
 # from typing import Optional
 
 # from fastapi import Request
@@ -1686,12 +1783,8 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
 # from ..core import SOURCE, log
 # from ..access import _grants
 # from ..security import _audit
-# from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _persistent_connections
+# from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections
 # from ..notify import _describe
-
-
-def _list_sha(conns: list) -> str:
-    return hashlib.sha256(json.dumps(conns, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
 def _connector_wanted(rec: dict, audience: list) -> list[dict]:
@@ -1721,29 +1814,24 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
 
     if not Config.persistent_enabled_for("tool_server.connections"):
         raise PermissionError("Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False).")
-    # Unmittelbar vor dem Schreiben neu lesen und nur die Freigaben dieser einen Verbindung ändern.
-    # Open WebUI speichert die Liste als Ganzes; parallele Admin-Änderungen im selben Moment könnten sonst verloren gehen.
-    conns = await _connections()
-    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
-    if idx is None:
-        raise LookupError("Konnektor existiert nicht mehr.")
     personal = bool((rec.get("payload") or {}).get("personal"))
-    before_sha = _list_sha(conns)
-    conn = dict(conns[idx])
-    config = _conn_config(conn)
-    grants_before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
-    have = {(g.get("principal_type"), g.get("principal_id"), g.get("permission")) for g in grants_before}
     wanted = _connector_wanted(rec, audience)
     if not wanted:
         raise LookupError("Keine gültige Zielgruppe (Konnektoren unterstützen nur Personen und Gruppen).")
-    added = [g for g in wanted if (g["principal_type"], g["principal_id"], "read") not in have]
-    config["access_grants"] = grants_before + added
-    conn["config"] = config
-    conns[idx] = conn
-    # Rollback-Information vor dem Schreiben (K3): alte Grants und Hash der ganzen Liste.
-    _audit("connector_write", rec, approver, grants_before=grants_before, grants_added=added,
-           list_sha256_before=before_sha, list_sha256_after=_list_sha(conns))
-    await Config.upsert({"tool_server.connections": conns})
+
+    def add(config: dict) -> tuple[list, list]:
+        before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
+        have = {(g.get("principal_type"), g.get("principal_id"), g.get("permission")) for g in before}
+        added = [g for g in wanted if (g["principal_type"], g["principal_id"], "read") not in have]
+        config["access_grants"] = before + added
+        return before, added
+
+    def audit(result, sha_before, sha_after) -> None:  # Rollback-Information vor dem Schreiben (K3)
+        _audit("connector_write", rec, approver, grants_before=result[0], grants_added=result[1],
+               list_sha256_before=sha_before, list_sha256_after=sha_after)
+
+    # Nur die Freigaben dieser einen Verbindung ändern, gesperrt gegen parallele Schreiber.
+    await _edit_connection(rec["target_id"], add, audit)
     # Zugriff wird bei jedem Aufruf live aus der Config geprüft -> wirkt sofort auf allen Replicas.
     event = getattr(EVENTS, "CONFIG_TOOL_SERVERS_UPDATED", None)
     if event is not None:
@@ -1771,25 +1859,45 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
 
 # from open_webui.models.users import Users
 
-# from .core import ADMIN_KINDS, OPEN_STATES, VERIFIED_ROLES, log, _now
+# from .core import ADMIN_KINDS, CONFIRM_KINDS, OPEN_STATES, VERIFIED_ROLES, log, _now
 # from .db import _get, _transition
 # from .settings import _kind_enabled
-# from .access import _audience_names, _clean_audience, _decide_ctx, _share_types, _user_audiences
+# from .access import _audience_names, _clean_audience, _decide_ctx, _grant_tuples, _share_types, _user_audiences
 # from .security import _audit, _sha256_of
 # from .analysis.skill import _analyze_skill
 # from .analysis.run import _run_analysis
 # from .notify import _describe, _inbox
 # from .kinds.knowledge import _do_knowledge
-# from .kinds.share import _do_share, _snapshot_sha
+# from .kinds.share import _do_share, _release_of, _snapshot_sha
 # from .kinds.tool import _do_tool
 # from .kinds.skill import _do_skill
 # from .kinds.connector import _connector_status, _do_connector
 
 
 async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
-    failed = await _transition(req_id, ("approving",), {"status": "failed"})
+    payload = {k: x for k, x in (claimed.get("payload") or {}).items() if k != "interrupted"}
+    failed = await _transition(req_id, ("approving",), {"status": "failed", "payload": payload})
     _audit("failed", failed or claimed, approver, detail=detail)
     raise HTTPException(status_code=status_code, detail=f"{detail} Der Antrag steht auf „Fehler“ und kann erneut freigegeben werden.")
+
+
+async def _cross_departments(rec: dict, final: list, resp: dict, names: dict) -> list[str]:
+    """Zuständige, wenn die Kopie nach dieser Freigabe mehr als einen Fachbereich erreicht, sonst [] (S28).
+
+    Gezählt werden die neue Zielgruppe und alle, die die veröffentlichte Kopie schon nutzen. Gruppen
+    ohne Zuordnung, Teams und einzelne Personen zählen als zentrale Zuständigkeit.
+    """
+    try:
+        pub = await _release_of(rec["target_id"])
+    except LookupError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    reach = {(a["type"], a["id"]) for a in final}
+    if pub is not None:
+        reach |= {(t, i) for t, i, _ in _grant_tuples(getattr(pub, "access_grants", None) or [])}
+    owners = {resp.get(("group", i)) if t == "group" else None for t, i in reach}
+    if len(owners) <= 1:
+        return []
+    return sorted(names.get(("group", o), o) if o else "zentral" for o in owners)
 
 
 HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill,
@@ -1831,12 +1939,20 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
         raise HTTPException(status_code=409, detail=f"Antragsteller:in ist nicht mehr Mitglied in: {', '.join(lost)}. "
                                                      "Zielgruppe abwählen oder Antrag ablehnen.")
 
+    payload = rec.get("payload") or {}
     if kind in ("knowledge", "share") and not (approver.role == "admin" and v["admins_can_approve"]):
         # Zuständigkeit je Zielgruppe (S15, ab 0.8): zugeordnete Gruppen entscheidet der Fachbereich,
         # alle anderen die zentralen Approver.
         ctx = await _decide_ctx(approver, v)
         foreign = []
-        for a in final:
+        cross = await _cross_departments(rec, final, ctx["resp"], names) if kind == "share" and payload.get("mode") == "copy" else []
+        if cross:
+            # Die veröffentlichte Kopie erreicht mehrere Fachbereiche (S28): Eine neue Version änderte das
+            # Modell auch für die anderen. Das entscheidet die zentrale Freigabe, nicht ein Fachbereich.
+            if not ctx["central"]:
+                raise HTTPException(status_code=403, detail=f"Das Modell erreicht mehrere Fachbereiche ({', '.join(cross)}). "
+                                                             "Diese Freigabe entscheidet die zentrale Freigabe.")
+        for a in final if not cross else []:
             owners = ctx["resp"].get(("group", a["id"])) if a["type"] == "group" else None
             if not (owners in ctx["member"] if owners else ctx["central"]):
                 foreign.append(names.get((a["type"], a["id"]), a["id"]))
@@ -1846,7 +1962,6 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
         if not final and not ctx["central"]:
             raise HTTPException(status_code=403, detail="Anträge ohne Zielgruppe entscheidet die zentrale Freigabe.")
 
-    payload = rec.get("payload") or {}
     if kind == "share" and not final:
         raise HTTPException(status_code=400, detail="Mindestens eine Zielgruppe nötig.")
     if kind == "share" and payload.get("mode") == "copy":
@@ -1875,7 +1990,7 @@ async def _approve(request: Request, approver, rec: dict, comment: str, audience
     req_id = rec["id"]
     if rec["user_id"] == approver.id and not v["allow_self_approval"]:
         raise HTTPException(status_code=403, detail="Vier-Augen-Prinzip: eigener Antrag kann nicht freigegeben werden.")
-    if rec["kind"] in ADMIN_KINDS and not confirm:
+    if rec["kind"] in CONFIRM_KINDS and not confirm:
         raise HTTPException(status_code=400, detail="Bitte bestätigen, dass Inhalt und alle Hinweise geprüft wurden.")
     final_audience = await _precheck(approver, rec, audience, v)
 
@@ -1936,13 +2051,13 @@ async def _reject(approver, rec: dict, comment: str, v: dict):
 
 # from fastapi import HTTPException, Request
 
-# from .core import _STATE, log, _now
+# from .core import RECOVERY_AFTER, _STATE, log, _now
 # from .db import T, _list, _state_claim, _transition
 # from .access import _audience_names, _group_member_ids, _member_ids, _responsibilities
 # from .security import _audit
-# from .connectors import _conn_config, _conn_key, _connections
+# from .connectors import _edit_connection
 # from .notify import _inbox
-# from .kinds.connector import _connector_wanted, _list_sha
+# from .kinds.connector import _connector_wanted
 # from .web.common import _users_map
 
 
@@ -1974,41 +2089,81 @@ async def _recert_list(user) -> list[dict]:
     return sorted(by_key.values(), key=lambda e: e["name"].lower())
 
 
-async def _recert_revoke(request: Request, actor, rec: dict, comment: str, v: dict) -> dict:
-    """Über den Self-Service gesetzten Konnektor-Grant wieder entziehen (nur diese Einträge der einen Verbindung)."""
-    from open_webui.models.config import Config
+async def _remove_grants(rec: dict, actor) -> list[dict]:
+    """Die über diesen Antrag gesetzten Grants aus der Verbindung entfernen (idempotent).
 
-    p = dict(rec.get("payload") or {})
+    Grants, die ein anderer aktiver Antrag auf denselben Konnektor ebenfalls gesetzt hat, bleiben.
+    Existiert die Verbindung nicht mehr, gibt es nichts zu entfernen.
+    """
+    p = rec.get("payload") or {}
     granted = p.get("granted") or _connector_wanted(rec, rec.get("audience") or [])
-    # Erst den Status setzen (genau ein Aufruf gewinnt), dann die Verbindung ändern
-    p["recert"] = {"at": _now(), "by": actor.id, "comment": (comment or "")[:500]}
-    done = await _transition(rec["id"], ("approved",), {"status": "revoked", "payload": p})
-    if done is None:
-        raise HTTPException(status_code=409, detail="Zugriff ist nicht mehr aktiv.")
-    conns = await _connections()
-    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
-    if idx is not None:
-        before_sha = _list_sha(conns)
-        conn = dict(conns[idx])
-        config = _conn_config(conn)
+    keep = set()
+    for other in await _list(T.c.kind == "connector", T.c.target_id == rec["target_id"], T.c.status == "approved",
+                             T.c.id != rec["id"], limit=5000):
+        op = other.get("payload") or {}
+        for g in op.get("granted") or _connector_wanted(other, other.get("audience") or []):
+            keep.add((g["principal_type"], g["principal_id"], g.get("permission", "read")))
+    drop = {(g["principal_type"], g["principal_id"], g.get("permission", "read")) for g in granted} - keep
+
+    def remove(config: dict) -> tuple[list, list]:
         before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
-        drop = {(g["principal_type"], g["principal_id"], g.get("permission", "read")) for g in granted}
         config["access_grants"] = [g for g in before if (g.get("principal_type"), g.get("principal_id"),
                                                          g.get("permission")) not in drop]
-        conn["config"] = config
-        conns[idx] = conn
-        _audit("connector_write", done, actor, grants_before=before, grants_removed=granted,
-               list_sha256_before=before_sha, list_sha256_after=_list_sha(conns))
-        try:
-            await Config.upsert({"tool_server.connections": conns})
-        except Exception as e:  # Status zurücksetzen, damit Anzeige und Verbindung übereinstimmen
-            await _transition(rec["id"], ("revoked",), {"status": "approved", "payload": rec.get("payload")})
-            log.exception("self-service: Entzug %s fehlgeschlagen: %s", rec["id"], e)
-            raise HTTPException(status_code=500, detail="Entzug fehlgeschlagen, Zugriff unverändert.")
-    _audit("revoked_recert", done, actor, comment=comment)
+        return before, [g for g in before if g not in config["access_grants"]]
+
+    def audit(result, sha_before, sha_after) -> None:
+        _audit("connector_write", rec, actor, grants_before=result[0], grants_removed=result[1],
+               list_sha256_before=sha_before, list_sha256_after=sha_after)
+
+    try:
+        return (await _edit_connection(rec["target_id"], remove, audit))[1]
+    except LookupError:
+        return []
+
+
+async def _finish_revoke(rec: dict, actor, v: dict, resumed: bool = False) -> Optional[dict]:
+    done = await _transition(rec["id"], ("revoking",), {"status": "revoked"})
+    if done is None:
+        return None
+    recert = (rec.get("payload") or {}).get("recert") or {}
+    _audit("revoked_recert", done, actor, comment=recert.get("comment"), **({"resumed": True} if resumed else {}))
     await _inbox({rec["user_id"]}, f"Ihr Zugriff auf Konnektor „{rec['name']}“ wurde bei der Überprüfung entzogen."
-                 + (f" Begründung: {comment}" if comment else ""), f"wss:{rec['id']}:recert", v)
+                 + (f" Begründung: {recert['comment']}" if recert.get("comment") else ""), f"wss:{rec['id']}:recert", v)
     return done
+
+
+async def _recert_revoke(request: Request, actor, rec: dict, comment: str, v: dict) -> dict:
+    """Über den Self-Service gesetzten Konnektor-Zugriff entziehen (S16/S33).
+
+    Drei Schritte: Status revoking (genau ein Aufruf gewinnt), Grants aus der Verbindung entfernen,
+    Status revoked. Bricht die Replica nach dem ersten Schritt ab, setzt die Wartung den Entzug fort.
+    """
+    p = dict(rec.get("payload") or {})
+    p["recert"] = {"at": _now(), "by": actor.id, "comment": (comment or "")[:500]}
+    claimed = await _transition(rec["id"], ("approved",), {"status": "revoking", "payload": p})
+    if claimed is None:
+        raise HTTPException(status_code=409, detail="Zugriff ist nicht mehr aktiv.")
+    try:
+        await _remove_grants(claimed, actor)
+    except Exception as e:  # Status zurücksetzen, damit Anzeige und Verbindung übereinstimmen
+        await _transition(rec["id"], ("revoking",), {"status": "approved", "payload": rec.get("payload")})
+        log.exception("self-service: Entzug %s fehlgeschlagen: %s", rec["id"], e)
+        raise HTTPException(status_code=500, detail="Entzug fehlgeschlagen, Zugriff unverändert.")
+    return await _finish_revoke(claimed, actor, v) or claimed
+
+
+async def _resume_revocations(v: dict) -> int:
+    """Entzüge fortsetzen, die länger als RECOVERY_AFTER auf revoking stehen (Abbruch der Replica)."""
+    n = 0
+    for rec in await _list(T.c.status == "revoking", limit=200):
+        if int(((rec.get("payload") or {}).get("recert") or {}).get("at") or 0) > _now() - RECOVERY_AFTER:
+            continue  # läuft womöglich noch
+        try:
+            await _remove_grants(rec, None)
+            n += 1 if await _finish_revoke(rec, None, v, resumed=True) else 0
+        except Exception as e:  # nächster Durchlauf versucht es erneut, Health meldet hängende Entzüge
+            log.warning("self-service: Entzug %s nicht fortgesetzt: %s", rec["id"], e)
+    return n
 
 
 async def _recert_remind(v: dict) -> int:
@@ -2055,6 +2210,7 @@ from open_webui.models.knowledge import Knowledges
 # from ..notify import _describe, _inbox
 # from ..fingerprint import _item_hash
 # from ..kinds.share import _release_meta, _release_of
+# from ..kinds.skill import _skill_matches
 # from ..kinds.connector import _connector_status, _connector_wanted
 
 
@@ -2099,17 +2255,13 @@ async def _probe(rec: dict) -> Optional[dict]:
             return {"payload": {**p, "granted": _grants(rec["audience"]), "baseline": _item_hash(rec["target_type"], item),
                                 "baseline_at": _now()}}
         return None
-    if kind == "tool":
-        from open_webui.models.tools import Tools
-
-        t = await Tools.get_tool_by_id(rec["target_id"])
-        return {} if t is not None and getattr(t, "content", None) == p.get("content") else None
+    if kind == "tool":  # Annehmen legt nichts an (ab 1.0), nichts abzugleichen
+        return {}
     if kind == "skill":
         from open_webui.models.skills import Skills
 
         s_ = await Skills.get_skill_by_id(rec["target_id"])
-        content = next((f.get("content") for f in p.get("files") or [] if f.get("path") == "SKILL.md"), None)
-        return {} if s_ is not None and getattr(s_, "content", None) == content else None
+        return {} if s_ is not None and _skill_matches(s_, p.get("files") or []) else None
     if kind == "connector":
         conn, _ = await _connector_status(rec["target_id"])
         if conn is None:
@@ -2140,7 +2292,10 @@ async def _reconcile(v: dict) -> int:
                 await _inbox({done["user_id"]}, f"Ihr Antrag auf {_describe(done)} wurde freigegeben.",
                              f"wss:{done['id']}:approved", v)
         else:
-            done = await _transition(rec["id"], ("approving",), {"status": "failed", "decision_comment": comment})
+            # Kein automatischer Neuversuch: Die Prüfkarte zeigt "unterbrochen", Admins prüfen den Ist-Zustand.
+            done = await _transition(rec["id"], ("approving",), {"status": "failed", "decision_comment": comment,
+                                                                 "payload": {**(rec.get("payload") or {}),
+                                                                             "interrupted": _now()}})
             if done:
                 _audit("reconciled_failed", done, None)
                 if done.get("decided_by"):
@@ -2382,15 +2537,16 @@ async def _purge(v: dict) -> int:
 # ===========================================================================
 # Hintergrund-Task je Replica.
 #
-# Abgleich hängender Freigaben alle MAINT_INTERVAL Sekunden, stündlich zusätzlich Drift,
-# Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check und Aufbewahrung.
+# Alle MAINT_INTERVAL Sekunden: Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
+# Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check
+# und Aufbewahrung.
 
 # import asyncio
 # import time
 
 # from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, _STATE, log, _now
 # from ..settings import _kind_enabled, _settings
-# from ..recert import _recert_remind
+# from ..recert import _recert_remind, _resume_revocations
 # from .recovery import _reconcile
 # from .drift import _check_connector_grants, _sweep_share_drift
 # from .policy import _policy_check
@@ -2398,7 +2554,7 @@ async def _purge(v: dict) -> int:
 
 
 async def _maintenance_once(v: dict, hourly: bool) -> dict:
-    out = {"reconciled": await _reconcile(v)}
+    out = {"reconciled": await _reconcile(v), "revocations_resumed": await _resume_revocations(v)}
     if hourly:
         out["drift"] = await _sweep_share_drift(v)
         if _kind_enabled("connector", v):
@@ -2443,7 +2599,8 @@ def _start_maintenance(app) -> None:
 # ===========================================================================
 # Zustand für /api/health und den Admin-Status, ohne personenbezogene Daten.
 
-# from ..core import _STATE, VERSION, log, _now
+# from ..core import RECOVERY_AFTER, _STATE, VERSION, log, _now
+# from ..db import T, _list
 # from ..settings import _settings
 
 
@@ -2470,6 +2627,12 @@ async def _health() -> tuple[int, dict]:
         warnings.append("portal_disabled")
     if _STATE["unique_indexes"] is False:
         warnings.append("unique_indexes_missing")
+    try:  # Entzug, den auch die Wartung nicht abschließen konnte (S16/S33)
+        if any(int(((r.get("payload") or {}).get("recert") or {}).get("at") or 0) < _now() - 2 * RECOVERY_AFTER
+               for r in await _list(T.c.status == "revoking", limit=50)):
+            warnings.append("revocation_stuck")
+    except Exception as e:
+        log.warning("self-service: Health ohne Entzugsstatus: %s", e)
     policy = _STATE["policy"]
     if policy and policy["violations"]:
         warnings.append("policy_violations")
@@ -2539,7 +2702,7 @@ class ResponsibilityBody(BaseModel):
 class DecisionBody(BaseModel):
     comment: str = Field(default="", max_length=2000)
     audience: Optional[list[AudienceRef]] = None  # nur einschränken; erweitern nur Admins
-    confirm: bool = False  # Tools/Skills: Inhalt und alle Hinweise geprüft
+    confirm: bool = False  # Skills: alle Dateien und Hinweise geprüft (CONFIRM_KINDS)
 
 
 class AnalyzeBody(BaseModel):
@@ -2596,6 +2759,8 @@ def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_con
         out["version"] = payload.get("version")
     if payload.get("purged_at"):
         out["purged_at"] = payload["purged_at"]
+    if rec.get("status") == "failed" and payload.get("interrupted"):
+        out["interrupted"] = payload["interrupted"]
     if rec["kind"] == "connector" and payload.get("recert"):
         out["recert"] = payload["recert"]
     if rec["kind"] == "connector" and payload.get("missing"):
@@ -2740,7 +2905,7 @@ def _routes_page(router, prefix: str) -> None:
 
 from fastapi import Depends, HTTPException, Request
 
-# from ..core import ADMIN_KINDS, KINDS
+# from ..core import CONFIRM_KINDS, KINDS
 # from ..settings import _kind_enabled, _settings
 # from ..access import (
 #     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
@@ -2774,7 +2939,7 @@ def _routes_portal(router, prefix: str) -> None:
             "skill_max_kb": v["skill_max_kb"],
             "connector_reviewers": v.get("connector_reviewers", "admins"),
             "is_admin": user.role == "admin",
-            "confirm_kinds": list(ADMIN_KINDS),
+            "confirm_kinds": list(CONFIRM_KINDS),
         }
 
     # ---- Konnektor-Katalog ----
@@ -2831,9 +2996,10 @@ def _routes_portal(router, prefix: str) -> None:
 # Zurückziehen.
 
 # from fastapi import Depends, HTTPException, Request
+from sqlalchemy import or_
 
-# from ..core import LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
-# from ..db import T, _count, _get, _list, _transition
+# from ..core import ADMIN_KINDS, LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
+# from ..db import T, _count, _get, _list_light, _transition
 # from ..settings import _kind_enabled, _settings
 # from ..access import (
 #     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types, _user_audiences,
@@ -2859,20 +3025,22 @@ def _routes_requests(router, prefix: str) -> None:
         v, _ = await _settings()
         page, per_page = max(1, page), min(max(1, per_page), 100)
         if scope == "pending":
-            # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche): offene Anträge sind
-            # wenige Hundert, daher in Python gefiltert und seitenweise ausgegeben.
+            # Erst die Rolle, dann die Datenbank (S34): Wer nichts entscheidet, löst keine Abfrage aus.
             ctx = await _decide_ctx(user, v)
-            candidates = await _list(T.c.status.in_(OPEN_STATES), limit=2000)
-            mine_ok = [r for r in candidates if _can_decide_ctx(ctx, r, v)]
-            if not mine_ok and not (ctx["central"] or ctx["admin"]) and not any(
-                    gid in ctx["member"] for gid in ctx["resp"].values()):
+            if not (ctx["central"] or ctx["admin"] or any(gid in ctx["member"] for gid in ctx["resp"].values())):
                 raise HTTPException(status_code=403)
+            # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche) in Python; offene Anträge
+            # sind wenige Hundert und werden ohne Code, Dateien und Snapshots geladen.
+            where = [T.c.status.in_(OPEN_STATES)]
+            if not ctx["admin"]:
+                where.append(or_(T.c.kind.is_(None), T.c.kind.notin_(ADMIN_KINDS)))
+            mine_ok = [r for r in await _list_light(*where, limit=2000) if _can_decide_ctx(ctx, r, v)]
             total = len(mine_ok)
             rows = mine_ok[(page - 1) * per_page: page * per_page]
         else:
             where = (T.c.user_id == user.id,)
             total = await _count(*where)
-            rows = await _list(*where, limit=per_page, offset=(page - 1) * per_page)
+            rows = await _list_light(*where, limit=per_page, offset=(page - 1) * per_page)
         names = await _audience_names()
         users = await _users_map({r["user_id"] for r in rows} | {r["decided_by"] for r in rows if r["decided_by"]})
         return {"items": [_public(r, names, users, with_content=False) for r in rows],
@@ -3006,9 +3174,7 @@ def _routes_requests(router, prefix: str) -> None:
                             "Für diese Skill-ID läuft bereits eine Einreichung.")],
                 **common)
 
-        else:  # tool
-            from open_webui.models.tools import Tools
-
+        else:  # tool: nur Einreichung, die ID ist ein Vorschlag (auch für ein vorhandenes Tool)
             tool_id = _check_tool_id(body.tool_id)
             content = body.content or ""
             if len(content.encode()) > int(v["tool_max_kb"]) * 1024:
@@ -3016,8 +3182,6 @@ def _routes_requests(router, prefix: str) -> None:
             analysis = await _run_analysis(_analyze_tool, content)
             if not analysis["ok"]:
                 raise HTTPException(status_code=400, detail=f"Code nicht einreichbar: {analysis['error']}")
-            if await Tools.get_tool_by_id(tool_id) is not None:
-                raise HTTPException(status_code=409, detail="Diese Tool-ID ist bereits vergeben.")
             rec = await _create_request(
                 user, kind="tool", name=body.name or tool_id, target_type="tool", target_id=tool_id,
                 payload={"content": content, "analysis": analysis},
@@ -3349,9 +3513,9 @@ class Event:
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
         enable_share: bool = Field(default=True, description="Freigabe-Anträge für eigene Objekte (Teilen mit Gruppen/Teams), Typen siehe share_types.")
         share_types: str = Field(default="model", description="Kommagetrennt: model, skill. Skills standardmäßig nicht, sie laufen über die Einreichung.")
-        enable_tool: bool = Field(default=True, description="Tool-Einreichung mit Code-Prüfung durch Admins.")
+        enable_tool: bool = Field(default=True, description="Tool-Einreichung: Admins prüfen und nehmen an, das AI-Team setzt selbst um. Es wird nichts installiert.")
         enable_skill: bool = Field(default=True, description="Skill-Einreichung mit Inhaltsprüfung durch Admins.")
-        approver_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs: geben Wissensdatenbanken und Freigaben frei (und legen Wissensdatenbanken nativ an). Tools und Skills geben nur Admins frei.")
+        approver_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs: geben Wissensdatenbanken und Freigaben frei (und legen Wissensdatenbanken nativ an). Tools und Skills entscheiden nur Admins.")
         admins_can_approve: bool = Field(default=True, description="Admins dürfen Wissensdatenbanken und Freigaben genehmigen.")
         allow_self_approval: bool = Field(default=False, description="Aus = Vier-Augen-Prinzip, gilt für alle Antragsarten.")
         maintainer_group_id: str = Field(default="", description="Optional: Gruppe mit workspace.knowledge (ohne Sharing-Rechte), in die Antragsteller:innen bei Freigabe einer Wissensdatenbank aufgenommen werden.")
@@ -3457,12 +3621,13 @@ button.sec{background:transparent;color:var(--fg);border:1px solid var(--bd)}but
 button:disabled{opacity:.5;cursor:default}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:top}
 .muted{color:var(--mut)}.small{font-size:12px}
-.st-approved{color:var(--ok);font-weight:600}.st-rejected,.st-failed,.st-revoked{color:var(--err);font-weight:600}
+.st-approved{color:var(--ok);font-weight:600}.st-rejected,.st-failed,.st-revoked{color:var(--err);font-weight:600}.st-revoking{color:var(--warn);font-weight:600}
 .hash{font:11px ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
 .tbl{overflow-x:auto;max-width:100%}
 .badge{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid var(--bd);font-size:12px;margin-right:6px}
 .groups label{display:inline-flex;gap:6px;font-weight:400;margin-right:14px}
 .warn{color:var(--warn)}.err{color:var(--err)}.ok{color:var(--ok)}
+pre.diff .add{color:var(--ok)}pre.diff .del{color:var(--err)}
 pre.code{max-height:420px;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:8px;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace}
 .card{border:1px solid var(--bd);border-radius:8px;padding:12px;margin:10px 0;background:var(--bg)}
 .row{display:flex;gap:12px;flex-wrap:wrap}.row>div{flex:1;min-width:220px}
@@ -3498,13 +3663,13 @@ details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
 <p><button type="submit">Freigabe beantragen</button></p></form></section>
 
 <section data-tab="tool" hidden><h2>Tool einreichen</h2>
-<p class="muted small">Tools sind Python-Code, der auf dem Server l&auml;uft. Ein Admin pr&uuml;ft den Code und installiert das Tool. Sie erhalten danach Lesezugriff, &Auml;nderungen laufen &uuml;ber eine neue Einreichung.</p>
+<p class="muted small">Reichen Sie Code oder einen Entwurf f&uuml;r ein Tool ein. Das Portal installiert nichts: Das AI-Team pr&uuml;ft die Einreichung und setzt das Tool selbst um, zum Beispiel als MCP-Server. Sie werden &uuml;ber die Entscheidung informiert.</p>
 <form id="f-tool">
-<div class="row"><div><label for="tl-id">Tool-ID *</label><input id="tl-id" type="text" maxlength="64" placeholder="z. B. wetter_abfrage" required></div>
+<div class="row"><div><label for="tl-id">Tool-ID (Vorschlag) *</label><input id="tl-id" type="text" maxlength="64" placeholder="z. B. wetter_abfrage" required></div>
 <div><label for="tl-name">Name *</label><input id="tl-name" type="text" maxlength="120" required></div></div>
 <label for="tl-desc">Beschreibung</label><textarea id="tl-desc" maxlength="2000"></textarea>
 <label for="tl-just">Begr&uuml;ndung / Einsatzzweck *</label><textarea id="tl-just" maxlength="2000" required></textarea>
-<label>Lesezugriff f&uuml;r Gruppen / Teams</label><div class="groups" data-aud="tool"></div>
+<label>Wer soll das Tool nutzen? (Gruppen / Teams)</label><div class="groups" data-aud="tool"></div>
 <label for="tl-code">Code *</label><textarea id="tl-code" class="code" spellcheck="false" required></textarea>
 <div id="tl-analysis" class="small"></div>
 <p><button type="button" class="sec" id="tl-check">Code pr&uuml;fen</button> <button type="submit">Einreichen</button></p></form></section>
@@ -3546,7 +3711,7 @@ details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
 (function(){
 const P=__PREFIX_JSON__;
 const token=localStorage.getItem('token');
-const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen'};
+const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
 const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
 const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff'};
@@ -3565,7 +3730,7 @@ function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.te
 function fmt(ts){return ts?new Date(ts*1000).toLocaleString('de-DE'):'';}
 function msg(text,err){const m=document.getElementById('msg');m.textContent=text||'';m.className=err?'err':'ok';}
 function audText(list){return (list||[]).map(function(a){return a.name+(a.type==='team'?' (Team)':'');}).join(', ');}
-function statusNode(it){return el('span',STATUS[it.status]||it.status,'st-'+it.status);}
+function statusNode(it){return el('span',it.kind==='tool'&&it.status==='approved'?'angenommen':(STATUS[it.status]||it.status),'st-'+it.status);}
 function kindText(it){return it.kind==='share'?('Freigabe '+(TARGET[it.target_type]||'')):KIND[it.kind]||it.kind;}
 
 function tabs(){
@@ -3653,7 +3818,8 @@ async function loadMine(page){
     ['',function(it){
       if(it.status==='approved'&&it.kind==='knowledge'&&it.knowledge_id){const a=el('a','\\u00f6ffnen');a.href='/workspace/knowledge/'+encodeURIComponent(it.knowledge_id);return a;}
       if(it.status==='approved'&&it.kind==='share'&&it.published_id)return el('span','ver\\u00f6ffentlicht als Version '+(it.version||1),'muted');
-      if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\\u00fcgbar','muted');
+      if(it.status==='approved'&&it.kind==='tool')return el('span','Umsetzung durch das AI-Team','muted');
+      if(it.status==='approved'&&(it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\\u00fcgbar','muted');
       if(it.status==='pending'||it.status==='failed'){const b=el('button','zur\\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine(1);}catch(e){msg(e.message,true);}};return b;}
       return '';}]
   ]);
@@ -3669,7 +3835,7 @@ async function loadPending(page){
   d.items.forEach(function(it){
     const c=el('div',null,'card');
     const head=el('div');head.appendChild(el('span',kindText(it),'badge'));head.appendChild(el('strong',it.name));
-    if(it.status==='failed')head.appendChild(el('span',' \\u2013 letzter Versuch fehlgeschlagen','err'));c.appendChild(head);
+    if(it.status==='failed')head.appendChild(el('span',it.interrupted?' \\u2013 Freigabe unterbrochen: Ist-Zustand pr\\u00fcfen, dann erneut freigeben oder ablehnen':' \\u2013 letzter Versuch fehlgeschlagen','err'));c.appendChild(head);
     c.appendChild(el('div','von '+(it.requester?it.requester.name+' <'+it.requester.email+'>':'?')+' am '+fmt(it.created_at),'muted small'));
     if(it.kind==='share')c.appendChild(el('div',(TARGET[it.target_type]||'')+'-ID: '+it.target_id,'small'));
     if(it.kind==='tool')c.appendChild(el('div','Tool-ID: '+it.target_id,'small'));
@@ -3687,24 +3853,24 @@ async function loadPending(page){
       c.appendChild(rb);c.appendChild(rh);
       c.appendChild(el('div','Freigeben ver\\u00f6ffentlicht diesen Stand als eigenes Modell. Sp\\u00e4tere \\u00c4nderungen am Original wirken erst nach einem neuen Antrag.','warn small'));}
     const needsConfirm=me.confirm_kinds.indexOf(it.kind)>=0;
-    if(needsConfirm){c.appendChild(analysisNode(it.analysis));
+    if(it.kind==='tool'||it.kind==='skill'){c.appendChild(analysisNode(it.analysis));
       if(it.sha256){const h=el('div',null,'small muted');h.appendChild(document.createTextNode('SHA-256: '));h.appendChild(el('span',it.sha256,'hash'));c.appendChild(h);}
       const lb=el('button',it.kind==='tool'?'Code laden':'Dateien laden','sec');const holder=el('div');
       lb.onclick=async function(){lb.disabled=true;try{const full=await api('/requests/'+encodeURIComponent(it.id));holder.textContent='';
         holder.appendChild(it.kind==='tool'?codeNode(full.content):filesNode(full.files));lb.remove();}catch(e){msg(e.message,true);lb.disabled=false;}};
       c.appendChild(lb);c.appendChild(holder);
-      c.appendChild(el('div',it.kind==='tool'?'Freigeben installiert das Tool: Der Code wird dabei auf dem Server geladen und ausgef\\u00fchrt.':'Freigeben ver\\u00f6ffentlicht diese Fassung f\\u00fcr die Zielgruppen. Der Skill wird dort automatisch angeboten.','warn small'));}
+      c.appendChild(el('div',it.kind==='tool'?'Annehmen legt nichts an und f\\u00fchrt keinen Code aus. Das AI-Team \\u00fcbernimmt die Einreichung und setzt sie selbst um, z. B. als MCP-Server.':'Freigeben ver\\u00f6ffentlicht diese Fassung f\\u00fcr die Zielgruppen. Der Skill wird dort automatisch angeboten.',it.kind==='tool'?'muted small':'warn small'));}
     const cm=el('textarea');cm.placeholder='Kommentar (optional)';cm.style.minHeight='40px';c.appendChild(cm);
     let confirmBox=null;
     if(needsConfirm){const l=el('label');l.style.fontWeight='400';confirmBox=el('input');confirmBox.type='checkbox';l.appendChild(confirmBox);
-      l.appendChild(document.createTextNode(' Ich habe '+(it.kind==='tool'?'den Code':'alle Dateien')+' und alle Hinweise gepr\\u00fcft.'));c.appendChild(l);}
-    const ok=el('button','freigeben'),no=el('button','ablehnen','danger');no.style.marginLeft='6px';
+      l.appendChild(document.createTextNode(' Ich habe alle Dateien und alle Hinweise gepr\\u00fcft.'));c.appendChild(l);}
+    const ok=el('button',it.kind==='tool'?'annehmen':'freigeben'),no=el('button','ablehnen','danger');no.style.marginLeft='6px';
     const act=function(path){return async function(){
       const body={comment:cm.value};
       if(path==='approve'){if(confirmBox&&!confirmBox.checked){msg('Bitte die Pr\\u00fcfung best\\u00e4tigen.',true);return;}
         body.confirm=!!(confirmBox&&confirmBox.checked);const sel=aud?aud.selected():null;if(sel)body.audience=sel;}
       ok.disabled=no.disabled=true;
-      try{await api('/requests/'+it.id+'/'+path,{method:'POST',body:JSON.stringify(body)});msg(path==='approve'?'Freigegeben.':'Abgelehnt.');loadPending(1);}
+      try{await api('/requests/'+it.id+'/'+path,{method:'POST',body:JSON.stringify(body)});msg(path==='approve'?(it.kind==='tool'?'Angenommen.':'Freigegeben.'):'Abgelehnt.');loadPending(1);}
       catch(e){msg(e.message,true);ok.disabled=no.disabled=false;}};};
     ok.onclick=act('approve');no.onclick=act('reject');
     const p=el('p');p.appendChild(ok);p.appendChild(no);c.appendChild(p);box.appendChild(c);
@@ -3717,8 +3883,14 @@ function releaseNode(full){
   if(!r){w.appendChild(el('div','Keine Angaben zur Ver\\u00f6ffentlichung.','muted'));return w;}
   w.appendChild(el('div',r.exists?('Ver\\u00f6ffentlicht als '+r.published_id+', Version '+r.version+' \\u2192 neu: Version '+(r.version+1)+'. Bisher freigegeben f\\u00fcr: '+(audText(r.audience_now)||'niemanden')):('Erste Ver\\u00f6ffentlichung als '+r.published_id),'muted'));
   if(!r.changes.length){w.appendChild(el('div','Keine inhaltlichen \\u00c4nderungen.','ok'));return w;}
-  const t=el('div');render(t,r.changes,[['Feld',function(x){return x.field;}],['Bisher',function(x){return x.before==null?'\\u2013':el('pre',x.before,'code');}],['Neu',function(x){return x.after==null?'(entfernt)':el('pre',x.after,'code');}]]);
-  w.appendChild(t);return w;
+  const plain=r.changes.filter(function(x){return !x.diff;});
+  if(plain.length){const t=el('div');render(t,plain,[['Feld',function(x){return x.field;}],['Bisher',function(x){return x.before==null?'\\u2013':el('pre',x.before,'code');}],['Neu',function(x){return x.after==null?'(entfernt)':el('pre',x.after,'code');}]]);w.appendChild(t);}
+  r.changes.filter(function(x){return x.diff;}).forEach(function(x){
+    w.appendChild(el('div',x.field+' (vollst\\u00e4ndig, Zeilen mit - entfallen, mit + neu)','small'));
+    const pre=el('pre',null,'code diff');x.diff.split('\\n').forEach(function(line){
+      pre.appendChild(el('span',line+'\\n',line[0]==='+'&&line.slice(0,3)!=='+++'?'add':line[0]==='-'&&line.slice(0,3)!=='---'?'del':null));});
+    w.appendChild(pre);});
+  return w;
 }
 async function loadResp(){
   const box=document.getElementById('rs-box');

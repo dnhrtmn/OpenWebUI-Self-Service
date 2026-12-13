@@ -284,7 +284,8 @@ tbody = {"kind": "tool", "tool_id": "Wetter_Abfrage", "name": "Wetter", "justifi
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "1wetter"})
 check("Tool: ungültige ID -> 400", r.status_code == 400, r.text)
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "vorhanden"})
-check("Tool: vergebene ID -> 409", r.status_code == 409, r.text)
+check("Tool: vorhandene ID erlaubt (Vorschlag, z. B. für ein Update)", r.status_code == 200, r.text)
+c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers=H("u-1"))
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "content": "def x(:"})
 check("Tool: Syntaxfehler nicht einreichbar", r.status_code == 400, r.text)
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json=tbody)
@@ -304,21 +305,32 @@ check("Tool: Prüfliste ohne Code, mit SHA-256 und Hochrisiko-Zählung",
       "content" not in pt and pt["sha256"] == hashlib.sha256(GOOD.encode()).hexdigest() and pt["analysis"]["high_count"] >= 1, pt)
 d = c.get(f"{P}/api/requests/{tid}", headers=H("u-adm")).json()
 check("Tool: Detail-Endpunkt liefert Code für Admins", d.get("content") == GOOD)
+_orig_light, _calls = mod._list_light, []
+
+
+async def _counting_light(*a, **k):
+    _calls.append(1)
+    return await _orig_light(*a, **k)
+
+mod._list_light = _counting_light
+r = c.get(f"{P}/api/requests?scope=pending", headers=H("u-3"))
+check("S34: Prüfliste prüft die Rolle vor der Datenbankabfrage", r.status_code == 403 and not _calls, (r.status_code, len(_calls)))
+pend_appr = c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"]
+mod._list_light = _orig_light
+check("S34: Approver bekommen keine Tool-/Skill-Einreichungen geladen", _calls and all(p["kind"] not in ("tool", "skill") for p in pend_appr))
 check("Tool: Detail für Fremde -> 404", c.get(f"{P}/api/requests/{tid}", headers=H("u-2")).status_code == 404)
-r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-adm"), json={"comment": "geprüft"})
-check("Tool: Freigabe ohne Bestätigung -> 400", r.status_code == 400 and "bestätigen" in r.json()["detail"], r.text)
-r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-adm"), json={"comment": "geprüft", "confirm": True})
-check("Tool: Admin-Freigabe", r.status_code == 200 and r.json()["target_id"] == "wetter_abfrage", r.text)
-tool = core_tools.CREATED[-1]
-check("Tool: Owner = Admin, Antragsteller und Gruppe lesen",
-      tool.user_id == "u-adm" and {(g["principal_type"], g["principal_id"], g["permission"]) for g in tool.access_grants}
-      == {("user", "u-1", "read"), ("group", "g-sales", "read")}, tool.access_grants)
+check("Tool: keine Bestätigung nötig (es wird nichts ausgeführt)",
+      c.get(f"{P}/api/me", headers=H("u-adm")).json()["confirm_kinds"] == ["skill"])
+from open_webui.models import tools as TM  # noqa: E402
+created = len(core_tools.CREATED)
+r = c.post(f"{P}/api/requests/{tid}/approve", headers=H("u-adm"), json={"comment": "übernommen"})
+check("Tool: Annahme legt nichts an und lädt keinen Code", r.status_code == 200 and next(m for m in mine("u-1") if m["id"] == tid)["status"] == "approved"
+      and len(core_tools.CREATED) == created and "wetter_abfrage" not in TM.TOOLS, r.text)
+check("Tool: Antragsteller:in erfährt, dass das AI-Team umsetzt",
+      N.SENT[-1][0] == {"u-1": "system.announcement"} and "AI-Team" in N.SENT[-1][2]["message"], N.SENT[-1])
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "kaputt", "content": GOOD + "# FAIL_ON_LOAD\n"})
-kid = r.json()["id"]
-r = c.post(f"{P}/api/requests/{kid}/approve", headers=H("u-adm"), json={"confirm": True})
-check("Tool: Ladefehler -> 400, Status Fehler",
-      r.status_code == 400 and "module could not be loaded" in r.json()["detail"]
-      and next(m for m in mine("u-1") if m["id"] == kid)["status"] == "failed", r.text)
+r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={})
+check("Tool: Code, der beim Laden scheitern würde, wird nie geladen", r.status_code == 200 and len(core_tools.CREATED) == created, r.text)
 r = c.post(f"{P}/api/requests", headers=H("u-adm"), json={**tbody, "tool_id": "admin_tool"})
 r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-adm"), json={"confirm": True})
 check("Tool: Vier-Augen auch für Admins", r.status_code == 403, r.text)
@@ -637,7 +649,9 @@ mod._STATE["cache"] = {}
 r = c.get(f"{P}/api/health")
 check("Ungültige Valves -> Health 503 valves_invalid", r.status_code == 503 and "valves_invalid" in r.json()["problems"], r.text)
 r = c.post("/api/v1/knowledge/create", headers=H("u-1"), json={"name": "x", "description": "y"})
-check("Ungültige Valves -> Guard im Modus block (kein capture)", r.status_code == 403 and "beantragen" in r.json()["detail"], r.text)
+check("Ungültige Valves -> Guard sperrt (kein capture)", r.status_code == 403 and "gesperrt" in r.json()["detail"], r.text)
+check("Ungültige Valves -> Portal und API aus (S21)", c.get(f"{P}/api/me", headers=H("u-1")).status_code == 404
+      and c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "x", "justification": "y"}).status_code == 404)
 F.VALVES["max_open_requests_per_user"] = 50
 mod._STATE["cache"] = {}
 check("Admin-Status nur für Admins", c.get(f"{P}/api/admin/status", headers=H("u-1")).status_code == 403
@@ -745,14 +759,22 @@ check("Abgleich: ohne Ergebnis -> Fehler, mit Ergebnis -> freigegeben",
       n == 2 and status_of(ab) == "failed" and status_of(hf) == "approved", (status_of(ab), status_of(hf)))
 check("Abgleich: Prüfende:r wird informiert", any(m[0] == {"u-appr": "system.announcement"} and "unterbrochen" in m[2]["message"]
                                                   for m in N.SENT[-3:]))
+pab = next(p for p in c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"] if p["id"] == ab)
+check("Abgleich: Prüfkarte zeigt 'unterbrochen', kein automatischer Neuversuch", pab["status"] == "failed" and pab.get("interrupted"), pab)
+from open_webui.models import skills as SK  # noqa: E402
+s1 = SK.SKILLS["s-1"]
+same = [dict(f) for f in s1.data["files"]][::-1]
+changed = [dict(f, content="import os\n") if f["path"] == "scripts/calc.py" else dict(f) for f in s1.data["files"]]
+check("S30: Skill-Abgleich vergleicht alle Dateien, nicht nur SKILL.md",
+      mod._skill_matches(s1, same) and not mod._skill_matches(s1, changed))
 before = len(core_tools.CREATED)
 r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**tbody, "tool_id": "schon_da"})
 sd = r.json()["id"]
 TM.TOOLS["schon_da"] = type("T", (), {"id": "schon_da", "content": GOOD, "access_grants": []})()
 r = c.post(f"{P}/api/requests/{sd}/approve", headers=H("u-adm"), json={"confirm": True})
-check("Idempotent: Tool mit gleichem Code existiert -> kein zweites Laden, nur Grants",
+check("Tool mit gleicher ID existiert -> Annahme ändert es nicht",
       r.status_code == 200 and len(core_tools.CREATED) == before
-      and AG.GRANT_CALLS[-1][:2] == ("tool", "schon_da"), r.text)
+      and not any(g[:2] == ("tool", "schon_da") for g in AG.GRANT_CALLS), r.text)
 c.post(f"{P}/api/requests/{ab}/approve", headers=H("u-appr"), json={})
 kb_count = len(K.CREATED)
 run(mod._transition(ab, ("approved",), {"status": "failed"}))
@@ -940,6 +962,56 @@ r = c.post(f"{P}/api/requests/{gm}/approve", headers=H("u-2"), json={})
 check("Zuständigkeiten: Fachbereich darf fremde Zielgruppe nicht mitfreigeben", r.status_code == 403 and "KB-Pflege" in r.json()["detail"], r.text)
 r = c.post(f"{P}/api/requests/{gm}/approve", headers=H("u-2"), json={"audience": [{"type": "group", "id": "g-sales"}]})
 check("Zuständigkeiten: nach Abwählen klappt die Freigabe", r.status_code == 200, r.text)
+
+# Modellfreigaben über Fachbereiche (1.0, S28) und Owner der Kopie (S29)
+F.VALVES["share_mode"] = "copy"
+v = settings()
+G.GROUPS["g-pflege"][1].add("u-1")
+M.MODELS["m-6"] = type(M.MODELS["m-3"])(id="m-6", name="Fachassistent", user_id="u-1", base_model_id="llm",
+                                        meta={}, params={"system": "Version eins."}, access_grants=[])
+mbody = {"kind": "share", "target_type": "model", "target_id": "m-6", "justification": "x"}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**mbody, "audience": [{"type": "group", "id": "g-sales"}]})
+r = c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-2"), json={})
+check("S28: Fachbereich veröffentlicht für die eigene Gruppe", r.status_code == 200
+      and M.MODELS["m-6-freigabe"].user_id == "u-2", r.text)
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**mbody, "audience": [{"type": "group", "id": "g-pflege"}]})
+r6 = r.json()["id"]
+r = c.post(f"{P}/api/requests/{r6}/approve", headers=H("u-2"), json={})
+check("S28: Erweiterung auf einen fremden Bereich nicht durch den Fachbereich", r.status_code == 403, r.text)
+r = c.post(f"{P}/api/requests/{r6}/approve", headers=H("u-appr"), json={})
+check("S28: zentrale Freigabe gibt für beide Bereiche frei", r.status_code == 200
+      and {g.principal_id for g in M.MODELS["m-6-freigabe"].access_grants} >= {"g-sales", "g-pflege"}, r.text)
+M.MODELS["m-6"].params = {"system": "Version zwei.\n" + "Regel.\n" * 900 + "Neue letzte Zeile."}
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**mbody, "audience": [{"type": "group", "id": "g-sales"}]})
+r7 = r.json()["id"]
+r = c.post(f"{P}/api/requests/{r7}/approve", headers=H("u-2"), json={})
+check("S28: neue Version eines bereichsübergreifenden Modells nicht durch einen Fachbereich", r.status_code == 403
+      and "mehrere Fachbereiche" in r.json()["detail"], r.text)
+d = c.get(f"{P}/api/requests/{r7}", headers=H("u-appr")).json()
+sp = next(x for x in d["release"]["changes"] if x["field"] == "Systemprompt")
+check("S17: Diff vollständig, auch nach 4.000 Zeichen", len(sp["after"]) > 6000 and "+Neue letzte Zeile." in sp["diff"]
+      and "-Version eins." in sp["diff"], {k: len(sp[k] or "") for k in ("before", "after", "diff")})
+r = c.post(f"{P}/api/requests/{r7}/approve", headers=H("u-appr"), json={})
+check("S28: zentrale Freigabe veröffentlicht die neue Version", r.status_code == 200
+      and M.MODELS["m-6-freigabe"].meta["self_service"]["version"] == 3, r.text)
+M.MODELS["m-7"] = type(M.MODELS["m-3"])(id="m-7", name="Gekapert", user_id="u-1", base_model_id="llm", meta={}, params={},
+                                        access_grants=[])
+M.MODELS["m-7-freigabe"] = type(M.MODELS["m-3"])(id="m-7-freigabe", name="Vorab angelegt", user_id="u-3", base_model_id="llm",
+                                                 meta={"self_service": {"source_model_id": "m-7", "version": 1}},
+                                                 params={}, access_grants=[])
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**mbody, "target_id": "m-7", "audience": [{"type": "group", "id": "g-sales"}]})
+check("S29: Kopie mit passender Herkunft, aber fremdem Owner -> 409", r.status_code == 409
+      and "Veröffentlichungskonto" in r.json()["detail"], r.text)
+M.MODELS["m-7-freigabe"].user_id = "u-adm"
+F.VALVES["publisher_user_id"] = "u-adm"
+v = settings()
+r = c.post(f"{P}/api/requests", headers=H("u-1"), json={**mbody, "target_id": "m-7", "audience": [{"type": "group", "id": "g-sales"}]})
+check("S29: Kopie im Besitz des Veröffentlichungskontos wird akzeptiert", r.status_code == 200, r.text)
+c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers=H("u-1"))
+F.VALVES["share_mode"] = "grant"
+F.VALVES["publisher_user_id"] = ""
+G.GROUPS["g-pflege"][1].discard("u-1")
+v = settings()
 c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**rs, "scope_type": "connector", "scope_id": "mcp:crm"})
 c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:crm", "requestable": True})  # oben abgeschaltet
 r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:crm", "justification": "Angebote", "audience": []})
@@ -970,7 +1042,8 @@ check("Rezertifizierung: zweiter Entzug -> 409", c.post(f"{P}/api/recert/{crm_re
 check("Rezertifizierung: 'Meine Anträge' zeigt den Grund",
       next(m for m in mine("u-3") if m["id"] == crm_req)["recert"]["comment"] == "nicht mehr nötig")
 r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:crm", "justification": "neu", "audience": []})
-c.post(f"{P}/api/requests/{r.json()['id']}/approve", headers=H("u-2"), json={})
+crm2 = r.json()["id"]
+c.post(f"{P}/api/requests/{crm2}/approve", headers=H("u-2"), json={})
 F.VALVES["recertify_days"] = 30
 v = settings()
 sent = len(N.SENT)
@@ -978,6 +1051,57 @@ n1, n2 = run(mod._recert_remind(v)), run(mod._recert_remind(v))
 check("Rezertifizierung: Erinnerung einmal je Frist", n1 == 1 and n2 == 0 and len(N.SENT) == sent + 1
       and N.SENT[-1][0] == {"u-2": "system.announcement"}, (n1, n2))
 F.VALVES["recertify_days"] = 0
+
+# Zuverlässiger Entzug (1.0, S16/S33)
+U3 = {"principal_type": "user", "principal_id": "u-3", "permission": "read"}
+
+
+async def _clone(req_id, new_id):
+    row = await mod._get(req_id)
+    async with mod.get_async_db_context() as db:
+        await db.execute(mod.insert(mod.T).values(**{**row, "id": new_id}))
+        await db.commit()
+
+run(_clone(crm2, "crm-dup"))  # zweiter aktiver Antrag mit demselben Grant
+r = c.post(f"{P}/api/recert/{crm2}/revoke", headers=H("u-2"), json={})
+check("Entzug: Grant bleibt, solange ein anderer aktiver Antrag ihn trägt",
+      r.status_code == 200 and status_of(crm2) == "revoked" and U3 in conn_cfg("crm")["access_grants"], conn_cfg("crm"))
+r = c.post(f"{P}/api/recert/crm-dup/revoke", headers=H("u-2"), json={})
+check("Entzug: letzter Antrag entfernt den Grant", r.status_code == 200 and U3 not in conn_cfg("crm")["access_grants"])
+
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:crm", "justification": "neu", "audience": []})
+crm3 = r.json()["id"]
+c.post(f"{P}/api/requests/{crm3}/approve", headers=H("u-2"), json={})
+_upsert = CFG.Config.upsert
+
+
+async def _broken_upsert(updates, *, db=None):
+    raise RuntimeError("DB weg")
+
+CFG.Config.upsert = staticmethod(_broken_upsert)
+r = c.post(f"{P}/api/recert/{crm3}/revoke", headers=H("u-2"), json={})
+CFG.Config.upsert = _upsert
+check("Entzug: Schreibfehler -> Status wieder aktiv, Grant unverändert",
+      r.status_code == 500 and status_of(crm3) == "approved" and U3 in conn_cfg("crm")["access_grants"], r.text)
+p3 = run(mod._get(crm3))["payload"]
+run(mod._transition(crm3, ("approved",), {"status": "revoking", "payload": {
+    **p3, "recert": {"at": mod._now() - 3 * mod.RECOVERY_AFTER, "by": "u-2", "comment": "Abbruch simuliert"}}}))
+check("Entzug: hängender Entzug erscheint im Health", "revocation_stuck" in c.get(f"{P}/api/health").json()["warnings"])
+check("Meine Anträge: Status 'wird entzogen'", next(m for m in mine("u-3") if m["id"] == crm3)["status"] == "revoking")
+sent = len(N.SENT)
+n = run(mod._resume_revocations(settings()))
+check("Entzug: Wartung setzt abgebrochenen Entzug fort", n == 1 and status_of(crm3) == "revoked"
+      and U3 not in conn_cfg("crm")["access_grants"] and len(N.SENT) == sent + 1
+      and "Abbruch simuliert" in N.SENT[-1][2]["message"], (n, status_of(crm3)))
+check("Entzug: Health danach ohne Warnung", "revocation_stuck" not in c.get(f"{P}/api/health").json()["warnings"])
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:crm", "justification": "neu", "audience": []})
+crm4 = r.json()["id"]
+c.post(f"{P}/api/requests/{crm4}/approve", headers=H("u-2"), json={})
+p4 = run(mod._get(crm4))["payload"]
+run(mod._transition(crm4, ("approved",), {"status": "revoking", "payload": {**p4, "recert": {"at": mod._now(), "by": "u-2"}}}))
+check("Entzug: laufender Entzug wird nicht vorzeitig fortgesetzt",
+      run(mod._resume_revocations(settings())) == 0 and status_of(crm4) == "revoking")
+run(mod._transition(crm4, ("revoking",), {"status": "approved", "payload": p4}))
 c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**rs, "approver_group_id": ""})
 c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**rs, "scope_type": "connector", "scope_id": "mcp:crm", "approver_group_id": ""})
 v = settings()

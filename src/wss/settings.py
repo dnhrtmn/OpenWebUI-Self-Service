@@ -32,12 +32,12 @@ async def _settings() -> tuple[dict, bool]:
         valves = Event.Valves(**(raw or {})).model_dump()
         _STATE["valves_error"] = None
     except Exception as e:
-        # Kein stiller Rückfall (S14): Fehler melden, Health auf "error", Guard im strengsten Modus.
+        # Kein stiller Rückfall (S14, S21): Fehler melden, Health auf "error", Portal aus, Guard sperrt.
         if _STATE["valves_error"] is None:
-            log.error("self-service: Valves ungültig, Standardwerte mit Guard im Modus block: %s", e)
+            log.error("self-service: Valves ungültig, Portal aus, Guard sperrt: %s", e)
         _STATE["valves_error"] = str(e)[:500]
         valves = Event.Valves().model_dump()
-        valves.update(guard_native_create=True, guard_mode="block")
+        valves.update(guard_native_create=True, guard_mode="block", portal_enabled=False)
     if fn is not None and getattr(fn, "content", None):
         _STATE["code_sha256"] = hashlib.sha256(fn.content.encode()).hexdigest()
     active = bool(fn and fn.is_active)
