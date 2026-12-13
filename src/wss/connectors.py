@@ -4,7 +4,9 @@ Katalogangaben der Admins liegen in einer eigenen Tabelle (db.T_CONN), damit die
 Verbindungsdaten nur für Freigaben anfasst. Der Katalog gibt keine Geheimnisse aus (key, headers,
 OAuth-Daten)."""
 
+import asyncio
 import hashlib
+import json
 import re
 
 from pydantic import BaseModel
@@ -19,10 +21,62 @@ from .settings import _kind_enabled
 from .access import _audience_names, _grant_tuples
 
 
+CONNECTIONS_KEY = "tool_server.connections"
+_CONN_LOCK = asyncio.Lock()  # serialisiert Schreibzugriffe im Prozess (SQLite kennt keine Zeilensperre)
+
+
 async def _connections() -> list[dict]:
     from open_webui.models.config import Config
 
-    return [dict(c) for c in (await Config.get("tool_server.connections", []) or []) if isinstance(c, dict)]
+    return [dict(c) for c in (await Config.get(CONNECTIONS_KEY, []) or []) if isinstance(c, dict)]
+
+
+def _list_sha(conns: list) -> str:
+    return hashlib.sha256(json.dumps(conns, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+async def _edit_connection(key: str, edit, before_write=None):
+    """Eine Verbindung in tool_server.connections ändern, ohne parallele Änderungen zu verlieren.
+
+    Open WebUI speichert alle Verbindungen als eine Liste in einer Zeile der Tabelle config. Lesen,
+    Ändern und Schreiben laufen deshalb in einer Transaktion: PostgreSQL sperrt die Zeile
+    (SELECT ... FOR UPDATE), ein zweiter Schreiber wartet und liest danach den neuen Stand. Das gilt
+    für Freigaben und Entzüge auf anderen Replicas ebenso wie für Speichern in den Admin-Einstellungen.
+
+    edit(config) ändert die config der Verbindung und liefert ein Ergebnis. before_write(ergebnis,
+    hash_vorher, hash_nachher) läuft vor dem Schreiben (Audit mit Rollback-Information, K3).
+    Rückgabe: Ergebnis von edit. LookupError, wenn die Verbindung nicht mehr existiert.
+    """
+    from open_webui.internal.db import engine
+    from open_webui.models.config import Config
+
+    async with _CONN_LOCK:
+        async with get_async_db_context() as db:
+            pg = engine.dialect.name == "postgresql"
+            if pg:
+                row = (await db.execute(
+                    select(Config).where(Config.key == CONNECTIONS_KEY).with_for_update())).scalar_one_or_none()
+                raw = row.value if row is not None else []
+            else:
+                raw = await Config.get(CONNECTIONS_KEY, [])
+            conns = [dict(c) for c in (raw or []) if isinstance(c, dict)]
+            idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == key), None)
+            if idx is None:
+                raise LookupError("Konnektor existiert nicht mehr.")
+            sha_before = _list_sha(conns)
+            conn = dict(conns[idx])
+            config = _conn_config(conn)
+            result = edit(config)
+            conn["config"] = config
+            conns[idx] = conn
+            sha_after = _list_sha(conns)
+            if sha_after != sha_before:
+                if before_write is not None:
+                    before_write(result, sha_before, sha_after)
+                await Config.upsert({CONNECTIONS_KEY: conns}, db=db if pg else None)
+            if pg:
+                await db.commit()
+    return result
 
 
 def _conn_key(conn: dict, idx: int) -> tuple[str, str]:

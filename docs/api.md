@@ -208,11 +208,12 @@ oder `{"content": "<SKILL.md>"}`. Antwort:
   "drift": "Freigabe: {at, hash, action} nach Änderung des Objekts, sonst null",
   "missing": "Konnektor: {at, grants}, wenn der Grant extern entfernt wurde",
   "personal": "Konnektor: true = Zugriff nur für die antragstellende Person",
-  "connector_type": "Konnektor: mcp oder openapi"
+  "connector_type": "Konnektor: mcp oder openapi",
+  "interrupted": "ab 1.0, nur bei status failed: Zeitpunkt, zu dem der Abgleich eine unterbrochene Freigabe gefunden hat"
 }], "total": 57, "page": 1, "per_page": 20}
 ```
 
-Neueste zuerst, `per_page` höchstens 100. Listen enthalten nie Tool-Code oder Skill-Dateien. Status ab 0.7 zusätzlich `revoked` (Freigabe entzogen).
+Neueste zuerst, `per_page` höchstens 100. Listen enthalten nie Tool-Code, Skill-Dateien oder Schnappschüsse; ab 1.0 liest die Function für Listen nur die nötigen Felder aus der Datenbank. `scope=pending` prüft ab 1.0 zuerst die Rolle: Wer nichts entscheidet, bekommt `403` ohne Datenbankabfrage. Status ab 0.7 zusätzlich `revoked` (Freigabe entzogen), ab 1.0 `revoking` (Entzug läuft). Für Tools heißt `approved` ab 1.0 „angenommen“.
 
 ## `GET /self-service/api/requests/{id}`
 
@@ -223,10 +224,10 @@ Bei Freigaben im Kopie-Modus (ab 0.8) zusätzlich:
 ```json
 "release": {"published_id": "vertriebsassistent-freigabe", "exists": true, "version": 2,
             "audience_now": [{"type": "group", "id": "…", "name": "Vertrieb"}],
-            "changes": [{"field": "Systemprompt", "before": "…", "after": "…"}]}
+            "changes": [{"field": "Systemprompt", "before": "…", "after": "…", "diff": "--- bisher\n+++ neu\n…"}]}
 ```
 
-`changes` vergleicht die veröffentlichte Fassung mit dem Schnappschuss des Antrags je Feld (`Name`, `Basismodell`, `Systemprompt`, `Parameter …`, `meta.…`). Ist die Ziel-ID fremd belegt, steht der Grund in `release_error`.
+`changes` vergleicht die veröffentlichte Fassung mit dem Schnappschuss des Antrags je Feld (`Name`, `Basismodell`, `Systemprompt`, `Parameter …`, `meta.…`). Ab 1.0 sind `before` und `after` vollständig; für lange oder mehrzeilige Werte kommt `diff` dazu (Unified Diff), damit auch Änderungen weit hinten auffallen. Ist die Ziel-ID fremd belegt oder gehört die Kopie nicht dem Veröffentlichungskonto, steht der Grund in `release_error`.
 
 ## `PUT /self-service/api/admin/responsibilities`
 
@@ -245,7 +246,7 @@ Leere `approver_group_id` entfernt die Zuordnung (zentrale Regel). `404` für un
    "approved_at": 1765530000, "decided_by": {"id": "…", "name": "…", "email": "…"}}]}]}
 ```
 
-`POST /self-service/api/recert/{id}/revoke` mit `{"comment": "…"}` entfernt die damals gesetzten Grants aus der Verbindung und setzt den Antrag auf `revoked`. `409`, wenn der Zugriff nicht mehr aktiv ist.
+`POST /self-service/api/recert/{id}/revoke` mit `{"comment": "…"}` entfernt die damals gesetzten Grants aus der Verbindung und setzt den Antrag auf `revoked`. `409`, wenn der Zugriff nicht mehr aktiv ist. Ab 1.0 in drei Schritten: `revoking`, Grants entfernen, `revoked`. Grants, die ein anderer aktiver Antrag auf denselben Konnektor trägt, bleiben. Bei einem Schreibfehler kommt `500` und der Antrag steht wieder auf `approved`. Bricht die Replica mittendrin ab, setzt die Wartung den Entzug nach 10 Minuten fort.
 
 ## `GET /self-service/api/health`
 
@@ -258,9 +259,10 @@ Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunk
 ```
 
 - `audience` ist optional. Fehlt es, gelten die beantragten Zielgruppen; existiert eine davon nicht mehr, kommt `409`. Ist es gesetzt, ersetzt es sie. Approver dürfen nur streichen (`403` bei Erweiterung), Admins auch ergänzen.
-- `confirm` ist bei Tools und Skills Pflicht (`400` ohne).
+- `confirm` ist bei Skills Pflicht (`400` ohne). Bei Tools entfällt es ab 1.0, weil die Annahme nichts anlegt.
 - Vor dem Statuswechsel prüft die Function erneut: Antragsart aktiv, `share_types`, antragstellende Person existiert und ist nicht gesperrt, Mitgliedschaft in den beantragten Zielgruppen, Konnektor beantragbar, Inhalt unverändert (SHA-256), Skill-Regeln. Abweichung = `403` oder `409`, der Antrag bleibt offen.
-- Wirkung je Art: Wissensdatenbank anlegen, Lesezugriffe ergänzen, Tool bzw. Skill über den nativen Handler anlegen (Owner = freigebende Admin-Person), beim Konnektor Lese-Grants in `tool_server.connections` ergänzen.
+- Wirkung je Art: Wissensdatenbank anlegen, Lesezugriffe ergänzen bzw. Modellkopie veröffentlichen, Skill über den nativen Handler anlegen (Owner = freigebende Admin-Person), beim Konnektor Lese-Grants in `tool_server.connections` ergänzen (ab 1.0 in einer Transaktion mit Zeilensperre). Tools: nur Annahme, es wird nichts angelegt.
+- Modellkopien (ab 1.0): Erreicht die Kopie nach der Freigabe mehr als einen Fachbereich (bisherige und neue Zielgruppen), entscheidet die zentrale Freigabe (`403` für Fachbereichs-Approver).
 - Antwort: `{"ok": true, "knowledge_id": "…" | null, "target_id": "…" | null}`
 
 ## `POST /self-service/api/requests/{id}/reject`

@@ -1,9 +1,22 @@
-"""Eingereichten Skill anlegen. Wie bei Tools wird die freigebende Admin-Person Owner."""
+"""Eingereichten Skill anlegen. Owner wird die freigebende Admin-Person."""
 
 from fastapi import Request
 
 from ..access import _grant_each, _grant_tuples, _grants
 from ..notify import _describe
+
+
+def _skill_files_key(files) -> list:
+    return sorted((f.get("path"), f.get("encoding") or None, f.get("content")) for f in files or [] if isinstance(f, dict))
+
+
+def _skill_matches(skill, files: list) -> bool:
+    """Vorhandener Skill entspricht genau den eingereichten Dateien, nicht nur der SKILL.md (S30)."""
+    data = getattr(skill, "data", None)
+    stored = data.get("files") if isinstance(data, dict) else None
+    if stored is None:  # Fassung ohne Dateiliste: nur SKILL.md vergleichbar
+        return getattr(skill, "content", None) == next((f.get("content") for f in files if f.get("path") == "SKILL.md"), None)
+    return _skill_files_key(stored) == _skill_files_key(files)
 
 
 async def _do_skill(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
@@ -15,7 +28,7 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
     grants = [{"principal_type": "user", "principal_id": rec["user_id"], "permission": "read"}] + _grants(audience)
     existing = await Skills.get_skill_by_id(rec["target_id"])
     if existing is not None:
-        if getattr(existing, "content", None) != content:
+        if not _skill_matches(existing, files):
             raise LookupError("Die Skill-ID ist inzwischen mit anderem Inhalt belegt.")
         await _grant_each("skill", existing.id, grants, set(_grant_tuples(getattr(existing, "access_grants", []))))
         skill = existing

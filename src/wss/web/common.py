@@ -40,6 +40,8 @@ def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_con
         out["version"] = payload.get("version")
     if payload.get("purged_at"):
         out["purged_at"] = payload["purged_at"]
+    if rec.get("status") == "failed" and payload.get("interrupted"):
+        out["interrupted"] = payload["interrupted"]
     if rec["kind"] == "connector" and payload.get("recert"):
         out["recert"] = payload["recert"]
     if rec["kind"] == "connector" and payload.get("missing"):

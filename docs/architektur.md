@@ -98,7 +98,7 @@ Ein Freigabe-Antrag, der nur die Sichtbarkeit regelt, reicht dafür nicht: Ände
 - Das Original bleibt privat und frei bearbeitbar. Änderungen daran wirken nicht auf die veröffentlichte Fassung. Eine Aktualisierung ist eine neue Einreichung.
 - Der Freigabe-Antrag nimmt Skills standardmäßig nicht mehr an (`share_types = model`).
 
-## Tools: Einreichung mit Code-Prüfung
+## Tools: Einreichung ohne Installation (ab 1.0)
 
 Tools sind Python-Code, der im Open-WebUI-Prozess läuft:
 
@@ -110,8 +110,8 @@ Tools sind Python-Code, der im Open-WebUI-Prozess läuft:
 
 - Nutzer:innen haben kein `workspace.tools`. Damit scheitern auch die 0.14-Chat-Built-ins für Tools.
 - Im Portal reichen sie ID, Name, Beschreibung, Begründung und Code ein. Die Function prüft den Code **ohne ihn auszuführen** (`ast.parse`): Syntax, Klasse `Tools`, öffentliche Methoden, Imports, auffällige Aufrufe (z. B. `subprocess`, `eval`, `open`, Netzwerkmodule) und `requirements`. Das Ergebnis ist ein Hinweis für die Prüfung, kein Sicherheitsurteil.
-- Nur Admins prüfen und geben frei. Die Freigabe ruft den nativen Handler `create_new_tools` auf, wie es auch das Chat-Built-in tut. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff.
-- Änderungen an einem installierten Tool sind im Entwurf nicht als Antrag vorgesehen. Sie laufen über Admins oder eine neue Einreichung unter neuer ID.
+- Nur Admins prüfen. Ab 1.0 **installiert das Portal nichts**: Annehmen übergibt die Einreichung an das AI-Team, das selbst über die Umsetzung entscheidet, zum Beispiel als MCP-Server. Die Function lädt den Code nie, eine Bestätigung beim Annehmen ist deshalb nicht nötig. Die Tool-ID ist ein Vorschlag und darf auch ein vorhandenes Tool meinen.
+- Bis 0.9 rief die Freigabe den nativen Handler `create_new_tools` auf (Owner = freigebende Admin-Person). Das entfällt, damit die Function keine Plattform zur Ausführung beliebigen Codes wird (Review vom 13.12.2026, S01/S02).
 
 ## Konnektoren: Katalog und Zugriffsanträge
 
@@ -175,7 +175,7 @@ flowchart LR
     G -->|Admin / Approver| CORE[nativer Handler<br/>create_new_knowledge]
     API -->|Wissensdatenbank| KB[Knowledges.insert_new_knowledge]
     API -->|Freigabe| AGR[AccessGrants.grant_access<br/>je Grant]
-    API -->|Tool| TL[create_new_tools<br/>Owner = Admin]
+    API -->|Tool| TL[nur Annahme<br/>Umsetzung durch AI-Team]
     API -->|Skill| SK[create_new_skill<br/>Owner = Admin]
     API --> IN[Inbox<br/>system.announcement]
     API --> LOG[Audit-Log stdout]
@@ -185,7 +185,7 @@ flowchart LR
 
 Im Quellcode (ab 0.9) liegen die Teile in eigenen Modulen: Portal und JSON-API unter `src/wss/web/`, der Guard in `web/guard.py`, die Prüfung unter `analysis/`, die Fachlogik je Antragsart unter `kinds/`, der Hintergrund-Task und Health unter `ops/`. Eingespielt wird daraus eine gebaute Datei, siehe [entwicklung.md](entwicklung.md).
 
-## Ablauf (am Beispiel Tool)
+## Ablauf (am Beispiel Skill)
 
 ```mermaid
 sequenceDiagram
@@ -196,19 +196,19 @@ sequenceDiagram
     actor A as Admin
     participant OW as Open WebUI (intern)
 
-    N->>S: Code prüfen
-    S-->>N: Analyse (Syntax, Methoden, Hinweise)
+    N->>S: Skill prüfen
+    S-->>N: Analyse (Pfade, Endungen, Hinweise)
     N->>S: Einreichen
-    S->>DB: INSERT kind=tool, status=pending, payload=Code+Analyse
+    S->>DB: INSERT kind=skill, status=pending, payload=Dateien+Analyse
     S->>I: Nachricht an alle Admins
-    A->>S: Code ansehen, freigeben
+    A->>S: Dateien ansehen, Prüfung bestätigen, freigeben
     S->>DB: UPDATE pending→approving (atomar)
-    S->>OW: create_new_tools(Owner = Admin, Lesezugriff Antragsteller:in + Zielgruppen)
+    S->>OW: create_new_skill(Owner = Admin, Lesezugriff Antragsteller:in + Zielgruppen)
     S->>DB: UPDATE approving→approved
     S->>I: Nachricht an Antragsteller:in
 ```
 
-Skills laufen genauso, mit `create_new_skill` als letztem Schritt. Wissensdatenbanken und Freigaben laufen mit der Approver-Gruppe statt der Admins und mit `insert_new_knowledge` bzw. `set_access_grants`.
+Tools laufen bis zur Annahme genauso, die Annahme legt aber nichts an. Wissensdatenbanken und Freigaben laufen mit der Approver-Gruppe statt der Admins und mit `insert_new_knowledge` bzw. `set_access_grants`.
 
 ## Statusmodell
 
@@ -225,10 +225,13 @@ stateDiagram-v2
     failed --> approving: erneute Freigabe
     failed --> rejected: Ablehnung
     failed --> withdrawn: Zurückziehen
-    approved --> revoked: Objekt geändert / Grant extern entfernt / Rezertifizierung
+    approved --> revoked: Objekt geändert / Grant extern entfernt
+    approved --> revoking: Rezertifizierung (ab 1.0)
+    revoking --> revoked: Grant entfernt (oder von der Wartung fortgesetzt)
+    revoking --> approved: Schreibfehler, Zugriff unverändert
 ```
 
-Jeder Übergang ist ein `UPDATE … WHERE status IN (…) RETURNING`. Nur ein Aufruf gewinnt. Ein zweiter Klick auf „freigeben“, auch auf einer anderen Replica, erhält `409`. Ein Fehler bei der Freigabe (z. B. Tool lädt nicht, Owner hat gewechselt) setzt den Antrag auf `failed`, die Ursache steht in der Antwort und im Log.
+Jeder Übergang ist ein `UPDATE … WHERE status IN (…) RETURNING`. Nur ein Aufruf gewinnt. Ein zweiter Klick auf „freigeben“, auch auf einer anderen Replica, erhält `409`. Ein Fehler bei der Freigabe (z. B. Owner hat gewechselt, Konnektor gelöscht) setzt den Antrag auf `failed`, die Ursache steht in der Antwort und im Log.
 
 Ab 0.7: Steht ein Antrag länger als 10 Minuten auf `approving` (z. B. Neustart mitten in der Freigabe), prüft der Abgleich, ob das Ergebnis schon existiert, und setzt `approved` oder `failed`. Alle Handler sind idempotent: Eine erneute Freigabe legt nichts doppelt an. `revoked` setzt die Drift-Erkennung, siehe [sicherheit.md](sicherheit.md).
 
@@ -289,10 +292,10 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 - **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden, auch nicht von Admins (abschaltbar über `allow_self_approval`).
 - **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Bei der Freigabe prüft die Function die Mitgliedschaft erneut. Approver dürfen Zielgruppen nur streichen, erweitern dürfen nur Admins. Öffentliche Freigaben (`anyone`) sind nicht möglich.
 - **Prüfung zum Freigabezeitpunkt:** Antragsart aktiv, `share_types`, antragstellende Person existiert und ist nicht gesperrt, Zielgruppen existieren, Konnektor beantragbar, Inhalt unverändert (SHA-256), Skill-Regeln. Abweichung = `403`/`409`, der Antrag bleibt offen.
-- **Guard fail-closed:** Der Guard hängt nicht am Aktiv-Status der Function. Fehler beim Lesen von Valves oder Gruppen ergeben `503` statt Durchlass. Ungültige Valves schalten auf den Modus `block`.
+- **Guard fail-closed:** Der Guard hängt nicht am Aktiv-Status der Function. Fehler beim Lesen von Valves oder Gruppen ergeben `503` statt Durchlass. Ungültige Valves schalten das Portal ab (ab 1.0) und den Guard auf `block`.
 - **Freigaben:** Nur Owner können eine Freigabe beantragen. Vor dem Setzen prüft die Function erneut, ob das Objekt noch existiert und der Owner unverändert ist. Grants werden einzeln ergänzt, nie als ganze Liste zurückgeschrieben. Ändert der Owner das Objekt danach, entzieht die Function die Freigabe (Valve `share_drift_action`).
 - **Konnektoren:** Der Katalog gibt keine Zugangsdaten aus, URLs nur an Admins. Freigaben ergänzen ausschließlich Lese-Grants der einen Verbindung, nie öffentlichen Zugriff. Katalogangaben ändern nur Admins.
-- **Tools:** Code wird bis zur Admin-Freigabe nicht ausgeführt, nur geparst (im Thread-Pool mit Zeitlimit). Die Durchsicht ist ein Hinweis, keine Sicherheitsprüfung: Freigeben verlangt eine ausdrückliche Bestätigung. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit, Belegung und laufende Einreichungen geprüft.
+- **Tools:** Code wird nie ausgeführt, nur geparst (im Thread-Pool mit Zeitlimit). Ab 1.0 legt auch die Annahme nichts an, die Umsetzung macht das AI-Team. Die Durchsicht ist ein Hinweis für die Prüfung. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit und laufende Einreichungen geprüft.
 - **Skills:** Nur eigene Skills taugen als Quelle. Erlaubte Endungen per Valve, Binärdateien standardmäßig abgelehnt, Pfade nur relativ ohne `..`, höchstens `skill_max_files` Dateien. Alle Hinweise werden gezählt. Skill-ID und Name werden auf Belegung und laufende Einreichungen geprüft. Veröffentlicht wird der Stand zum Zeitpunkt der Einreichung, nicht der aktuelle Stand des Originals.
 - **Rechte-Bypass mit Absicht:** Anlage und Freigabe laufen über interne Funktionen. Die Sharing-Rechte der antragstellenden Person greifen dabei nicht, über die Zielgruppe entscheiden die Prüfenden.
 - **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML. Die Portalseite sendet eine strikte CSP mit Nonce je Aufruf, `frame-ancestors 'none'` und `nosniff`. `route_prefix` ist auf `/[a-z0-9-]` beschränkt.
@@ -308,7 +311,7 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 - Offene Anträge für „Zu prüfen“ werden je Person nach Zuständigkeit gefiltert (bis 2000 offene Anträge, darüber werden ältere nicht mehr angezeigt).
 - Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool- und Skill-Einreichungen gehen an alle Admins.
 - „Eigene Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
-- Änderungen an geteilten Modellen wirken im Kopie-Modus erst nach einer neuen Freigabe. Veröffentlichte Skills und installierte Tools ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
+- Änderungen an geteilten Modellen wirken im Kopie-Modus erst nach einer neuen Freigabe. Erreicht die Kopie mehrere Fachbereiche, entscheidet die zentrale Freigabe (ab 1.0). Veröffentlichte Skills ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
 - Konnektoren: Zugriff entziehen geht nur nativ in den Admin-Einstellungen. Eine Anfrage nach einem neuen Konnektor ist noch keine Antragsart.
 - Konnektoren: Für Konnektoren mit eigener OAuth-Anmeldung regelt die Freigabe nur, wer den Konnektor sehen darf. Die Anmeldung beim Dienst selbst bleibt persönlich.
 - Admins können veröffentlichte Skills und Tools nativ bearbeiten. Das umgeht die Prüfung bewusst und ist nur über das Rollenkonzept abgesichert.

@@ -9,25 +9,45 @@ from fastapi import HTTPException, Request
 
 from open_webui.models.users import Users
 
-from .core import ADMIN_KINDS, OPEN_STATES, VERIFIED_ROLES, log, _now
+from .core import ADMIN_KINDS, CONFIRM_KINDS, OPEN_STATES, VERIFIED_ROLES, log, _now
 from .db import _get, _transition
 from .settings import _kind_enabled
-from .access import _audience_names, _clean_audience, _decide_ctx, _share_types, _user_audiences
+from .access import _audience_names, _clean_audience, _decide_ctx, _grant_tuples, _share_types, _user_audiences
 from .security import _audit, _sha256_of
 from .analysis.skill import _analyze_skill
 from .analysis.run import _run_analysis
 from .notify import _describe, _inbox
 from .kinds.knowledge import _do_knowledge
-from .kinds.share import _do_share, _snapshot_sha
+from .kinds.share import _do_share, _release_of, _snapshot_sha
 from .kinds.tool import _do_tool
 from .kinds.skill import _do_skill
 from .kinds.connector import _connector_status, _do_connector
 
 
 async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
-    failed = await _transition(req_id, ("approving",), {"status": "failed"})
+    payload = {k: x for k, x in (claimed.get("payload") or {}).items() if k != "interrupted"}
+    failed = await _transition(req_id, ("approving",), {"status": "failed", "payload": payload})
     _audit("failed", failed or claimed, approver, detail=detail)
     raise HTTPException(status_code=status_code, detail=f"{detail} Der Antrag steht auf „Fehler“ und kann erneut freigegeben werden.")
+
+
+async def _cross_departments(rec: dict, final: list, resp: dict, names: dict) -> list[str]:
+    """Zuständige, wenn die Kopie nach dieser Freigabe mehr als einen Fachbereich erreicht, sonst [] (S28).
+
+    Gezählt werden die neue Zielgruppe und alle, die die veröffentlichte Kopie schon nutzen. Gruppen
+    ohne Zuordnung, Teams und einzelne Personen zählen als zentrale Zuständigkeit.
+    """
+    try:
+        pub = await _release_of(rec["target_id"])
+    except LookupError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    reach = {(a["type"], a["id"]) for a in final}
+    if pub is not None:
+        reach |= {(t, i) for t, i, _ in _grant_tuples(getattr(pub, "access_grants", None) or [])}
+    owners = {resp.get(("group", i)) if t == "group" else None for t, i in reach}
+    if len(owners) <= 1:
+        return []
+    return sorted(names.get(("group", o), o) if o else "zentral" for o in owners)
 
 
 HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill,
@@ -69,12 +89,20 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
         raise HTTPException(status_code=409, detail=f"Antragsteller:in ist nicht mehr Mitglied in: {', '.join(lost)}. "
                                                      "Zielgruppe abwählen oder Antrag ablehnen.")
 
+    payload = rec.get("payload") or {}
     if kind in ("knowledge", "share") and not (approver.role == "admin" and v["admins_can_approve"]):
         # Zuständigkeit je Zielgruppe (S15, ab 0.8): zugeordnete Gruppen entscheidet der Fachbereich,
         # alle anderen die zentralen Approver.
         ctx = await _decide_ctx(approver, v)
         foreign = []
-        for a in final:
+        cross = await _cross_departments(rec, final, ctx["resp"], names) if kind == "share" and payload.get("mode") == "copy" else []
+        if cross:
+            # Die veröffentlichte Kopie erreicht mehrere Fachbereiche (S28): Eine neue Version änderte das
+            # Modell auch für die anderen. Das entscheidet die zentrale Freigabe, nicht ein Fachbereich.
+            if not ctx["central"]:
+                raise HTTPException(status_code=403, detail=f"Das Modell erreicht mehrere Fachbereiche ({', '.join(cross)}). "
+                                                             "Diese Freigabe entscheidet die zentrale Freigabe.")
+        for a in final if not cross else []:
             owners = ctx["resp"].get(("group", a["id"])) if a["type"] == "group" else None
             if not (owners in ctx["member"] if owners else ctx["central"]):
                 foreign.append(names.get((a["type"], a["id"]), a["id"]))
@@ -84,7 +112,6 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
         if not final and not ctx["central"]:
             raise HTTPException(status_code=403, detail="Anträge ohne Zielgruppe entscheidet die zentrale Freigabe.")
 
-    payload = rec.get("payload") or {}
     if kind == "share" and not final:
         raise HTTPException(status_code=400, detail="Mindestens eine Zielgruppe nötig.")
     if kind == "share" and payload.get("mode") == "copy":
@@ -113,7 +140,7 @@ async def _approve(request: Request, approver, rec: dict, comment: str, audience
     req_id = rec["id"]
     if rec["user_id"] == approver.id and not v["allow_self_approval"]:
         raise HTTPException(status_code=403, detail="Vier-Augen-Prinzip: eigener Antrag kann nicht freigegeben werden.")
-    if rec["kind"] in ADMIN_KINDS and not confirm:
+    if rec["kind"] in CONFIRM_KINDS and not confirm:
         raise HTTPException(status_code=400, detail="Bitte bestätigen, dass Inhalt und alle Hinweise geprüft wurden.")
     final_audience = await _precheck(approver, rec, audience, v)
 

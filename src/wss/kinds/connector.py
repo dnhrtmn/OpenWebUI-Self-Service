@@ -1,8 +1,6 @@
 """Zugriff auf einen Konnektor: ergänzt die access_grants der Verbindung in
 tool_server.connections."""
 
-import hashlib
-import json
 from typing import Optional
 
 from fastapi import Request
@@ -12,12 +10,8 @@ from open_webui.events import EVENTS, publish_event
 from ..core import SOURCE, log
 from ..access import _grants
 from ..security import _audit
-from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _persistent_connections
+from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections
 from ..notify import _describe
-
-
-def _list_sha(conns: list) -> str:
-    return hashlib.sha256(json.dumps(conns, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
 def _connector_wanted(rec: dict, audience: list) -> list[dict]:
@@ -47,29 +41,24 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
 
     if not Config.persistent_enabled_for("tool_server.connections"):
         raise PermissionError("Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False).")
-    # Unmittelbar vor dem Schreiben neu lesen und nur die Freigaben dieser einen Verbindung ändern.
-    # Open WebUI speichert die Liste als Ganzes; parallele Admin-Änderungen im selben Moment könnten sonst verloren gehen.
-    conns = await _connections()
-    idx = next((i for i, c in enumerate(conns) if _conn_key(c, i)[0] == rec["target_id"]), None)
-    if idx is None:
-        raise LookupError("Konnektor existiert nicht mehr.")
     personal = bool((rec.get("payload") or {}).get("personal"))
-    before_sha = _list_sha(conns)
-    conn = dict(conns[idx])
-    config = _conn_config(conn)
-    grants_before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
-    have = {(g.get("principal_type"), g.get("principal_id"), g.get("permission")) for g in grants_before}
     wanted = _connector_wanted(rec, audience)
     if not wanted:
         raise LookupError("Keine gültige Zielgruppe (Konnektoren unterstützen nur Personen und Gruppen).")
-    added = [g for g in wanted if (g["principal_type"], g["principal_id"], "read") not in have]
-    config["access_grants"] = grants_before + added
-    conn["config"] = config
-    conns[idx] = conn
-    # Rollback-Information vor dem Schreiben (K3): alte Grants und Hash der ganzen Liste.
-    _audit("connector_write", rec, approver, grants_before=grants_before, grants_added=added,
-           list_sha256_before=before_sha, list_sha256_after=_list_sha(conns))
-    await Config.upsert({"tool_server.connections": conns})
+
+    def add(config: dict) -> tuple[list, list]:
+        before = [g for g in (config.get("access_grants") or []) if isinstance(g, dict)]
+        have = {(g.get("principal_type"), g.get("principal_id"), g.get("permission")) for g in before}
+        added = [g for g in wanted if (g["principal_type"], g["principal_id"], "read") not in have]
+        config["access_grants"] = before + added
+        return before, added
+
+    def audit(result, sha_before, sha_after) -> None:  # Rollback-Information vor dem Schreiben (K3)
+        _audit("connector_write", rec, approver, grants_before=result[0], grants_added=result[1],
+               list_sha256_before=sha_before, list_sha256_after=sha_after)
+
+    # Nur die Freigaben dieser einen Verbindung ändern, gesperrt gegen parallele Schreiber.
+    await _edit_connection(rec["target_id"], add, audit)
     # Zugriff wird bei jedem Aufruf live aus der Config geprüft -> wirkt sofort auf allen Replicas.
     event = getattr(EVENTS, "CONFIG_TOOL_SERVERS_UPDATED", None)
     if event is not None:

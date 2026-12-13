@@ -3,6 +3,7 @@
 share_mode copy (Standard ab 0.8): versionierte, geprüfte Kopie mit der ID <Original-ID>-freigabe,
 das Original bleibt privat. share_mode grant: das Original selbst freigeben (Verhalten bis 0.7)."""
 
+import difflib
 import hashlib
 import json
 from typing import Optional
@@ -13,6 +14,7 @@ from open_webui.events import EVENTS, publish_event
 
 from ..core import RELEASE_SUFFIX, SOURCE, TARGET_LABEL, log, _now
 from ..db import T, _list, _set_values
+from ..settings import _settings
 from ..access import _grant_each, _grant_tuples, _grants
 from ..items import _get_item
 from ..notify import _describe
@@ -39,7 +41,13 @@ def _release_meta(model) -> dict:
 
 
 async def _release_of(model_id: str):
-    """Veröffentlichte Kopie zu einem Original, None wenn es keine gibt. LookupError, wenn die ID fremd belegt ist."""
+    """Veröffentlichte Kopie zu einem Original, None wenn es keine gibt.
+
+    LookupError, wenn die ID fremd belegt ist oder die Kopie nicht dem Veröffentlichungskonto gehört
+    (S29). Zulässige Owner: publisher_user_id oder wer eine Freigabe dieser Kopie entschieden hat
+    (Rückfall ohne Service-Konto). Wer das Modell <ID>-freigabe vorab selbst anlegt, behielte sonst
+    Schreibrechte an der geprüften Fassung.
+    """
     from open_webui.models.models import Models
 
     pub = await Models.get_model_by_id(_release_id(model_id))
@@ -47,6 +55,15 @@ async def _release_of(model_id: str):
         return None
     if _release_meta(pub).get("source_model_id") != model_id:
         raise LookupError(f"Die ID {_release_id(model_id)} ist von einem anderen Modell belegt.")
+    owner = getattr(pub, "user_id", None)
+    v, _ = await _settings()
+    if owner and owner == v.get("publisher_user_id"):
+        return pub
+    deciders = {r.get("decided_by") for r in await _list(
+        T.c.kind == "share", T.c.target_id == model_id, T.c.status.in_(("approving", "approved", "failed", "revoked")),
+        limit=1000) if (r.get("payload") or {}).get("published_id") == pub.id}
+    if owner not in deciders - {None}:
+        raise LookupError(f"Die Kopie {pub.id} gehört nicht dem Veröffentlichungskonto. Bitte das Admin-Team prüfen lassen.")
     return pub
 
 
@@ -64,12 +81,20 @@ def _changes(before: Optional[dict], after: dict) -> list[dict]:
         return out
 
     def show(val) -> str:
-        txt = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)
-        return txt if len(txt) <= 4000 else txt[:4000] + " …"
+        return val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, sort_keys=True, indent=1, default=str)
+
+    def entry(k: str) -> dict:
+        old, new = None if k not in b else show(b[k]), None if k not in a else show(a[k])
+        out = {"field": k, "before": old, "after": new}
+        # Lange oder mehrzeilige Werte vollständig als Zeilen-Diff (S17): nichts wird abgeschnitten,
+        # auch Änderungen weit hinten im Systemprompt sind sichtbar.
+        if old is not None and new is not None and (len(old) > 300 or len(new) > 300 or "\n" in old or "\n" in new):
+            out["diff"] = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), "bisher", "neu",
+                                                         n=2, lineterm=""))
+        return out
 
     b, a = flat(before), flat(after)
-    return [{"field": k, "before": None if k not in b else show(b[k]), "after": None if k not in a else show(a[k])}
-            for k in sorted(set(b) | set(a)) if b.get(k) != a.get(k)]
+    return [entry(k) for k in sorted(set(b) | set(a)) if b.get(k) != a.get(k)]
 
 
 async def _publish_copy(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:

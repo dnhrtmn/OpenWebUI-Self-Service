@@ -2,9 +2,10 @@
 Zurückziehen."""
 
 from fastapi import Depends, HTTPException, Request
+from sqlalchemy import or_
 
-from ..core import LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
-from ..db import T, _count, _get, _list, _transition
+from ..core import ADMIN_KINDS, LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
+from ..db import T, _count, _get, _list_light, _transition
 from ..settings import _kind_enabled, _settings
 from ..access import (
     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types, _user_audiences,
@@ -30,20 +31,22 @@ def _routes_requests(router, prefix: str) -> None:
         v, _ = await _settings()
         page, per_page = max(1, page), min(max(1, per_page), 100)
         if scope == "pending":
-            # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche): offene Anträge sind
-            # wenige Hundert, daher in Python gefiltert und seitenweise ausgegeben.
+            # Erst die Rolle, dann die Datenbank (S34): Wer nichts entscheidet, löst keine Abfrage aus.
             ctx = await _decide_ctx(user, v)
-            candidates = await _list(T.c.status.in_(OPEN_STATES), limit=2000)
-            mine_ok = [r for r in candidates if _can_decide_ctx(ctx, r, v)]
-            if not mine_ok and not (ctx["central"] or ctx["admin"]) and not any(
-                    gid in ctx["member"] for gid in ctx["resp"].values()):
+            if not (ctx["central"] or ctx["admin"] or any(gid in ctx["member"] for gid in ctx["resp"].values())):
                 raise HTTPException(status_code=403)
+            # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche) in Python; offene Anträge
+            # sind wenige Hundert und werden ohne Code, Dateien und Snapshots geladen.
+            where = [T.c.status.in_(OPEN_STATES)]
+            if not ctx["admin"]:
+                where.append(or_(T.c.kind.is_(None), T.c.kind.notin_(ADMIN_KINDS)))
+            mine_ok = [r for r in await _list_light(*where, limit=2000) if _can_decide_ctx(ctx, r, v)]
             total = len(mine_ok)
             rows = mine_ok[(page - 1) * per_page: page * per_page]
         else:
             where = (T.c.user_id == user.id,)
             total = await _count(*where)
-            rows = await _list(*where, limit=per_page, offset=(page - 1) * per_page)
+            rows = await _list_light(*where, limit=per_page, offset=(page - 1) * per_page)
         names = await _audience_names()
         users = await _users_map({r["user_id"] for r in rows} | {r["decided_by"] for r in rows if r["decided_by"]})
         return {"items": [_public(r, names, users, with_content=False) for r in rows],
@@ -177,9 +180,7 @@ def _routes_requests(router, prefix: str) -> None:
                             "Für diese Skill-ID läuft bereits eine Einreichung.")],
                 **common)
 
-        else:  # tool
-            from open_webui.models.tools import Tools
-
+        else:  # tool: nur Einreichung, die ID ist ein Vorschlag (auch für ein vorhandenes Tool)
             tool_id = _check_tool_id(body.tool_id)
             content = body.content or ""
             if len(content.encode()) > int(v["tool_max_kb"]) * 1024:
@@ -187,8 +188,6 @@ def _routes_requests(router, prefix: str) -> None:
             analysis = await _run_analysis(_analyze_tool, content)
             if not analysis["ok"]:
                 raise HTTPException(status_code=400, detail=f"Code nicht einreichbar: {analysis['error']}")
-            if await Tools.get_tool_by_id(tool_id) is not None:
-                raise HTTPException(status_code=409, detail="Diese Tool-ID ist bereits vergeben.")
             rec = await _create_request(
                 user, kind="tool", name=body.name or tool_id, target_type="tool", target_id=tool_id,
                 payload={"content": content, "analysis": analysis},

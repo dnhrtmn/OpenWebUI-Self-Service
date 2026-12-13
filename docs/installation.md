@@ -6,7 +6,7 @@
 - `ENABLE_FUNCTIONS` aktiv (Standard)
 - Inbox aktiv: `ENABLE_NOTIFICATIONS=True` (Standard), sonst gibt es keine Benachrichtigungen
 - PostgreSQL oder SQLite als Open-WebUI-Datenbank. Die Function legt ihre Tabelle selbst an und ergänzt bei Updates fehlende Spalten. Der DB-User braucht dafür `CREATE`- und `ALTER`-Rechte im Schema.
-- Für Tool-Einreichungen im air-gapped Betrieb: `ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=False` und benötigte Pakete im Image bereitstellen. Sonst versucht Open WebUI bei der Freigabe, `requirements` aus dem Frontmatter per pip zu installieren.
+- Im air-gapped Betrieb: `ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=False`. Die Function selbst installiert ab 1.0 keine Tools mehr, die Einstellung schützt aber alle anderen Wege, über die Tools in Open WebUI landen.
 
 ## Rechtekonzept
 
@@ -174,7 +174,7 @@ Danach den Healthcheck einrichten (Quadlet und Load Balancer), siehe [sicherheit
 | 9 | Als Nutzer:in im Portal Tool-Code einfügen, „Code prüfen“ | Funktionen, Imports und Hinweise werden angezeigt |
 | 10 | Einreichen | Alle Admins erhalten eine Inbox-Nachricht |
 | 11 | Als Approver ohne Admin-Rolle „Zu prüfen“ öffnen | Tool-Einreichung erscheint nicht |
-| 12 | Als Admin Code ansehen und freigeben | Tool ist installiert, Owner ist die Admin-Person, Antragsteller:in kann es im Chat nutzen |
+| 12 | Als Admin Code ansehen und annehmen | Status „angenommen“, unter Workspace → Tools gibt es kein neues Tool (ab 1.0), Antragsteller:in erhält eine Inbox-Nachricht |
 | 13 | Log prüfen | `AUDIT`-Zeilen mit `kind` für `submitted` und `approved` |
 
 **Skill**

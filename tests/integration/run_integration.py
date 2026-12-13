@@ -146,6 +146,7 @@ check("Aufbau: Function eingespielt", r.status_code == 200, r.text)
 if not get(A, f"/api/v1/functions/id/{fid}", adm).json().get("is_active"):
     post(A, f"/api/v1/functions/id/{fid}/toggle", adm)
 V08 = tuple(int(x) for x in VERSION.split(".")[:2]) >= (0, 8)
+V10 = tuple(int(x) for x in VERSION.split(".")[:2]) >= (1, 0)
 g_dept = group("Fachbereich Vertrieb", ["emil"])
 VALVES = {"approver_group_ids": g_approve, "maintainer_group_id": g_pflege, "author_group_ids": g_authors,
           "guard_mode": "capture", "enable_tool": True, "enable_skill": True, "rate_limit_per_minute": 0,
@@ -252,15 +253,22 @@ pend = get(B, f"{P}/api/requests?scope=pending&per_page=100", adm).json()["items
 treq = next(p for p in pend if p["kind"] == "tool" and p["target_id"] == tool_id)
 detail = get(B, f"{P}/api/requests/{treq['id']}", adm).json()
 check("Tool: Detail mit Code und SHA-256", detail.get("content") == TOOL and detail["sha256"] == hashlib.sha256(TOOL.encode()).hexdigest())
-r = post(B, f"{P}/api/requests/{treq['id']}/approve", adm, json={})
-check("Tool: ohne Bestätigung abgelehnt", r.status_code == 400, r.text)
-r = post(B, f"{P}/api/requests/{treq['id']}/approve", adm, json={"confirm": True})
-check("Tool: Freigabe mit echtem create_new_tools", r.status_code == 200, r.text)
-r = get(A, f"/api/v1/tools/id/{tool_id}", adm)
-check("Tool: installiert, Owner = freigebende Admin-Person", r.status_code == 200 and r.json()["user_id"] == admin_id, r.text)
-winner = "anna" if treq["requester"]["email"] == people["anna"]["email"] else "dora"
-r = get(A, f"/api/v1/tools/id/{tool_id}", tok[winner])
-check("Tool: Antragsteller:in hat Lesezugriff", r.status_code == 200, r.text)
+check("Tool: Prüfliste aus PostgreSQL ohne Code, mit Hash und Analyse (S34)", "content" not in treq
+      and treq.get("sha256") == hashlib.sha256(TOOL.encode()).hexdigest() and treq.get("analysis", {}).get("ok"), treq)
+if V10:  # ab 1.0 nur Einreichung: Annehmen legt nichts an und lädt keinen Code
+    r = post(B, f"{P}/api/requests/{treq['id']}/approve", adm, json={})
+    check("Tool: Annahme ohne Bestätigung", r.status_code == 200, r.text)
+    check("Tool: nichts installiert, kein Code geladen", get(A, f"/api/v1/tools/id/{tool_id}", adm).status_code != 200)
+else:
+    r = post(B, f"{P}/api/requests/{treq['id']}/approve", adm, json={})
+    check("Tool: ohne Bestätigung abgelehnt", r.status_code == 400, r.text)
+    r = post(B, f"{P}/api/requests/{treq['id']}/approve", adm, json={"confirm": True})
+    check("Tool: Freigabe mit echtem create_new_tools", r.status_code == 200, r.text)
+    r = get(A, f"/api/v1/tools/id/{tool_id}", adm)
+    check("Tool: installiert, Owner = freigebende Admin-Person", r.status_code == 200 and r.json()["user_id"] == admin_id, r.text)
+    winner = "anna" if treq["requester"]["email"] == people["anna"]["email"] else "dora"
+    r = get(A, f"/api/v1/tools/id/{tool_id}", tok[winner])
+    check("Tool: Antragsteller:in hat Lesezugriff", r.status_code == 200, r.text)
 
 SKILL = f"---\nname: it-skill-{RUN}\ndescription: Integrationstest\n---\n# Skill\nSchreibe kurz.\n"
 r = post(A, f"{P}/api/requests", tok["emil"], json={"kind": "skill", "skill_id": f"it-skill-{RUN}", "justification": "Test",
@@ -400,6 +408,64 @@ if V08:
         d = get(A, f"{P}/api/requests/{treq['id']}", adm).json()
         check("Retention (echte DB): Code gelöscht, Hash bleibt", d.get("purged_at") and not d.get("content") and d.get("sha256"), d)
         set_valves(retention_days=0)
+
+# ---------------------------------------------------------------------------
+# Stabilisierung (ab 1.0): parallele Konnektor-Schreibzugriffe, Entzug, Owner der Kopie
+# ---------------------------------------------------------------------------
+if V10:
+    def conn_grants():
+        return next(x for x in get(A, "/api/v1/configs/tool_servers", adm).json()["TOOL_SERVER_CONNECTIONS"]
+                    if (x.get("info") or {}).get("id") == cid)["config"]["access_grants"]
+
+    who = ["anna", "bernd", "dora", "emil"]  # Admins haben ohnehin Zugriff, können nichts beantragen
+    reqs = {}
+    for w in who:
+        r = post(A, f"{P}/api/requests", tok[w], json={"kind": "connector", "connector_key": f"mcp:{cid}", "justification": "parallel"})
+        reqs[w] = r.json().get("id")
+    check("Parallel: vier Konnektor-Anträge", all(reqs.values()), reqs)
+
+    def approve(i_w):
+        i, w = i_w
+        return post(A if i % 2 == 0 else B, f"{P}/api/requests/{reqs[w]}/approve", adm, json={}).status_code
+
+    with cf.ThreadPoolExecutor(4) as ex:
+        codes = list(ex.map(approve, enumerate(who)))
+    have = {g["principal_id"] for g in conn_grants() if g.get("principal_type") == "user"}
+    check("Parallel: vier Freigaben gleichzeitig auf A und B, kein Grant geht verloren",
+          codes == [200] * 4 and {people[w]["id"] for w in who} <= have, (codes, len(have)))
+
+    def revoke(i_w):
+        i, w = i_w
+        return post(A if i % 2 == 0 else B, f"{P}/api/recert/{reqs[w]}/revoke", tok["emil"], json={"comment": "parallel"}).status_code
+
+    with cf.ThreadPoolExecutor(2) as ex:
+        codes = list(ex.map(revoke, enumerate(["anna", "bernd"])))
+    have = {g["principal_id"] for g in conn_grants() if g.get("principal_type") == "user"}
+    check("Parallel: zwei Entzüge gleichzeitig, genau diese Grants entfernt",
+          codes == [200, 200] and have == {people["dora"]["id"], people["emil"]["id"]}, (codes, have))
+    if args.db_url:
+        import psycopg
+
+        with psycopg.connect(args.db_url, autocommit=True) as db:
+            db.execute("UPDATE kb_selfservice_request SET status='revoking', "
+                       "payload = jsonb_set(payload::jsonb, '{recert}', %s::jsonb)::json WHERE id=%s",
+                       (json.dumps({"at": 1, "by": people["emil"]["id"], "comment": "Abbruch"}), reqs["dora"]))
+        code, h = health(B)
+        check("Entzug (echte DB): hängender Entzug im Health", "revocation_stuck" in h.get("warnings", []), h)
+        r = post(B, f"{P}/api/admin/maintenance", adm).json()
+        have = {g["principal_id"] for g in conn_grants() if g.get("principal_type") == "user"}
+        check("Entzug (echte DB): Wartung setzt fort", r.get("revocations_resumed") == 1
+              and get(A, f"{P}/api/requests/{reqs['dora']}", tok["dora"]).json()["status"] == "revoked"
+              and have == {people["emil"]["id"]}, (r, have))
+    squat = f"it-squat-{RUN}"
+    post(A, "/api/v1/models/create", tok["anna"], json={**model_form, "id": squat, "name": f"Squat {RUN}"})
+    r = post(A, "/api/v1/models/create", tok["anna"], json={**model_form, "id": f"{squat}-freigabe", "name": f"Squat Kopie {RUN}",
+                                                         "meta": {"description": "x", "self_service": {"source_model_id": squat}}})
+    check("Owner der Kopie: Autorin legt <ID>-freigabe vorab selbst an", r.status_code == 200, r.text)
+    r = post(B, f"{P}/api/requests", tok["anna"], json={"kind": "share", "target_type": "model", "target_id": squat,
+                                                      "justification": "x", "audience": [{"type": "group", "id": g_sales}]})
+    check("Owner der Kopie (S29): vorab angelegte Kopie wird nicht übernommen", r.status_code == 409
+          and "Veröffentlichungskonto" in r.text, r.text)
 
 # ---------------------------------------------------------------------------
 # Rechte-Policy, Rate-Limit über Redis, Deaktivierung

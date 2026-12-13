@@ -1,7 +1,7 @@
 (function(){
 const P=__PREFIX_JSON__;
 const token=localStorage.getItem('token');
-const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\u00fcckgezogen',revoked:'entzogen'};
+const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
 const HEALTH={valves_invalid:'Valves ung\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\u00fcr Wissensdatenbanken nicht gefunden, Guard m\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
 const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff'};
@@ -20,7 +20,7 @@ function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.te
 function fmt(ts){return ts?new Date(ts*1000).toLocaleString('de-DE'):'';}
 function msg(text,err){const m=document.getElementById('msg');m.textContent=text||'';m.className=err?'err':'ok';}
 function audText(list){return (list||[]).map(function(a){return a.name+(a.type==='team'?' (Team)':'');}).join(', ');}
-function statusNode(it){return el('span',STATUS[it.status]||it.status,'st-'+it.status);}
+function statusNode(it){return el('span',it.kind==='tool'&&it.status==='approved'?'angenommen':(STATUS[it.status]||it.status),'st-'+it.status);}
 function kindText(it){return it.kind==='share'?('Freigabe '+(TARGET[it.target_type]||'')):KIND[it.kind]||it.kind;}
 
 function tabs(){
@@ -108,7 +108,8 @@ async function loadMine(page){
     ['',function(it){
       if(it.status==='approved'&&it.kind==='knowledge'&&it.knowledge_id){const a=el('a','\u00f6ffnen');a.href='/workspace/knowledge/'+encodeURIComponent(it.knowledge_id);return a;}
       if(it.status==='approved'&&it.kind==='share'&&it.published_id)return el('span','ver\u00f6ffentlicht als Version '+(it.version||1),'muted');
-      if(it.status==='approved'&&(it.kind==='tool'||it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\u00fcgbar','muted');
+      if(it.status==='approved'&&it.kind==='tool')return el('span','Umsetzung durch das AI-Team','muted');
+      if(it.status==='approved'&&(it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\u00fcgbar','muted');
       if(it.status==='pending'||it.status==='failed'){const b=el('button','zur\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine(1);}catch(e){msg(e.message,true);}};return b;}
       return '';}]
   ]);
@@ -124,7 +125,7 @@ async function loadPending(page){
   d.items.forEach(function(it){
     const c=el('div',null,'card');
     const head=el('div');head.appendChild(el('span',kindText(it),'badge'));head.appendChild(el('strong',it.name));
-    if(it.status==='failed')head.appendChild(el('span',' \u2013 letzter Versuch fehlgeschlagen','err'));c.appendChild(head);
+    if(it.status==='failed')head.appendChild(el('span',it.interrupted?' \u2013 Freigabe unterbrochen: Ist-Zustand pr\u00fcfen, dann erneut freigeben oder ablehnen':' \u2013 letzter Versuch fehlgeschlagen','err'));c.appendChild(head);
     c.appendChild(el('div','von '+(it.requester?it.requester.name+' <'+it.requester.email+'>':'?')+' am '+fmt(it.created_at),'muted small'));
     if(it.kind==='share')c.appendChild(el('div',(TARGET[it.target_type]||'')+'-ID: '+it.target_id,'small'));
     if(it.kind==='tool')c.appendChild(el('div','Tool-ID: '+it.target_id,'small'));
@@ -142,24 +143,24 @@ async function loadPending(page){
       c.appendChild(rb);c.appendChild(rh);
       c.appendChild(el('div','Freigeben ver\u00f6ffentlicht diesen Stand als eigenes Modell. Sp\u00e4tere \u00c4nderungen am Original wirken erst nach einem neuen Antrag.','warn small'));}
     const needsConfirm=me.confirm_kinds.indexOf(it.kind)>=0;
-    if(needsConfirm){c.appendChild(analysisNode(it.analysis));
+    if(it.kind==='tool'||it.kind==='skill'){c.appendChild(analysisNode(it.analysis));
       if(it.sha256){const h=el('div',null,'small muted');h.appendChild(document.createTextNode('SHA-256: '));h.appendChild(el('span',it.sha256,'hash'));c.appendChild(h);}
       const lb=el('button',it.kind==='tool'?'Code laden':'Dateien laden','sec');const holder=el('div');
       lb.onclick=async function(){lb.disabled=true;try{const full=await api('/requests/'+encodeURIComponent(it.id));holder.textContent='';
         holder.appendChild(it.kind==='tool'?codeNode(full.content):filesNode(full.files));lb.remove();}catch(e){msg(e.message,true);lb.disabled=false;}};
       c.appendChild(lb);c.appendChild(holder);
-      c.appendChild(el('div',it.kind==='tool'?'Freigeben installiert das Tool: Der Code wird dabei auf dem Server geladen und ausgef\u00fchrt.':'Freigeben ver\u00f6ffentlicht diese Fassung f\u00fcr die Zielgruppen. Der Skill wird dort automatisch angeboten.','warn small'));}
+      c.appendChild(el('div',it.kind==='tool'?'Annehmen legt nichts an und f\u00fchrt keinen Code aus. Das AI-Team \u00fcbernimmt die Einreichung und setzt sie selbst um, z. B. als MCP-Server.':'Freigeben ver\u00f6ffentlicht diese Fassung f\u00fcr die Zielgruppen. Der Skill wird dort automatisch angeboten.',it.kind==='tool'?'muted small':'warn small'));}
     const cm=el('textarea');cm.placeholder='Kommentar (optional)';cm.style.minHeight='40px';c.appendChild(cm);
     let confirmBox=null;
     if(needsConfirm){const l=el('label');l.style.fontWeight='400';confirmBox=el('input');confirmBox.type='checkbox';l.appendChild(confirmBox);
-      l.appendChild(document.createTextNode(' Ich habe '+(it.kind==='tool'?'den Code':'alle Dateien')+' und alle Hinweise gepr\u00fcft.'));c.appendChild(l);}
-    const ok=el('button','freigeben'),no=el('button','ablehnen','danger');no.style.marginLeft='6px';
+      l.appendChild(document.createTextNode(' Ich habe alle Dateien und alle Hinweise gepr\u00fcft.'));c.appendChild(l);}
+    const ok=el('button',it.kind==='tool'?'annehmen':'freigeben'),no=el('button','ablehnen','danger');no.style.marginLeft='6px';
     const act=function(path){return async function(){
       const body={comment:cm.value};
       if(path==='approve'){if(confirmBox&&!confirmBox.checked){msg('Bitte die Pr\u00fcfung best\u00e4tigen.',true);return;}
         body.confirm=!!(confirmBox&&confirmBox.checked);const sel=aud?aud.selected():null;if(sel)body.audience=sel;}
       ok.disabled=no.disabled=true;
-      try{await api('/requests/'+it.id+'/'+path,{method:'POST',body:JSON.stringify(body)});msg(path==='approve'?'Freigegeben.':'Abgelehnt.');loadPending(1);}
+      try{await api('/requests/'+it.id+'/'+path,{method:'POST',body:JSON.stringify(body)});msg(path==='approve'?(it.kind==='tool'?'Angenommen.':'Freigegeben.'):'Abgelehnt.');loadPending(1);}
       catch(e){msg(e.message,true);ok.disabled=no.disabled=false;}};};
     ok.onclick=act('approve');no.onclick=act('reject');
     const p=el('p');p.appendChild(ok);p.appendChild(no);c.appendChild(p);box.appendChild(c);
@@ -172,8 +173,14 @@ function releaseNode(full){
   if(!r){w.appendChild(el('div','Keine Angaben zur Ver\u00f6ffentlichung.','muted'));return w;}
   w.appendChild(el('div',r.exists?('Ver\u00f6ffentlicht als '+r.published_id+', Version '+r.version+' \u2192 neu: Version '+(r.version+1)+'. Bisher freigegeben f\u00fcr: '+(audText(r.audience_now)||'niemanden')):('Erste Ver\u00f6ffentlichung als '+r.published_id),'muted'));
   if(!r.changes.length){w.appendChild(el('div','Keine inhaltlichen \u00c4nderungen.','ok'));return w;}
-  const t=el('div');render(t,r.changes,[['Feld',function(x){return x.field;}],['Bisher',function(x){return x.before==null?'\u2013':el('pre',x.before,'code');}],['Neu',function(x){return x.after==null?'(entfernt)':el('pre',x.after,'code');}]]);
-  w.appendChild(t);return w;
+  const plain=r.changes.filter(function(x){return !x.diff;});
+  if(plain.length){const t=el('div');render(t,plain,[['Feld',function(x){return x.field;}],['Bisher',function(x){return x.before==null?'\u2013':el('pre',x.before,'code');}],['Neu',function(x){return x.after==null?'(entfernt)':el('pre',x.after,'code');}]]);w.appendChild(t);}
+  r.changes.filter(function(x){return x.diff;}).forEach(function(x){
+    w.appendChild(el('div',x.field+' (vollst\u00e4ndig, Zeilen mit - entfallen, mit + neu)','small'));
+    const pre=el('pre',null,'code diff');x.diff.split('\n').forEach(function(line){
+      pre.appendChild(el('span',line+'\n',line[0]==='+'&&line.slice(0,3)!=='+++'?'add':line[0]==='-'&&line.slice(0,3)!=='---'?'del':null));});
+    w.appendChild(pre);});
+  return w;
 }
 async function loadResp(){
   const box=document.getElementById('rs-box');
