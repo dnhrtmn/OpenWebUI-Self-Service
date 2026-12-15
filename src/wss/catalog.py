@@ -4,6 +4,8 @@ Ein Eintrag verweist auf ein geprüftes Objekt, das es in Open WebUI schon gibt 
 object_id). Hinzufügen vergibt Lesezugriff über einen Antrag der Art access, bei Konnektoren der
 Art connector. Kopiert oder installiert wird nichts."""
 
+import hashlib
+import json
 import uuid
 from typing import Optional
 
@@ -13,11 +15,12 @@ from sqlalchemy.exc import IntegrityError
 
 from open_webui.internal.db import get_async_db_context
 
-from .core import ITEM_LABEL, LIMIT_STATES, _csv, log, _now
-from .db import T, T_CAT, _list_light
-from .access import _admin_user_ids, _member_ids, _responsibilities
+from .core import ITEM_LABEL, LIMIT_STATES, _STATE, _csv, log, _now
+from .db import T, T_CAT, _list, _list_light
+from .access import _admin_user_ids, _approver_user_ids, _group_member_ids, _member_ids, _responsibilities
 from .connectors import _catalog, _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _model_tool_ids
-from .fingerprint import _dump
+from .notify import _inbox
+from .fingerprint import _dump, _item_hash
 
 # ---- Rechte ----
 
@@ -36,12 +39,30 @@ def _can_maintain(pctx: dict, entry: dict) -> bool:
     return pctx["admin"] or (entry.get("provider_group_id") or None) in pctx["groups"]
 
 
+def _provider_of(entry: Optional[dict], v: dict) -> Optional[str]:
+    """Zuständige Anbietergruppe: die aktuelle des Eintrags, und nur, solange sie in
+    catalog_provider_group_ids steht (S02, S05). Sonst None = zentrale Freigabe."""
+    pg = (entry or {}).get("provider_group_id")
+    return pg if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))) else None
+
+
 def _visible(entry: dict, member: set) -> bool:
-    """Für Nutzer:innen sichtbar: veröffentlicht und für alle oder eine eigene Gruppe freigegeben."""
-    if entry["status"] != "published":
+    """Für Nutzer:innen sichtbar: veröffentlicht, nicht zur erneuten Prüfung markiert und für alle
+    oder eine eigene Gruppe freigegeben."""
+    if entry["status"] != "published" or entry.get("review_reason"):
         return False
     vis = entry.get("visibility") or []
     return "*" in vis or bool(member & set(vis))
+
+
+def _outside_visibility(entry: dict, audience) -> list[dict]:
+    """Zielgruppen, die den Eintrag nicht sehen dürfen (S01). Die Sichtbarkeit ist eine Grenze:
+    bei „alle“ jede Gruppe und jedes Team, sonst nur Gruppen aus der Sichtbarkeit, keine Teams."""
+    vis = entry.get("visibility") or []
+    aud = [a.model_dump() if hasattr(a, "model_dump") else dict(a) for a in audience or []]
+    if "*" in vis:
+        return []
+    return [a for a in aud if a.get("type") != "group" or a.get("id") not in vis]
 
 
 # ---- Einträge ----
@@ -225,6 +246,119 @@ async def _candidates(user, item_type: str, v: dict) -> list[dict]:
     return sorted(out, key=lambda x: x["name"].lower())[:500]
 
 
+# ---- Geprüfter Stand (S03) ----
+
+def _fingerprint(item_type: str, obj) -> Optional[str]:
+    """Fingerabdruck des geprüften Inhalts. Wissensdatenbanken (Dateien ändern sich gewollt) und
+    Konnektoren (Prüfung über Katalogangaben) haben keinen."""
+    if obj is None or item_type in ("knowledge", "connector"):
+        return None
+    if item_type in ("model", "skill"):
+        return _item_hash(item_type, obj)
+    data = {"content": getattr(obj, "content", None)}
+    if item_type == "prompt":
+        data["data"] = _dump(getattr(obj, "data", None))
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def _baseline(item_type: str, obj, user_id: str) -> dict:
+    return {"owner": getattr(obj, "user_id", None) if item_type != "connector" else None,
+            "sha256": _fingerprint(item_type, obj), "at": _now(), "by": user_id}
+
+
+async def _trust_issue(e: dict, obj, v: dict, admins: Optional[set] = None, metas: Optional[dict] = None) -> Optional[str]:
+    """Ist das Objekt noch im geprüften Stand? None = ja, sonst der Grund. Gilt beim Veröffentlichen,
+    Hinzufügen, Freigeben und stündlich in der Wartung."""
+    item_type = e["item_type"]
+    if obj is None:
+        return "Das Objekt existiert nicht mehr."
+    if item_type == "connector":
+        if not _conn_config(obj).get("enable"):
+            return "Der Konnektor ist deaktiviert."
+        meta = (metas if metas is not None else await _conn_metas()).get(e["object_id"], {})
+        if meta.get("requestable") is False or meta.get("hidden"):
+            return "Für den Konnektor nimmt das Admin-Team keine Anträge mehr an."
+        return None
+    base = e.get("baseline") or {}
+    owner = getattr(obj, "user_id", None)
+    admins = admins if admins is not None else await _admin_user_ids()
+    trusted = admins | ({v["publisher_user_id"]} if v.get("publisher_user_id") else set())
+    if item_type in ("model", "skill", "tool") and owner not in trusted:
+        return "Das Objekt gehört nicht mehr Admins oder dem Veröffentlichungskonto."
+    if item_type in ("prompt", "knowledge") and base.get("owner") and owner != base["owner"] and owner not in trusted:
+        return "Der Owner des Objekts hat gewechselt."
+    if base.get("sha256") and _fingerprint(item_type, obj) != base["sha256"]:
+        return "Das Objekt wurde seit der Prüfung geändert."
+    return None
+
+
+async def _flag_review(e: dict, reason: str, v: dict) -> bool:
+    """Eintrag zur erneuten Prüfung markieren und ausblenden. Benachrichtigt genau einmal (CAS über
+    review_reason IS NULL), auch wenn mehrere Replicas es gleichzeitig bemerken."""
+    async with get_async_db_context() as db:
+        res = await db.execute(update(T_CAT).where(T_CAT.c.id == e["id"], T_CAT.c.review_reason.is_(None))
+                               .values(review_reason=reason[:300]))
+        await db.commit()
+    if not res.rowcount:
+        return False
+    log.warning("self-service: Katalogeintrag %s muss neu geprüft werden: %s", e["id"], reason)
+    pg = _provider_of(e, v)
+    who = (await _group_member_ids(pg) if pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
+    await _inbox(who, f"Katalogeintrag „{e['title']}“ muss neu geprüft werden: {reason} Er ist bis dahin ausgeblendet. "
+                      f"Prüfen und speichern unter {_STATE['prefix']}#catalog", f"wss:catalog:{e['id']}:review:{_now()}", v)
+    return True
+
+
+async def _check_entry(e: dict, v: dict, obj=None) -> Optional[str]:
+    """Vertrauensprüfung für einen Eintrag; markiert ihn bei einer Abweichung (S03)."""
+    if e.get("review_reason"):
+        return e["review_reason"]
+    obj = obj if obj is not None else await _object(e["item_type"], e["object_id"])
+    reason = await _trust_issue(e, obj, v)
+    if reason:
+        await _flag_review(e, reason, v)
+    return reason
+
+
+async def _catalog_sweep(v: dict) -> int:
+    """Stündlich: veröffentlichte Einträge gegen ihren geprüften Stand halten. Einträge ohne Stand
+    (angelegt mit 2.0.0-phase1) übernehmen den aktuellen, sofern er vertrauenswürdig ist."""
+    admins, metas, flagged = await _admin_user_ids(), await _conn_metas(), 0
+    for e in await _cat_list():
+        if e["status"] != "published" or e.get("review_reason"):
+            continue
+        obj = await _object(e["item_type"], e["object_id"])
+        reason = await _trust_issue(e, obj, v, admins, metas)
+        if reason:
+            flagged += await _flag_review(e, reason, v)
+        elif not e.get("baseline"):
+            async with get_async_db_context() as db:
+                await db.execute(update(T_CAT).where(T_CAT.c.id == e["id"], T_CAT.c.baseline.is_(None))
+                                 .values(baseline=_baseline(e["item_type"], obj, "maintenance")))
+                await db.commit()
+    return flagged
+
+
+async def _with_current_provider(recs: list[dict], v: dict) -> list[dict]:
+    """Zugriffsanträge mit der aktuellen Anbietergruppe ihres Eintrags (S02, S05). Nur für die
+    Rechteprüfung; in der Datenbank bleibt der Wert vom Antragszeitpunkt (Audit)."""
+    ids = {(r.get("payload") or {}).get("catalog_id") for r in recs if r.get("kind") == "access"}
+    if not ids:
+        return recs
+    entries = {e["id"]: e for e in await _cat_list() if e["id"] in ids}
+    out = []
+    for r in recs:
+        if r.get("kind") == "access":
+            p = r.get("payload") or {}
+            r = {**r, "payload": {**p, "provider_group_id": _provider_of(entries.get(p.get("catalog_id")), v)}}
+        out.append(r)
+    return out
+
+
+async def _open_access_requests(entry_id: str) -> list[dict]:
+    return await _list(T.c.kind == "access", T.c.target_id == entry_id, T.c.status.in_(LIMIT_STATES), limit=500)
+
+
 async def _states(user, entries: list[dict], member: set) -> dict[str, str]:
     """Stand je Eintrag für diese Person: added (Lesezugriff da), requested (Antrag offen) oder available."""
     from open_webui.models.access_grants import AccessGrants
@@ -302,6 +436,9 @@ def _entry_public(e: dict, names: dict, state: Optional[str] = None, full: bool 
         out["state"] = state
     if maint:
         vis = e.get("visibility") or []
+        base = e.get("baseline") or {}
+        out["review_reason"] = e.get("review_reason")
+        out["checked_at"] = base.get("at")
         out["provider_group_id"] = pg or ""
         out["visibility"] = vis
         out["visibility_names"] = ["alle"] if "*" in vis else [names.get(("group", g), g) for g in vis]

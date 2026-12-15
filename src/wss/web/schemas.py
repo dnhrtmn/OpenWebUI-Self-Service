@@ -69,6 +69,7 @@ class CatalogEntryBody(BaseModel):
     visibility: list[str] = Field(default_factory=lambda: ["*"], max_length=200)  # ["*"] = alle
     version: str = Field(default="", max_length=30)
     status: Literal["draft", "published", "deprecated"] = "draft"
+    reconfirm: bool = False  # Objekt im aktuellen Stand erneut geprüft (S03): setzt den geprüften Stand neu
 
 
 class InstallBody(BaseModel):

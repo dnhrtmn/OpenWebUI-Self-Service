@@ -18,6 +18,7 @@ from ..analysis.run import _run_analysis
 from ..submit import _create_request, _submit_connector
 from ..kinds.share import _changes, _release_id, _release_meta, _release_of, _snapshot, _snapshot_sha
 from ..approval import _approve, _reject
+from ..catalog import _with_current_provider
 from .schemas import AnalyzeBody, DecisionBody, RequestBody, SkillAnalyzeBody
 from .common import _active_user, _check_skill_id, _check_tool_id, _public, _skill_files_for, _users_map
 
@@ -40,7 +41,8 @@ def _routes_requests(router, prefix: str) -> None:
             where = [T.c.status.in_(OPEN_STATES)]
             if not ctx["admin"]:
                 where.append(or_(T.c.kind.is_(None), T.c.kind.notin_(ADMIN_KINDS)))
-            mine_ok = [r for r in await _list_light(*where, limit=2000) if _can_decide_ctx(ctx, r, v)]
+            rows_open = await _with_current_provider(await _list_light(*where, limit=2000), v)  # Katalog: S02
+            mine_ok = [r for r in rows_open if _can_decide_ctx(ctx, r, v)]
             total = len(mine_ok)
             rows = mine_ok[(page - 1) * per_page: page * per_page]
         else:
@@ -56,6 +58,7 @@ def _routes_requests(router, prefix: str) -> None:
     async def request_detail(req_id: str, user=Depends(_active_user)):
         v, _ = await _settings()
         rec = await _get(req_id)
+        rec = (await _with_current_provider([rec], v))[0] if rec else None
         if rec is None or (rec["user_id"] != user.id and not await _can_decide(user, rec, v)):
             raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
         names = await _audience_names()
@@ -182,6 +185,7 @@ def _routes_requests(router, prefix: str) -> None:
         rec = await _get(req_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
+        rec = (await _with_current_provider([rec], v))[0]  # Katalog: aktuelle Anbietergruppe entscheidet (S02)
         if not await _can_decide(user, rec, v):
             raise HTTPException(status_code=403, detail="Keine Berechtigung für diese Antragsart.")
         return rec

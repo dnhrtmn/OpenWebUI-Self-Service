@@ -66,7 +66,7 @@ async def _create_request(
 
 
 async def _submit_connector(user, key: str, audience: list, *, description: str, justification: str, source: str,
-                            v: dict) -> dict:
+                            v: dict, extra: Optional[dict] = None) -> dict:
     """Zugriff auf einen Konnektor beantragen: für sich (ohne Zielgruppe) oder für eigene Gruppen.
     Genutzt vom Reiter Konnektoren und, ab 2.0, vom Katalog."""
     aud = [a.model_dump() if isinstance(a, BaseModel) else dict(a) for a in audience or []]
@@ -86,7 +86,7 @@ async def _submit_connector(user, key: str, audience: list, *, description: str,
             raise HTTPException(status_code=400, detail="Nur eigene Gruppen können gewählt werden.")
     return await _create_request(
         user, kind="connector", name=entry["name"], target_type="connector", target_id=entry["key"],
-        payload={"personal": personal, "type": entry["type"]},
+        payload={"personal": personal, "type": entry["type"], **(extra or {})},  # Katalog: catalog_id (S04)
         conflicts=[((T.c.kind == "connector", T.c.target_id == entry["key"], T.c.user_id == user.id,
                      T.c.status.in_(LIMIT_STATES)), "Für diesen Konnektor läuft bereits ein Antrag von Ihnen.")],
         description=description, justification=justification, audience=aud, source=source, v=v)

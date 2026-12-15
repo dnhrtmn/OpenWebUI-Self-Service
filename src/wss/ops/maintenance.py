@@ -2,8 +2,8 @@
 
 Jede Minute (SIDEBAR_INTERVAL): Eintrag in der Seitenleiste prüfen. Alle MAINT_INTERVAL Sekunden:
 Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
-Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check
-und Aufbewahrung."""
+Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check,
+Aufbewahrung und (ab 2.0) der geprüfte Stand der Katalogeinträge."""
 
 import asyncio
 import time
@@ -16,6 +16,7 @@ from .recovery import _reconcile
 from .drift import _check_connector_grants, _sweep_share_drift
 from .policy import _policy_check
 from .retention import _purge
+from ..catalog import _catalog_sweep
 
 
 async def _maintenance_once(v: dict, hourly: bool) -> dict:
@@ -28,6 +29,8 @@ async def _maintenance_once(v: dict, hourly: bool) -> dict:
         if v.get("policy_check", True):
             out["policy_violations"] = len((await _policy_check(v))["violations"])
         out["purged"] = await _purge(v)
+        if _kind_enabled("access", v):
+            out["catalog_review"] = await _catalog_sweep(v)
     _STATE["maintenance"] = {"at": _now(), **out}
     return out
 

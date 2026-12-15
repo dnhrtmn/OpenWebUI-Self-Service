@@ -1,7 +1,7 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 2.0.0-phase1
+version: 2.0.0-phase1.1
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
@@ -95,7 +95,7 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "2.0.0-phase1"
+VERSION = "2.0.0-phase1.1"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
@@ -274,8 +274,14 @@ T_CAT = Table(
     Column("updated_by", Text, nullable=True),
     Column("created_at", BigInteger, nullable=False),
     Column("updated_at", BigInteger, nullable=False),
+    # nach 2.0.0-phase1: geprüfter Stand des Objekts (Owner, Fingerabdruck) und Grund für „neu prüfen“
+    Column("baseline", JSON, nullable=True),
+    Column("review_reason", Text, nullable=True),
     UniqueConstraint("item_type", "object_id", name="uq_wss_catalog_object"),
 )
+_ADDED_CATALOG_COLUMNS = {"baseline": "JSON", "review_reason": "TEXT"}
+# Spalten, die nach dem ersten Anlegen einer Tabelle dazukamen (create_all ergänzt sie nicht)
+_ADDED = ((T, _ADDED_COLUMNS), (T_CAT, _ADDED_CATALOG_COLUMNS))
 
 
 async def _ensure_table(auto_migrate: bool = True) -> None:
@@ -290,8 +296,9 @@ async def _ensure_table(auto_migrate: bool = True) -> None:
         tables = set(insp.get_table_names(schema=DATABASE_SCHEMA))
         missing = [t.name for t in _META.sorted_tables if t.name not in tables]
         if not missing:
-            cols = {c["name"] for c in insp.get_columns(T.name, schema=DATABASE_SCHEMA)}
-            missing = [f"{T.name}.{c}" for c in _ADDED_COLUMNS if c not in cols]
+            for table, added in _ADDED:
+                cols = {c["name"] for c in insp.get_columns(table.name, schema=DATABASE_SCHEMA)}
+                missing += [f"{table.name}.{c}" for c in added if c not in cols]
         idx = {i["name"] for i in insp.get_indexes(T.name, schema=DATABASE_SCHEMA)} if T.name in tables else set()
         _STATE["unique_indexes"] = all(i.name in idx for i in UNIQUE_INDEXES)
         _STATE["schema_error"] = f"fehlt: {', '.join(missing)}" if missing else None
@@ -304,22 +311,23 @@ async def _ensure_table(auto_migrate: bool = True) -> None:
             _META.create_all(engine, checkfirst=True)
         except Exception as e:  # zwei Replicas starten gleichzeitig
             log.info("self-service: create_all übersprungen: %s", e)
-        # Migration 0.3 -> 0.4: fehlende Spalten ergänzen (create_all ändert keine bestehende Tabelle)
-        try:
-            existing = {c["name"] for c in inspect(engine).get_columns(T.name, schema=DATABASE_SCHEMA)}
-        except Exception as e:
-            log.warning("self-service: Spalten nicht lesbar: %s", e)
-            return
-        qname = f'"{DATABASE_SCHEMA}"."{T.name}"' if DATABASE_SCHEMA else f'"{T.name}"'
-        for col, ddl in _ADDED_COLUMNS.items():
-            if col in existing:
-                continue
+        # Fehlende Spalten ergänzen (create_all ändert keine bestehende Tabelle): Anträge seit 0.4, Katalog seit 2.0
+        for table, added in _ADDED:
             try:
-                with engine.begin() as conn:
-                    conn.execute(text(f'ALTER TABLE {qname} ADD COLUMN "{col}" {ddl}'))
-                log.info("self-service: Spalte %s ergänzt", col)
-            except Exception as e:  # parallel von anderer Replica angelegt
-                log.info("self-service: Spalte %s nicht ergänzt: %s", col, e)
+                existing = {c["name"] for c in inspect(engine).get_columns(table.name, schema=DATABASE_SCHEMA)}
+            except Exception as e:
+                log.warning("self-service: Spalten nicht lesbar: %s", e)
+                return
+            qname = f'"{DATABASE_SCHEMA}"."{table.name}"' if DATABASE_SCHEMA else f'"{table.name}"'
+            for col, ddl in added.items():
+                if col in existing:
+                    continue
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text(f'ALTER TABLE {qname} ADD COLUMN "{col}" {ddl}'))
+                    log.info("self-service: Spalte %s.%s ergänzt", table.name, col)
+                except Exception as e:  # parallel von anderer Replica angelegt
+                    log.info("self-service: Spalte %s nicht ergänzt: %s", col, e)
         # Ab 0.7: partielle Unique-Indizes (bestehende Duplikate verhindern das Anlegen -> Warnung)
         try:
             have = {i["name"] for i in inspect(engine).get_indexes(T.name, schema=DATABASE_SCHEMA)}
@@ -698,9 +706,12 @@ def _can_decide_ctx(ctx: dict, rec: dict, v: dict) -> bool:
     kind = rec["kind"]
     if kind in ADMIN_KINDS:
         return ctx["admin"]
-    if kind == "access":  # Katalog (ab 2.0): die Anbietergruppe des Eintrags, ohne Zuordnung die zentrale Freigabe
+    if kind == "access":
+        # Katalog (ab 2.0): die Anbietergruppe des Eintrags, nur solange sie in catalog_provider_group_ids
+        # steht (S05); ohne gültige Zuordnung die zentrale Freigabe. Die Aufrufer setzen vorher die aktuelle
+        # Gruppe des Eintrags ein (catalog._with_current_provider, S02).
         pg = (rec.get("payload") or {}).get("provider_group_id")
-        return ctx["admin"] or (pg in ctx["member"] if pg else ctx["central"])
+        return ctx["admin"] or (pg in ctx["providers"] if pg else ctx["central"])
     resp = ctx["resp"]
     if kind == "connector":
         owners = resp.get(("connector", rec.get("target_id")))
@@ -732,7 +743,7 @@ async def _reviewers_for(rec: dict, v: dict) -> set[str]:
         return await _admin_user_ids()
     if kind == "access":
         pg = (rec.get("payload") or {}).get("provider_group_id")
-        if pg:
+        if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))):
             return await _group_member_ids(pg) or await _admin_user_ids()
         return await _approver_user_ids(v) or await _admin_user_ids()
     if kind == "connector":
@@ -1232,6 +1243,8 @@ async def _catalog(user, v: dict) -> list[dict]:
 # object_id). Hinzufügen vergibt Lesezugriff über einen Antrag der Art access, bei Konnektoren der
 # Art connector. Kopiert oder installiert wird nichts.
 
+# import hashlib
+# import json
 import uuid
 # from typing import Optional
 
@@ -1241,11 +1254,12 @@ from sqlalchemy import delete, insert, select, update
 
 # from open_webui.internal.db import get_async_db_context
 
-# from .core import ITEM_LABEL, LIMIT_STATES, _csv, log, _now
-# from .db import T, T_CAT, _list_light
-# from .access import _admin_user_ids, _member_ids, _responsibilities
+# from .core import ITEM_LABEL, LIMIT_STATES, _STATE, _csv, log, _now
+# from .db import T, T_CAT, _list, _list_light
+# from .access import _admin_user_ids, _approver_user_ids, _group_member_ids, _member_ids, _responsibilities
 # from .connectors import _catalog, _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _model_tool_ids
-# from .fingerprint import _dump
+# from .notify import _inbox
+# from .fingerprint import _dump, _item_hash
 
 # ---- Rechte ----
 
@@ -1264,12 +1278,30 @@ def _can_maintain(pctx: dict, entry: dict) -> bool:
     return pctx["admin"] or (entry.get("provider_group_id") or None) in pctx["groups"]
 
 
+def _provider_of(entry: Optional[dict], v: dict) -> Optional[str]:
+    """Zuständige Anbietergruppe: die aktuelle des Eintrags, und nur, solange sie in
+    catalog_provider_group_ids steht (S02, S05). Sonst None = zentrale Freigabe."""
+    pg = (entry or {}).get("provider_group_id")
+    return pg if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))) else None
+
+
 def _visible(entry: dict, member: set) -> bool:
-    """Für Nutzer:innen sichtbar: veröffentlicht und für alle oder eine eigene Gruppe freigegeben."""
-    if entry["status"] != "published":
+    """Für Nutzer:innen sichtbar: veröffentlicht, nicht zur erneuten Prüfung markiert und für alle
+    oder eine eigene Gruppe freigegeben."""
+    if entry["status"] != "published" or entry.get("review_reason"):
         return False
     vis = entry.get("visibility") or []
     return "*" in vis or bool(member & set(vis))
+
+
+def _outside_visibility(entry: dict, audience) -> list[dict]:
+    """Zielgruppen, die den Eintrag nicht sehen dürfen (S01). Die Sichtbarkeit ist eine Grenze:
+    bei „alle“ jede Gruppe und jedes Team, sonst nur Gruppen aus der Sichtbarkeit, keine Teams."""
+    vis = entry.get("visibility") or []
+    aud = [a.model_dump() if hasattr(a, "model_dump") else dict(a) for a in audience or []]
+    if "*" in vis:
+        return []
+    return [a for a in aud if a.get("type") != "group" or a.get("id") not in vis]
 
 
 # ---- Einträge ----
@@ -1453,6 +1485,119 @@ async def _candidates(user, item_type: str, v: dict) -> list[dict]:
     return sorted(out, key=lambda x: x["name"].lower())[:500]
 
 
+# ---- Geprüfter Stand (S03) ----
+
+def _fingerprint(item_type: str, obj) -> Optional[str]:
+    """Fingerabdruck des geprüften Inhalts. Wissensdatenbanken (Dateien ändern sich gewollt) und
+    Konnektoren (Prüfung über Katalogangaben) haben keinen."""
+    if obj is None or item_type in ("knowledge", "connector"):
+        return None
+    if item_type in ("model", "skill"):
+        return _item_hash(item_type, obj)
+    data = {"content": getattr(obj, "content", None)}
+    if item_type == "prompt":
+        data["data"] = _dump(getattr(obj, "data", None))
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def _baseline(item_type: str, obj, user_id: str) -> dict:
+    return {"owner": getattr(obj, "user_id", None) if item_type != "connector" else None,
+            "sha256": _fingerprint(item_type, obj), "at": _now(), "by": user_id}
+
+
+async def _trust_issue(e: dict, obj, v: dict, admins: Optional[set] = None, metas: Optional[dict] = None) -> Optional[str]:
+    """Ist das Objekt noch im geprüften Stand? None = ja, sonst der Grund. Gilt beim Veröffentlichen,
+    Hinzufügen, Freigeben und stündlich in der Wartung."""
+    item_type = e["item_type"]
+    if obj is None:
+        return "Das Objekt existiert nicht mehr."
+    if item_type == "connector":
+        if not _conn_config(obj).get("enable"):
+            return "Der Konnektor ist deaktiviert."
+        meta = (metas if metas is not None else await _conn_metas()).get(e["object_id"], {})
+        if meta.get("requestable") is False or meta.get("hidden"):
+            return "Für den Konnektor nimmt das Admin-Team keine Anträge mehr an."
+        return None
+    base = e.get("baseline") or {}
+    owner = getattr(obj, "user_id", None)
+    admins = admins if admins is not None else await _admin_user_ids()
+    trusted = admins | ({v["publisher_user_id"]} if v.get("publisher_user_id") else set())
+    if item_type in ("model", "skill", "tool") and owner not in trusted:
+        return "Das Objekt gehört nicht mehr Admins oder dem Veröffentlichungskonto."
+    if item_type in ("prompt", "knowledge") and base.get("owner") and owner != base["owner"] and owner not in trusted:
+        return "Der Owner des Objekts hat gewechselt."
+    if base.get("sha256") and _fingerprint(item_type, obj) != base["sha256"]:
+        return "Das Objekt wurde seit der Prüfung geändert."
+    return None
+
+
+async def _flag_review(e: dict, reason: str, v: dict) -> bool:
+    """Eintrag zur erneuten Prüfung markieren und ausblenden. Benachrichtigt genau einmal (CAS über
+    review_reason IS NULL), auch wenn mehrere Replicas es gleichzeitig bemerken."""
+    async with get_async_db_context() as db:
+        res = await db.execute(update(T_CAT).where(T_CAT.c.id == e["id"], T_CAT.c.review_reason.is_(None))
+                               .values(review_reason=reason[:300]))
+        await db.commit()
+    if not res.rowcount:
+        return False
+    log.warning("self-service: Katalogeintrag %s muss neu geprüft werden: %s", e["id"], reason)
+    pg = _provider_of(e, v)
+    who = (await _group_member_ids(pg) if pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
+    await _inbox(who, f"Katalogeintrag „{e['title']}“ muss neu geprüft werden: {reason} Er ist bis dahin ausgeblendet. "
+                      f"Prüfen und speichern unter {_STATE['prefix']}#catalog", f"wss:catalog:{e['id']}:review:{_now()}", v)
+    return True
+
+
+async def _check_entry(e: dict, v: dict, obj=None) -> Optional[str]:
+    """Vertrauensprüfung für einen Eintrag; markiert ihn bei einer Abweichung (S03)."""
+    if e.get("review_reason"):
+        return e["review_reason"]
+    obj = obj if obj is not None else await _object(e["item_type"], e["object_id"])
+    reason = await _trust_issue(e, obj, v)
+    if reason:
+        await _flag_review(e, reason, v)
+    return reason
+
+
+async def _catalog_sweep(v: dict) -> int:
+    """Stündlich: veröffentlichte Einträge gegen ihren geprüften Stand halten. Einträge ohne Stand
+    (angelegt mit 2.0.0-phase1) übernehmen den aktuellen, sofern er vertrauenswürdig ist."""
+    admins, metas, flagged = await _admin_user_ids(), await _conn_metas(), 0
+    for e in await _cat_list():
+        if e["status"] != "published" or e.get("review_reason"):
+            continue
+        obj = await _object(e["item_type"], e["object_id"])
+        reason = await _trust_issue(e, obj, v, admins, metas)
+        if reason:
+            flagged += await _flag_review(e, reason, v)
+        elif not e.get("baseline"):
+            async with get_async_db_context() as db:
+                await db.execute(update(T_CAT).where(T_CAT.c.id == e["id"], T_CAT.c.baseline.is_(None))
+                                 .values(baseline=_baseline(e["item_type"], obj, "maintenance")))
+                await db.commit()
+    return flagged
+
+
+async def _with_current_provider(recs: list[dict], v: dict) -> list[dict]:
+    """Zugriffsanträge mit der aktuellen Anbietergruppe ihres Eintrags (S02, S05). Nur für die
+    Rechteprüfung; in der Datenbank bleibt der Wert vom Antragszeitpunkt (Audit)."""
+    ids = {(r.get("payload") or {}).get("catalog_id") for r in recs if r.get("kind") == "access"}
+    if not ids:
+        return recs
+    entries = {e["id"]: e for e in await _cat_list() if e["id"] in ids}
+    out = []
+    for r in recs:
+        if r.get("kind") == "access":
+            p = r.get("payload") or {}
+            r = {**r, "payload": {**p, "provider_group_id": _provider_of(entries.get(p.get("catalog_id")), v)}}
+        out.append(r)
+    return out
+
+
+async def _open_access_requests(entry_id: str) -> list[dict]:
+    return await _list(T.c.kind == "access", T.c.target_id == entry_id, T.c.status.in_(LIMIT_STATES), limit=500)
+
+
 async def _states(user, entries: list[dict], member: set) -> dict[str, str]:
     """Stand je Eintrag für diese Person: added (Lesezugriff da), requested (Antrag offen) oder available."""
     from open_webui.models.access_grants import AccessGrants
@@ -1530,6 +1675,9 @@ def _entry_public(e: dict, names: dict, state: Optional[str] = None, full: bool 
         out["state"] = state
     if maint:
         vis = e.get("visibility") or []
+        base = e.get("baseline") or {}
+        out["review_reason"] = e.get("review_reason")
+        out["checked_at"] = base.get("at")
         out["provider_group_id"] = pg or ""
         out["visibility"] = vis
         out["visibility_names"] = ["alle"] if "*" in vis else [names.get(("group", g), g) for g in vis]
@@ -1901,7 +2049,7 @@ async def _create_request(
 
 
 async def _submit_connector(user, key: str, audience: list, *, description: str, justification: str, source: str,
-                            v: dict) -> dict:
+                            v: dict, extra: Optional[dict] = None) -> dict:
     """Zugriff auf einen Konnektor beantragen: für sich (ohne Zielgruppe) oder für eigene Gruppen.
     Genutzt vom Reiter Konnektoren und, ab 2.0, vom Katalog."""
     aud = [a.model_dump() if isinstance(a, BaseModel) else dict(a) for a in audience or []]
@@ -1921,7 +2069,7 @@ async def _submit_connector(user, key: str, audience: list, *, description: str,
             raise HTTPException(status_code=400, detail="Nur eigene Gruppen können gewählt werden.")
     return await _create_request(
         user, kind="connector", name=entry["name"], target_type="connector", target_id=entry["key"],
-        payload={"personal": personal, "type": entry["type"]},
+        payload={"personal": personal, "type": entry["type"], **(extra or {})},  # Katalog: catalog_id (S04)
         conflicts=[((T.c.kind == "connector", T.c.target_id == entry["key"], T.c.user_id == user.id,
                      T.c.status.in_(LIMIT_STATES)), "Für diesen Konnektor läuft bereits ein Antrag von Ihnen.")],
         description=description, justification=justification, audience=aud, source=source, v=v)
@@ -2425,7 +2573,7 @@ async def _do_access(request: Request, approver, rec: dict, audience: list, v: d
 # from .kinds.skill import _do_skill
 # from .kinds.connector import _connector_status, _do_connector
 # from .kinds.access import _do_access
-# from .catalog import _cat_get, _object, _visible
+# from .catalog import _cat_get, _check_entry, _object, _outside_visibility, _provider_of, _visible
 
 
 async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
@@ -2527,6 +2675,8 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
         _, reason = await _connector_status(rec["target_id"])
         if reason:
             raise HTTPException(status_code=409, detail=reason)
+        if payload.get("catalog_id"):  # aus dem Katalog beantragt (S04): Katalogbedingungen gelten weiter
+            await _precheck_catalog(rec, requester, final, payload, v, item_type="connector", object_id=rec["target_id"])
         if not payload.get("personal") and not [a for a in final if a["type"] == "group"]:
             raise HTTPException(status_code=400, detail="Mindestens eine Gruppe nötig.")
     if kind == "access":
@@ -2541,22 +2691,40 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
     return final
 
 
-async def _precheck_access(approver, rec: dict, requester, final: list, payload: dict, v: dict) -> None:
-    """Katalog (ab 2.0): Eintrag noch veröffentlicht und für die Person sichtbar, Objekt vorhanden,
-    entschieden von der aktuellen Anbietergruppe des Eintrags."""
+async def _precheck_catalog(rec: dict, requester, final: list, payload: dict, v: dict, *, item_type: str,
+                            object_id: str) -> dict:
+    """Katalog (ab 2.0), für access und für Konnektor-Anträge aus dem Katalog: Eintrag veröffentlicht,
+    unverändert zugeordnet, im geprüften Stand (S03), für die Person sichtbar, Zielgruppen innerhalb der
+    Sichtbarkeit (S01). Liefert den Eintrag."""
     entry = await _cat_get(payload.get("catalog_id"))
     if entry is None or entry["status"] != "published":
         raise HTTPException(status_code=409, detail="Der Katalogeintrag ist nicht mehr veröffentlicht. Bitte ablehnen.")
-    if entry["item_type"] != rec.get("target_type") or entry["object_id"] != payload.get("object_id"):
+    if entry["item_type"] != item_type or entry["object_id"] != object_id:
         raise HTTPException(status_code=409, detail="Der Katalogeintrag verweist inzwischen auf ein anderes Objekt. Bitte ablehnen.")
-    if await _object(entry["item_type"], entry["object_id"]) is None:
+    obj = await _object(entry["item_type"], entry["object_id"])
+    if obj is None:
         raise HTTPException(status_code=409, detail="Das Objekt zum Katalogeintrag existiert nicht mehr. Bitte ablehnen.")
+    reason = await _check_entry(entry, v, obj)
+    if reason:
+        raise HTTPException(status_code=409, detail=f"Der Katalogeintrag muss neu geprüft werden: {reason}")
     if not _visible(entry, await _member_ids(requester)):
         raise HTTPException(status_code=409, detail="Der Eintrag ist für die antragstellende Person nicht mehr sichtbar. Bitte ablehnen.")
-    pg = entry.get("provider_group_id")
+    outside = _outside_visibility(entry, final)
+    if outside:
+        names = await _audience_names()
+        raise HTTPException(status_code=409, detail="Diese Zielgruppen dürfen den Eintrag nicht sehen: "
+                            + ", ".join(names.get((a["type"], a["id"]), a["id"]) for a in outside) + ". Abwählen oder ablehnen.")
+    return entry
+
+
+async def _precheck_access(approver, rec: dict, requester, final: list, payload: dict, v: dict) -> None:
+    """Katalog (ab 2.0): Katalogbedingungen, dazu die Zuständigkeit der aktuellen Anbietergruppe (S02, S05)."""
+    entry = await _precheck_catalog(rec, requester, final, payload, v, item_type=rec.get("target_type"),
+                                    object_id=payload.get("object_id"))
+    pg = _provider_of(entry, v)
     if approver.role != "admin":
         ctx = await _decide_ctx(approver, v)
-        if not (pg in ctx["member"] if pg else ctx["central"]):
+        if not (pg in ctx["providers"] if pg else ctx["central"]):
             raise HTTPException(status_code=403, detail="Über diesen Eintrag entscheidet seine Anbietergruppe.")
     if not payload.get("personal") and not final:
         raise HTTPException(status_code=400, detail="Mindestens eine Gruppe oder ein Team nötig.")
@@ -3127,8 +3295,8 @@ async def _purge(v: dict) -> int:
 #
 # Jede Minute (SIDEBAR_INTERVAL): Eintrag in der Seitenleiste prüfen. Alle MAINT_INTERVAL Sekunden:
 # Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
-# Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check
-# und Aufbewahrung.
+# Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check,
+# Aufbewahrung und (ab 2.0) der geprüfte Stand der Katalogeinträge.
 
 # import asyncio
 # import time
@@ -3141,6 +3309,7 @@ async def _purge(v: dict) -> int:
 # from .drift import _check_connector_grants, _sweep_share_drift
 # from .policy import _policy_check
 # from .retention import _purge
+# from ..catalog import _catalog_sweep
 
 
 async def _maintenance_once(v: dict, hourly: bool) -> dict:
@@ -3153,6 +3322,8 @@ async def _maintenance_once(v: dict, hourly: bool) -> dict:
         if v.get("policy_check", True):
             out["policy_violations"] = len((await _policy_check(v))["violations"])
         out["purged"] = await _purge(v)
+        if _kind_enabled("access", v):
+            out["catalog_review"] = await _catalog_sweep(v)
     _STATE["maintenance"] = {"at": _now(), **out}
     return out
 
@@ -3325,6 +3496,7 @@ class CatalogEntryBody(BaseModel):
     visibility: list[str] = Field(default_factory=lambda: ["*"], max_length=200)  # ["*"] = alle
     version: str = Field(default="", max_length=30)
     status: Literal["draft", "published", "deprecated"] = "draft"
+    reconfirm: bool = False  # Objekt im aktuellen Stand erneut geprüft (S03): setzt den geprüften Stand neu
 
 
 class InstallBody(BaseModel):
@@ -3579,6 +3751,13 @@ def _routes_portal(router, prefix: str) -> None:
             "plugins_label": _sidebar_label(v),
         }
 
+    @router.get(f"{prefix}/api/sidebar", include_in_schema=False)
+    async def sidebar(user=Depends(_active_user)):
+        # Schlank für loader.js (P01): nur ob der Eintrag erscheint und wie er heißt. Das Skript fragt
+        # alle fünf Minuten nach, /api/me wäre dafür zu teuer (Gruppen, Zuständigkeiten, Katalog).
+        v, _ = await _settings()
+        return {"enabled": bool(v.get("sidebar_enabled")), "label": _sidebar_label(v)}
+
     # ---- Konnektor-Katalog ----
     @router.get(f"{prefix}/api/connectors", include_in_schema=False)
     async def connectors(user=Depends(_active_user)):
@@ -3649,6 +3828,7 @@ from sqlalchemy import or_
 # from ..submit import _create_request, _submit_connector
 # from ..kinds.share import _changes, _release_id, _release_meta, _release_of, _snapshot, _snapshot_sha
 # from ..approval import _approve, _reject
+# from ..catalog import _with_current_provider
 # from .schemas import AnalyzeBody, DecisionBody, RequestBody, SkillAnalyzeBody
 # from .common import _active_user, _check_skill_id, _check_tool_id, _public, _skill_files_for, _users_map
 
@@ -3671,7 +3851,8 @@ def _routes_requests(router, prefix: str) -> None:
             where = [T.c.status.in_(OPEN_STATES)]
             if not ctx["admin"]:
                 where.append(or_(T.c.kind.is_(None), T.c.kind.notin_(ADMIN_KINDS)))
-            mine_ok = [r for r in await _list_light(*where, limit=2000) if _can_decide_ctx(ctx, r, v)]
+            rows_open = await _with_current_provider(await _list_light(*where, limit=2000), v)  # Katalog: S02
+            mine_ok = [r for r in rows_open if _can_decide_ctx(ctx, r, v)]
             total = len(mine_ok)
             rows = mine_ok[(page - 1) * per_page: page * per_page]
         else:
@@ -3687,6 +3868,7 @@ def _routes_requests(router, prefix: str) -> None:
     async def request_detail(req_id: str, user=Depends(_active_user)):
         v, _ = await _settings()
         rec = await _get(req_id)
+        rec = (await _with_current_provider([rec], v))[0] if rec else None
         if rec is None or (rec["user_id"] != user.id and not await _can_decide(user, rec, v)):
             raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
         names = await _audience_names()
@@ -3813,6 +3995,7 @@ def _routes_requests(router, prefix: str) -> None:
         rec = await _get(req_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
+        rec = (await _with_current_provider([rec], v))[0]  # Katalog: aktuelle Anbietergruppe entscheidet (S02)
         if not await _can_decide(user, rec, v):
             raise HTTPException(status_code=403, detail="Keine Berechtigung für diese Antragsart.")
         return rec
@@ -3985,17 +4168,21 @@ def _routes_recert(router, prefix: str) -> None:
 
 from fastapi import Depends, HTTPException, Query, Request
 
-# from ..core import ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
+# from ..core import _STATE, ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
 # from ..db import T
 # from ..settings import _kind_enabled, _settings
-# from ..access import _admin_user_ids, _audience_names, _member_ids, _user_audiences
+# from ..access import _admin_user_ids, _approver_user_ids, _audience_names, _group_member_ids, _member_ids, _user_audiences
 # from ..security import _audit, _rate_limit, _require_bearer
 # from ..connectors import _conn_metas
+# from ..notify import _inbox
 # from ..submit import _create_request, _submit_connector
 # from ..catalog import (
-#     _can_maintain, _candidates, _cat_delete, _cat_get, _cat_insert, _cat_list, _cat_update, _eligible, _entry_public,
-#     _is_provider, _matches, _object, _object_details, _provider_ctx, _states, _visible,
+#     _baseline, _can_maintain, _candidates, _cat_delete, _cat_get, _cat_insert, _cat_list, _cat_update, _check_entry,
+#     _eligible, _entry_public, _is_provider, _matches, _object, _object_details, _open_access_requests,
+#     _outside_visibility, _provider_ctx, _provider_of, _states, _trust_issue, _visible,
 # )
+
+REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 # from .schemas import CatalogEntryBody, InstallBody
 # from .common import _active_user
 
@@ -4074,6 +4261,7 @@ def _routes_catalog(router, prefix: str) -> None:
         if e is None or not (_visible(e, pctx["member"]) or _can_maintain(pctx, e)):
             raise HTTPException(status_code=404, detail="Eintrag nicht gefunden.")
         obj = await _object(e["item_type"], e["object_id"])
+        review = await _check_entry(e, v, obj) if e["status"] == "published" else e.get("review_reason")  # S03
         names = await _audience_names()
         out = _entry_public(e, names, state=(await _states(user, [e], pctx["member"]))[e["id"]], full=True)
         out["object"] = await _object_details(user, e["item_type"], e["object_id"], obj, v)
@@ -4083,15 +4271,22 @@ def _routes_catalog(router, prefix: str) -> None:
             reason = "Der Eintrag ist nicht veröffentlicht."
         elif obj is None:
             reason = "Das Objekt existiert nicht mehr."
+        elif review:
+            reason = REVIEW_PENDING
         elif e["item_type"] == "connector":
             if not _kind_enabled("connector", v):
                 reason = "Zugriffsanträge auf Konnektoren sind deaktiviert."
             elif not out["object"].get("requestable", True):
                 reason = out["object"].get("not_requestable_reason")
-        out["install"] = {"possible": reason is None, "reason": reason, "groups_only": e["item_type"] == "connector"}
+        # Zielgruppen nur innerhalb der Sichtbarkeit (S01), Konnektoren nur Gruppen
+        auds = [a for a in await _user_audiences(user) if not _outside_visibility(e, [a])
+                and (e["item_type"] != "connector" or a["type"] == "group")]
+        out["install"] = {"possible": reason is None, "reason": reason, "groups_only": e["item_type"] == "connector",
+                          "audiences": auds, "groups_limited": "*" not in (e.get("visibility") or [])}
         out["can_maintain"] = _can_maintain(pctx, e)
         if out["can_maintain"]:
             out.update({k: x for k, x in _entry_public(e, names, maint=True).items() if k not in out})
+            out["review_reason"] = review
         return out
 
     @router.post(f"{prefix}/api/catalog/{{entry_id}}/install", include_in_schema=False)
@@ -4108,14 +4303,18 @@ def _routes_catalog(router, prefix: str) -> None:
         if not body.justification.strip():
             raise HTTPException(status_code=400, detail="Begründung fehlt.")
         desc = f"Aus dem Katalog: {e['title']}" + (f", Version {e['version']}" if e.get("version") else "")
+        if await _check_entry(e, v):  # geprüfter Stand (S03), markiert den Eintrag bei einer Abweichung
+            raise HTTPException(status_code=409, detail=REVIEW_PENDING)
+        if _outside_visibility(e, body.audience):  # S01: nur Zielgruppen, die den Eintrag sehen dürfen
+            raise HTTPException(status_code=400, detail="Nur Gruppen, die den Eintrag sehen dürfen. Teams nur bei Einträgen, "
+                                                        "die für alle sichtbar sind.")
         if e["item_type"] == "connector":
             if not _kind_enabled("connector", v):
                 raise HTTPException(status_code=403, detail="Zugriffsanträge auf Konnektoren sind deaktiviert.")
             rec = await _submit_connector(user, e["object_id"], body.audience, description=desc,
-                                          justification=body.justification, source="catalog", v=v)
+                                          justification=body.justification, source="catalog", v=v,
+                                          extra={"catalog_id": e["id"]})  # S04: Katalogbedingungen bei der Freigabe
             return {"ok": True, "id": rec["id"], "kind": "connector"}
-        if await _object(e["item_type"], e["object_id"]) is None:
-            raise HTTPException(status_code=409, detail="Das Objekt zum Eintrag existiert nicht mehr.")
         personal = not body.audience
         if personal:
             if (await _states(user, [e], member))[e["id"]] == "added":
@@ -4179,7 +4378,8 @@ def _routes_catalog(router, prefix: str) -> None:
         reason = await _eligible(user, body.item_type, oid, obj, v, await _admin_user_ids(), metas)
         if reason:
             raise HTTPException(status_code=403, detail=reason)
-        rec = await _cat_insert({"item_type": body.item_type, "object_id": oid, "open_for": [], **values}, user.id)
+        rec = await _cat_insert({"item_type": body.item_type, "object_id": oid, "open_for": [], "review_reason": None,
+                                 "baseline": _baseline(body.item_type, obj, user.id), **values}, user.id)
         _audit("catalog_publish", _cat_audit(rec), user, change="created", provider_group_id=rec["provider_group_id"],
                visibility=rec["visibility"], version=rec["version"])
         return {"ok": True, "id": rec["id"]}
@@ -4195,11 +4395,36 @@ def _routes_catalog(router, prefix: str) -> None:
         if body.item_type != e["item_type"] or (body.object_id.strip() and body.object_id.strip() != e["object_id"]):
             raise HTTPException(status_code=400, detail="Art und Objekt eines Eintrags lassen sich nicht ändern.")
         values = _clean_entry(body, pctx, await _audience_names())
-        if values["status"] == "published" and await _object(e["item_type"], e["object_id"]) is None:
-            raise HTTPException(status_code=409, detail="Das Objekt existiert nicht mehr, der Eintrag kann nicht veröffentlicht werden.")
+        obj = await _object(e["item_type"], e["object_id"])
+        if values["status"] == "published":
+            if obj is None:
+                raise HTTPException(status_code=409, detail="Das Objekt existiert nicht mehr, der Eintrag kann nicht veröffentlicht werden.")
+            admins = await _admin_user_ids()
+            metas = await _conn_metas() if e["item_type"] == "connector" else {}
+            if body.reconfirm:  # S03: erneut geprüft, nur wer das Objekt auch aufnehmen dürfte
+                reason = await _eligible(user, e["item_type"], e["object_id"], obj, v, admins, metas)
+                if reason:
+                    raise HTTPException(status_code=403, detail=reason)
+                values.update(baseline=_baseline(e["item_type"], obj, user.id), review_reason=None)
+            else:
+                issue = await _trust_issue(e, obj, v, admins, metas)
+                if issue:
+                    raise HTTPException(status_code=409, detail=f"{issue} Bitte das Objekt prüfen und mit „Objekt erneut "
+                                                                 "geprüft“ speichern.")
+                values["review_reason"] = None
+                if not e.get("baseline"):  # angelegt mit 2.0.0-phase1: aktuellen Stand übernehmen
+                    values["baseline"] = _baseline(e["item_type"], obj, user.id)
         rec = await _cat_update(entry_id, values, user.id)
+        old_pg, new_pg = _provider_of(e, v), _provider_of(rec, v)
+        if old_pg != new_pg:  # S02: offene Anträge liegen ab jetzt bei der neuen Zuständigkeit
+            open_ = await _open_access_requests(entry_id)
+            if open_:
+                who = (await _group_member_ids(new_pg) if new_pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
+                await _inbox(who, f"{len(open_)} offene Anträge auf „{rec['title']}“ liegen jetzt bei Ihnen. Prüfung unter "
+                                  f"{_STATE['prefix']}#review", f"wss:catalog:{entry_id}:provider:{new_pg}:{rec['updated_at']}", v)
         _audit("catalog_publish", _cat_audit(rec), user, change="updated",
-               before={k: e.get(k) for k in ("status", "visibility", "provider_group_id", "version")},
+               before={k: e.get(k) for k in ("status", "visibility", "provider_group_id", "version", "review_reason")},
+               reconfirmed=bool(body.reconfirm),
                provider_group_id=rec["provider_group_id"], visibility=rec["visibility"], version=rec["version"])
         return {"ok": True, "id": entry_id}
 
@@ -4552,6 +4777,8 @@ button.tile strong{font-size:15px}button.tile .sum{font-size:13px}
 <div class="groups"><label><input type="radio" name="ct-vis" value="all" id="ct-vis-all" checked> alle</label>
 <label><input type="radio" name="ct-vis" value="groups" id="ct-vis-groups"> bestimmte Gruppen</label></div>
 <div id="ct-groups" class="groups" hidden></div>
+<div id="ct-review" class="warn small" hidden></div>
+<label id="ct-reconfirm-l" class="small" hidden><input type="checkbox" id="ct-reconfirm"> Objekt in seinem aktuellen Stand erneut gepr&uuml;ft (setzt den gepr&uuml;ften Stand neu)</label>
 <p><button type="submit">Speichern</button> <button type="button" class="sec" id="ct-cancel">Abbrechen</button></p></form>
 <div id="ct-list" class="muted">l&auml;dt&hellip;</div></section>
 <section data-tab="knowledge" hidden><h2>Neue Wissensdatenbank beantragen</h2>
@@ -5098,14 +5325,16 @@ function installNode(d){
   if(!d.install.possible){w.appendChild(el('p',d.install.reason||'Hinzufügen ist nicht möglich.','muted'));return w;}
   if(d.state==='requested'){w.appendChild(el('p','Ihr Antrag läuft. Sie werden über die Entscheidung informiert, den Stand sehen Sie unter „Meine Anträge“.','muted'));return w;}
   const forMe=d.state!=='added';
-  const auds=me.audiences.filter(function(a){return !d.install.groups_only||a.type==='group';});
+  const auds=d.install.audiences||[];  // nur Zielgruppen, die den Eintrag sehen dürfen (vom Server, S01)
   w.appendChild(el('strong',forMe?'Hinzufügen':'Für Gruppen beantragen'));
-  if(!forMe)w.appendChild(el('p','Sie haben bereits Zugriff. Zusätzlich können Sie ihn für eigene Gruppen'+(d.install.groups_only?'':' oder Teams')+' beantragen.','muted small'));
+  const teams=!(d.install.groups_only||d.install.groups_limited);
+  if(!forMe)w.appendChild(el('p','Sie haben bereits Zugriff. Zusätzlich können Sie ihn für eigene Gruppen'+(teams?' oder Teams':'')+' beantragen.','muted small'));
+  if(d.install.groups_limited&&auds.length)w.appendChild(el('p','Der Eintrag ist nur für bestimmte Gruppen sichtbar. Beantragen lässt er sich nur für diese.','muted small'));
   if(!forMe&&!auds.length){w.appendChild(el('p','Sie sind in keiner Gruppe.','muted small'));return w;}
   const opts=el('div',null,'groups'),gbox=el('div',null,'groups');gbox.hidden=forMe;
   const radio=function(val,label,checked){const l=el('label');const i=el('input');i.type='radio';i.name='pl-for';i.value=val;i.checked=checked;
     i.onchange=function(){gbox.hidden=val==='me';};l.appendChild(i);l.appendChild(document.createTextNode(' '+label));opts.appendChild(l);};
-  if(forMe){radio('me','nur für mich',true);if(auds.length)radio('groups','für Gruppen'+(d.install.groups_only?'':' / Teams'),false);w.appendChild(opts);}
+  if(forMe){radio('me','nur für mich',true);if(auds.length)radio('groups','für Gruppen'+(teams?' / Teams':''),false);w.appendChild(opts);}
   auds.forEach(function(a){const l=el('label');const i=el('input');i.type='checkbox';i.value=a.type+':'+a.id;l.appendChild(i);
     l.appendChild(document.createTextNode(a.name+(a.type==='team'?' (Team)':'')));gbox.appendChild(l);});
   w.appendChild(gbox);
@@ -5163,7 +5392,8 @@ async function loadCatAdmin(){
     render(box,catAdmin.items,[
       ['Titel',function(x){return x.title;}],
       ['Art',function(x){return x.type_label;}],
-      ['Status',function(x){return el('span',CSTATUS[x.status]||x.status,x.status==='published'?'ok':x.status==='draft'?'muted':'warn');}],
+      ['Status',function(x){if(x.review_reason){const r=el('span','neu prüfen','err');r.title=x.review_reason;return r;}
+        return el('span',CSTATUS[x.status]||x.status,x.status==='published'?'ok':x.status==='draft'?'muted':'warn');}],
       ['Anbieter',function(x){return x.provider||'zentral';}],
       ['Sichtbar für',function(x){return x.visibility_names.join(', ')||'niemanden';}],
       ['Geändert',function(x){return fmt(x.updated_at);}],
@@ -5198,6 +5428,7 @@ function nameFromObject(){
 async function newEntry(){
   await ensureCatAdmin();catEdit=null;const f=document.getElementById('f-cat');f.reset();f.hidden=false;
   document.getElementById('ct-head').textContent='Neuer Eintrag';delete document.getElementById('ct-name').dataset.touched;
+  document.getElementById('ct-review').hidden=true;document.getElementById('ct-reconfirm-l').hidden=true;
   document.getElementById('ct-type').disabled=false;document.getElementById('ct-object').disabled=false;
   if(catAdmin.provider_groups.length)document.getElementById('ct-provider').value=catAdmin.provider_required?catAdmin.provider_groups[0].id:'';
   catVis(['*']);await loadCandidates();f.scrollIntoView({block:'start'});
@@ -5211,7 +5442,10 @@ async function editEntry(d){
   document.getElementById('ct-version').value=d.version||'';document.getElementById('ct-summary').value=d.summary||'';
   document.getElementById('ct-desc').value=d.description||'';document.getElementById('ct-cat').value=d.category||'';
   document.getElementById('ct-tags').value=(d.tags||[]).join(', ');document.getElementById('ct-provider').value=d.provider_group_id||'';
-  document.getElementById('ct-status').value=d.status;catVis(d.visibility||['*']);f.scrollIntoView({block:'start'});
+  document.getElementById('ct-status').value=d.status;catVis(d.visibility||['*']);
+  const rv=document.getElementById('ct-review');rv.hidden=!d.review_reason;
+  rv.textContent=d.review_reason?'Neu prüfen: '+d.review_reason+' Der Eintrag ist ausgeblendet, bis jemand das Objekt prüft und mit dem Haken unten speichert.':'';
+  document.getElementById('ct-reconfirm-l').hidden=false;f.scrollIntoView({block:'start'});
 }
 document.getElementById('ct-new').addEventListener('click',function(){newEntry();});
 document.getElementById('ct-cancel').addEventListener('click',function(){document.getElementById('f-cat').hidden=true;catEdit=null;});
@@ -5228,7 +5462,7 @@ document.getElementById('f-cat').addEventListener('submit',async function(ev){
     title:val('ct-name'),summary:val('ct-summary'),description:val('ct-desc'),category:val('ct-cat'),
     tags:val('ct-tags').split(',').map(function(x){return x.trim();}).filter(Boolean),
     provider_group_id:document.getElementById('ct-provider').value||'',visibility:all?['*']:groups,
-    version:val('ct-version'),status:document.getElementById('ct-status').value};
+    version:val('ct-version'),status:document.getElementById('ct-status').value,reconfirm:!!catEdit&&document.getElementById('ct-reconfirm').checked};
   if(!body.object_id){msg('Bitte ein Objekt wählen.',true);return;}
   try{
     if(catEdit)await api('/admin/catalog/'+encodeURIComponent(catEdit.id),{method:'PUT',body:JSON.stringify(body)});
@@ -5276,7 +5510,7 @@ if(window.self!==window.top){
 # ===========================================================================
 _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Service-Portal (OpenWebUI-Self-Service, ab 2.0).
 // Die Function hängt diesen Block an /static/loader.js an und entfernt ihn beim Deaktivieren.
-// Sichtbar nur, wenn /api/me des Portals antwortet und der Eintrag eingeschaltet ist.
+// Sichtbar nur, wenn /api/sidebar des Portals antwortet und der Eintrag eingeschaltet ist.
 (() => {
   if (window.__wssSidebar) return;
   window.__wssSidebar = true;
@@ -5285,29 +5519,39 @@ _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Serv
   const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9M8 5.25l8 4.5"/></svg>';
-  const state = { token: undefined, allowed: false, embed: true, busy: false };
+  const state = { token: undefined, allowed: false, embed: true, busy: false, next: 0 };
+  const OK_AFTER = 300000, RETRY_AFTER = 10000;  // ms: erneut fragen nach Erfolg bzw. nach einem vorübergehenden Fehler
 
-  // Darf die Person den Eintrag sehen? Einmal je Anmeldung nachfragen.
+  // Darf die Person den Eintrag sehen? Je Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
+  // Vorübergehende Fehler (Netz, 5xx, Neustart) lassen den bisherigen Stand stehen und fragen nach 10 s erneut.
   async function check() {
     const token = localStorage.getItem("token");
-    if (token === state.token || state.busy) return;
+    if (state.busy || (token === state.token && Date.now() < state.next)) return;
     state.busy = true;
+    let wait = OK_AFTER;
     try {
-      if (!token) {
-        state.allowed = false;
-      } else {
-        const r = await fetch(CFG.prefix + "/api/me", { headers: { Authorization: "Bearer " + token } });
-        state.allowed = r.ok && (await r.json()).plugins === true;
-        // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
-        const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
-        const csp = r.headers.get("content-security-policy") || "";
-        state.embed = xfo !== "DENY" && !/frame-ancestors\\s+'none'/i.test(csp);
+      if (token !== state.token) state.allowed = false;
+      if (token) {
+        const r = await fetch(CFG.prefix + "/api/sidebar", { headers: { Authorization: "Bearer " + token } });
+        if (r.ok) {
+          state.allowed = (await r.json()).enabled === true;
+          // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
+          const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
+          const csp = r.headers.get("content-security-policy") || "";
+          state.embed = xfo !== "DENY" && !/frame-ancestors\\s+'none'/i.test(csp);
+        } else if (r.status === 401 || r.status === 403 || r.status === 404) {
+          state.allowed = false;  // abgemeldet, Portal aus oder Function inaktiv: eindeutige Antwort
+        } else {
+          wait = RETRY_AFTER;
+        }
       }
     } catch (e) {
-      state.allowed = false;
+      wait = RETRY_AFTER;
     } finally {
       state.token = token;
+      state.next = Date.now() + wait;
       state.busy = false;
+      setTimeout(schedule, wait + 50);
       schedule();
     }
   }

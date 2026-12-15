@@ -2,17 +2,21 @@
 
 from fastapi import Depends, HTTPException, Query, Request
 
-from ..core import ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
+from ..core import _STATE, ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
 from ..db import T
 from ..settings import _kind_enabled, _settings
-from ..access import _admin_user_ids, _audience_names, _member_ids, _user_audiences
+from ..access import _admin_user_ids, _approver_user_ids, _audience_names, _group_member_ids, _member_ids, _user_audiences
 from ..security import _audit, _rate_limit, _require_bearer
 from ..connectors import _conn_metas
+from ..notify import _inbox
 from ..submit import _create_request, _submit_connector
 from ..catalog import (
-    _can_maintain, _candidates, _cat_delete, _cat_get, _cat_insert, _cat_list, _cat_update, _eligible, _entry_public,
-    _is_provider, _matches, _object, _object_details, _provider_ctx, _states, _visible,
+    _baseline, _can_maintain, _candidates, _cat_delete, _cat_get, _cat_insert, _cat_list, _cat_update, _check_entry,
+    _eligible, _entry_public, _is_provider, _matches, _object, _object_details, _open_access_requests,
+    _outside_visibility, _provider_ctx, _provider_of, _states, _trust_issue, _visible,
 )
+
+REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 from .schemas import CatalogEntryBody, InstallBody
 from .common import _active_user
 
@@ -91,6 +95,7 @@ def _routes_catalog(router, prefix: str) -> None:
         if e is None or not (_visible(e, pctx["member"]) or _can_maintain(pctx, e)):
             raise HTTPException(status_code=404, detail="Eintrag nicht gefunden.")
         obj = await _object(e["item_type"], e["object_id"])
+        review = await _check_entry(e, v, obj) if e["status"] == "published" else e.get("review_reason")  # S03
         names = await _audience_names()
         out = _entry_public(e, names, state=(await _states(user, [e], pctx["member"]))[e["id"]], full=True)
         out["object"] = await _object_details(user, e["item_type"], e["object_id"], obj, v)
@@ -100,15 +105,22 @@ def _routes_catalog(router, prefix: str) -> None:
             reason = "Der Eintrag ist nicht veröffentlicht."
         elif obj is None:
             reason = "Das Objekt existiert nicht mehr."
+        elif review:
+            reason = REVIEW_PENDING
         elif e["item_type"] == "connector":
             if not _kind_enabled("connector", v):
                 reason = "Zugriffsanträge auf Konnektoren sind deaktiviert."
             elif not out["object"].get("requestable", True):
                 reason = out["object"].get("not_requestable_reason")
-        out["install"] = {"possible": reason is None, "reason": reason, "groups_only": e["item_type"] == "connector"}
+        # Zielgruppen nur innerhalb der Sichtbarkeit (S01), Konnektoren nur Gruppen
+        auds = [a for a in await _user_audiences(user) if not _outside_visibility(e, [a])
+                and (e["item_type"] != "connector" or a["type"] == "group")]
+        out["install"] = {"possible": reason is None, "reason": reason, "groups_only": e["item_type"] == "connector",
+                          "audiences": auds, "groups_limited": "*" not in (e.get("visibility") or [])}
         out["can_maintain"] = _can_maintain(pctx, e)
         if out["can_maintain"]:
             out.update({k: x for k, x in _entry_public(e, names, maint=True).items() if k not in out})
+            out["review_reason"] = review
         return out
 
     @router.post(f"{prefix}/api/catalog/{{entry_id}}/install", include_in_schema=False)
@@ -125,14 +137,18 @@ def _routes_catalog(router, prefix: str) -> None:
         if not body.justification.strip():
             raise HTTPException(status_code=400, detail="Begründung fehlt.")
         desc = f"Aus dem Katalog: {e['title']}" + (f", Version {e['version']}" if e.get("version") else "")
+        if await _check_entry(e, v):  # geprüfter Stand (S03), markiert den Eintrag bei einer Abweichung
+            raise HTTPException(status_code=409, detail=REVIEW_PENDING)
+        if _outside_visibility(e, body.audience):  # S01: nur Zielgruppen, die den Eintrag sehen dürfen
+            raise HTTPException(status_code=400, detail="Nur Gruppen, die den Eintrag sehen dürfen. Teams nur bei Einträgen, "
+                                                        "die für alle sichtbar sind.")
         if e["item_type"] == "connector":
             if not _kind_enabled("connector", v):
                 raise HTTPException(status_code=403, detail="Zugriffsanträge auf Konnektoren sind deaktiviert.")
             rec = await _submit_connector(user, e["object_id"], body.audience, description=desc,
-                                          justification=body.justification, source="catalog", v=v)
+                                          justification=body.justification, source="catalog", v=v,
+                                          extra={"catalog_id": e["id"]})  # S04: Katalogbedingungen bei der Freigabe
             return {"ok": True, "id": rec["id"], "kind": "connector"}
-        if await _object(e["item_type"], e["object_id"]) is None:
-            raise HTTPException(status_code=409, detail="Das Objekt zum Eintrag existiert nicht mehr.")
         personal = not body.audience
         if personal:
             if (await _states(user, [e], member))[e["id"]] == "added":
@@ -196,7 +212,8 @@ def _routes_catalog(router, prefix: str) -> None:
         reason = await _eligible(user, body.item_type, oid, obj, v, await _admin_user_ids(), metas)
         if reason:
             raise HTTPException(status_code=403, detail=reason)
-        rec = await _cat_insert({"item_type": body.item_type, "object_id": oid, "open_for": [], **values}, user.id)
+        rec = await _cat_insert({"item_type": body.item_type, "object_id": oid, "open_for": [], "review_reason": None,
+                                 "baseline": _baseline(body.item_type, obj, user.id), **values}, user.id)
         _audit("catalog_publish", _cat_audit(rec), user, change="created", provider_group_id=rec["provider_group_id"],
                visibility=rec["visibility"], version=rec["version"])
         return {"ok": True, "id": rec["id"]}
@@ -212,11 +229,36 @@ def _routes_catalog(router, prefix: str) -> None:
         if body.item_type != e["item_type"] or (body.object_id.strip() and body.object_id.strip() != e["object_id"]):
             raise HTTPException(status_code=400, detail="Art und Objekt eines Eintrags lassen sich nicht ändern.")
         values = _clean_entry(body, pctx, await _audience_names())
-        if values["status"] == "published" and await _object(e["item_type"], e["object_id"]) is None:
-            raise HTTPException(status_code=409, detail="Das Objekt existiert nicht mehr, der Eintrag kann nicht veröffentlicht werden.")
+        obj = await _object(e["item_type"], e["object_id"])
+        if values["status"] == "published":
+            if obj is None:
+                raise HTTPException(status_code=409, detail="Das Objekt existiert nicht mehr, der Eintrag kann nicht veröffentlicht werden.")
+            admins = await _admin_user_ids()
+            metas = await _conn_metas() if e["item_type"] == "connector" else {}
+            if body.reconfirm:  # S03: erneut geprüft, nur wer das Objekt auch aufnehmen dürfte
+                reason = await _eligible(user, e["item_type"], e["object_id"], obj, v, admins, metas)
+                if reason:
+                    raise HTTPException(status_code=403, detail=reason)
+                values.update(baseline=_baseline(e["item_type"], obj, user.id), review_reason=None)
+            else:
+                issue = await _trust_issue(e, obj, v, admins, metas)
+                if issue:
+                    raise HTTPException(status_code=409, detail=f"{issue} Bitte das Objekt prüfen und mit „Objekt erneut "
+                                                                 "geprüft“ speichern.")
+                values["review_reason"] = None
+                if not e.get("baseline"):  # angelegt mit 2.0.0-phase1: aktuellen Stand übernehmen
+                    values["baseline"] = _baseline(e["item_type"], obj, user.id)
         rec = await _cat_update(entry_id, values, user.id)
+        old_pg, new_pg = _provider_of(e, v), _provider_of(rec, v)
+        if old_pg != new_pg:  # S02: offene Anträge liegen ab jetzt bei der neuen Zuständigkeit
+            open_ = await _open_access_requests(entry_id)
+            if open_:
+                who = (await _group_member_ids(new_pg) if new_pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
+                await _inbox(who, f"{len(open_)} offene Anträge auf „{rec['title']}“ liegen jetzt bei Ihnen. Prüfung unter "
+                                  f"{_STATE['prefix']}#review", f"wss:catalog:{entry_id}:provider:{new_pg}:{rec['updated_at']}", v)
         _audit("catalog_publish", _cat_audit(rec), user, change="updated",
-               before={k: e.get(k) for k in ("status", "visibility", "provider_group_id", "version")},
+               before={k: e.get(k) for k in ("status", "visibility", "provider_group_id", "version", "review_reason")},
+               reconfirmed=bool(body.reconfirm),
                provider_group_id=rec["provider_group_id"], visibility=rec["visibility"], version=rec["version"])
         return {"ok": True, "id": entry_id}
 

@@ -64,9 +64,12 @@ def _can_decide_ctx(ctx: dict, rec: dict, v: dict) -> bool:
     kind = rec["kind"]
     if kind in ADMIN_KINDS:
         return ctx["admin"]
-    if kind == "access":  # Katalog (ab 2.0): die Anbietergruppe des Eintrags, ohne Zuordnung die zentrale Freigabe
+    if kind == "access":
+        # Katalog (ab 2.0): die Anbietergruppe des Eintrags, nur solange sie in catalog_provider_group_ids
+        # steht (S05); ohne gültige Zuordnung die zentrale Freigabe. Die Aufrufer setzen vorher die aktuelle
+        # Gruppe des Eintrags ein (catalog._with_current_provider, S02).
         pg = (rec.get("payload") or {}).get("provider_group_id")
-        return ctx["admin"] or (pg in ctx["member"] if pg else ctx["central"])
+        return ctx["admin"] or (pg in ctx["providers"] if pg else ctx["central"])
     resp = ctx["resp"]
     if kind == "connector":
         owners = resp.get(("connector", rec.get("target_id")))
@@ -98,7 +101,7 @@ async def _reviewers_for(rec: dict, v: dict) -> set[str]:
         return await _admin_user_ids()
     if kind == "access":
         pg = (rec.get("payload") or {}).get("provider_group_id")
-        if pg:
+        if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))):
             return await _group_member_ids(pg) or await _admin_user_ids()
         return await _approver_user_ids(v) or await _admin_user_ids()
     if kind == "connector":

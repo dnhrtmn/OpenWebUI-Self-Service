@@ -1,6 +1,6 @@
 // Eintrag in der Seitenleiste von Open WebUI für das Self-Service-Portal (OpenWebUI-Self-Service, ab 2.0).
 // Die Function hängt diesen Block an /static/loader.js an und entfernt ihn beim Deaktivieren.
-// Sichtbar nur, wenn /api/me des Portals antwortet und der Eintrag eingeschaltet ist.
+// Sichtbar nur, wenn /api/sidebar des Portals antwortet und der Eintrag eingeschaltet ist.
 (() => {
   if (window.__wssSidebar) return;
   window.__wssSidebar = true;
@@ -9,29 +9,39 @@
   const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9M8 5.25l8 4.5"/></svg>';
-  const state = { token: undefined, allowed: false, embed: true, busy: false };
+  const state = { token: undefined, allowed: false, embed: true, busy: false, next: 0 };
+  const OK_AFTER = 300000, RETRY_AFTER = 10000;  // ms: erneut fragen nach Erfolg bzw. nach einem vorübergehenden Fehler
 
-  // Darf die Person den Eintrag sehen? Einmal je Anmeldung nachfragen.
+  // Darf die Person den Eintrag sehen? Je Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
+  // Vorübergehende Fehler (Netz, 5xx, Neustart) lassen den bisherigen Stand stehen und fragen nach 10 s erneut.
   async function check() {
     const token = localStorage.getItem("token");
-    if (token === state.token || state.busy) return;
+    if (state.busy || (token === state.token && Date.now() < state.next)) return;
     state.busy = true;
+    let wait = OK_AFTER;
     try {
-      if (!token) {
-        state.allowed = false;
-      } else {
-        const r = await fetch(CFG.prefix + "/api/me", { headers: { Authorization: "Bearer " + token } });
-        state.allowed = r.ok && (await r.json()).plugins === true;
-        // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
-        const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
-        const csp = r.headers.get("content-security-policy") || "";
-        state.embed = xfo !== "DENY" && !/frame-ancestors\s+'none'/i.test(csp);
+      if (token !== state.token) state.allowed = false;
+      if (token) {
+        const r = await fetch(CFG.prefix + "/api/sidebar", { headers: { Authorization: "Bearer " + token } });
+        if (r.ok) {
+          state.allowed = (await r.json()).enabled === true;
+          // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
+          const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
+          const csp = r.headers.get("content-security-policy") || "";
+          state.embed = xfo !== "DENY" && !/frame-ancestors\s+'none'/i.test(csp);
+        } else if (r.status === 401 || r.status === 403 || r.status === 404) {
+          state.allowed = false;  // abgemeldet, Portal aus oder Function inaktiv: eindeutige Antwort
+        } else {
+          wait = RETRY_AFTER;
+        }
       }
     } catch (e) {
-      state.allowed = false;
+      wait = RETRY_AFTER;
     } finally {
       state.token = token;
+      state.next = Date.now() + wait;
       state.busy = false;
+      setTimeout(schedule, wait + 50);
       schedule();
     }
   }

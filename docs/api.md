@@ -259,12 +259,14 @@ Alle Pfade unter `/self-service/api`, mit `enable_access` aus antworten sie `403
 |---|---|
 | `GET /catalog?q=&type=&category=&page=&per_page=` | Suche über veröffentlichte, für die Person sichtbare Einträge. Je Eintrag `state`: `available`, `requested` oder `added`. Dazu `categories` und `types` (mit Anzahl) für die Filter. Ohne Beschreibung. |
 | `GET /catalog/{id}` | Details mit `description`, `object` (Modell: Basismodell, Konnektoren, Wissensdatenbanken; Prompt-Vorlage: Befehl; Konnektor: Anmeldung, Katalogangaben), `effect` und `install` (`possible`, `reason`, `groups_only`). Anbieter sehen zusätzlich Entwürfe und die Pflegeangaben. |
-| `POST /catalog/{id}/install` | Body `{"justification", "audience": []}`. Ohne Zielgruppe für sich, sonst für eigene Gruppen/Teams (Konnektoren nur Gruppen). Antwort `{"ok", "id", "kind"}` mit `kind` `access` oder `connector`. `409` bei vorhandenem Zugriff oder offenem Antrag. |
+| `POST /catalog/{id}/install` | Body `{"justification", "audience": []}`. Ohne Zielgruppe für sich, sonst für eigene Gruppen aus der Sichtbarkeit des Eintrags, Teams nur bei Einträgen für alle (Konnektoren nur Gruppen); die zulässigen stehen in den Details unter `install.audiences`. Antwort `{"ok", "id", "kind"}` mit `kind` `access` oder `connector` (dann mit `catalog_id` im Antrag). `409` bei vorhandenem Zugriff, offenem Antrag oder einem Eintrag, der neu geprüft werden muss. |
 | `GET /admin/catalog` | Pflegbare Einträge (Admins alle, Anbieter die ihrer Gruppe), wählbare Anbietergruppen, alle Gruppen für die Sichtbarkeit, Inhaltstypen, Kategorien. |
 | `GET /admin/catalog/candidates?type=` | Objekte, die die Person aufnehmen darf und die noch nicht im Katalog stehen. |
 | `POST /admin/catalog` | Eintrag anlegen: `item_type`, `object_id`, `title`, `summary`, `description`, `category`, `tags`, `provider_group_id`, `visibility` (`["*"]` = alle), `version`, `status` (`draft`, `published`, `deprecated`). `403` für nicht geprüfte Objekte, `409` wenn das Objekt schon im Katalog steht. |
-| `PUT /admin/catalog/{id}` | Eintrag ändern, gleicher Body. Art und Objekt bleiben fest (`400`). |
+| `PUT /admin/catalog/{id}` | Eintrag ändern, gleicher Body. Art und Objekt bleiben fest (`400`). Weicht das Objekt vom geprüften Stand ab, `409`, außer mit `"reconfirm": true` durch jemanden, der das Objekt aufnehmen darf (setzt den geprüften Stand neu). Pflegeangaben enthalten `review_reason` und `checked_at`. |
 | `DELETE /admin/catalog/{id}` | Eintrag löschen. Erteilte Zugriffe bleiben. |
+
+`GET /self-service/api/sidebar` (ab 2.0.0-phase1.1) liefert für `loader.js` nur `{"enabled", "label"}`.
 
 Zugriffsanträge aus dem Katalog erscheinen in `GET /requests` mit `kind: "access"`, `target_type` = Inhaltstyp, `target_id` = Eintrag, dazu `catalog_id`, `object_id`, `item_label`, `personal`, `version`. Freigeben und Ablehnen wie bei allen Anträgen.
 

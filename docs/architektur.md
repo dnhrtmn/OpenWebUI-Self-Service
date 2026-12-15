@@ -281,8 +281,10 @@ Tabelle `selfservice_catalog` (ab 2.0): Katalog „Plugins“.
 | `open_for` | JSON | Phase 2: Gruppen, die ohne Antrag hinzufügen dürfen |
 | `version`, `status` | Text | Version des Eintrags, `draft`, `published` oder `deprecated` |
 | `created_by`, `updated_by`, `created_at`, `updated_at` | Text, BigInteger | Pflege |
+| `baseline` | JSON | geprüfter Stand: `owner`, `sha256` (Fingerabdruck), `at`, `by` (ab 2.0.0-phase1.1) |
+| `review_reason` | Text | gesetzt = „neu prüfen“, Eintrag ausgeblendet (ab 2.0.0-phase1.1) |
 
-Anträge der Art `access` speichern in `target_type` den Inhaltstyp, in `target_id` den Eintrag und in `payload` `catalog_id`, `object_id`, `personal`, `provider_group_id`, `version`, nach der Freigabe `granted`. Ein offener Antrag je Person und Eintrag: Unique-Index `uq_wss_open_access`.
+Anträge der Art `access` speichern in `target_type` den Inhaltstyp, in `target_id` den Eintrag und in `payload` `catalog_id`, `object_id`, `personal`, `provider_group_id` (zum Antragszeitpunkt, nur Audit; zuständig ist die aktuelle Gruppe des Eintrags), `version`, nach der Freigabe `granted`. Konnektor-Anträge aus dem Katalog tragen zusätzlich `catalog_id`. Ein offener Antrag je Person und Eintrag: Unique-Index `uq_wss_open_access`.
 
 Tabelle `selfservice_state` (ab 0.7.0): Schlüssel-Wert-Speicher, damit nur eine Replica eine Meldung verschickt (z. B. `policy` mit dem Fingerabdruck der letzten Abweichungen, `recert:<Konnektor>` mit dem Zeitpunkt der letzten Erinnerung).
 

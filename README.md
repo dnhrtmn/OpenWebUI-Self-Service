@@ -13,7 +13,7 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 2.0.0-phase1 (Vorabversion): Katalog „Plugins“ mit Eintrag in der Seitenleiste, Phase 1 des Plans für Version 2. Stabil freigegeben ist 1.0.0 ([docs/sicherheit.md](docs/sicherheit.md)). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 92 von 92 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Smoke-Tests gegen nachgebaute Schnittstellen (309 Checks je Profil) und CI bei jedem Push.
+> **Status:** Version 2.0.0-phase1.1 (Vorabversion): Katalog „Plugins“ mit Eintrag in der Seitenleiste, Phase 1 des Plans für Version 2 mit den Korrekturen aus dem Code-Review. Stabil freigegeben ist 1.0.0 ([docs/sicherheit.md](docs/sicherheit.md)). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 100 von 100 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Smoke-Tests gegen nachgebaute Schnittstellen (331 bzw. 332 Checks je Profil) und CI bei jedem Push.
 
 ## Warum so und nicht nativ?
 

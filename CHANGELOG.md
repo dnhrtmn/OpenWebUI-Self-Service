@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0-phase1.1 – 2026-12-15 (Korrekturen aus dem Code-Review der Phase 1)
+
+Umgesetzt ist der Block „Vor dem Merge“ aus dem Code-Review vom 15.12.2026, dazu der schlanke Endpunkt für die Seitenleiste.
+
+- **S01 Sichtbarkeit als Grenze:** Gruppenanträge nur für Gruppen, die den Eintrag sehen dürfen; Teams nur bei Einträgen für alle. Geprüft beim Antrag und bei der Freigabe (Sichtbarkeit inzwischen eingeschränkt: `409`). Das Formular bietet nur zulässige Zielgruppen an.
+- **S02 Eine Zuständigkeit:** Sehen, Ablehnen und Freigeben richten sich nach der aktuellen Anbietergruppe des Eintrags. Der Wert vom Antragszeitpunkt bleibt im Payload für das Audit. Wechselt die Gruppe, bekommt die neue eine Nachricht über offene Anträge.
+- **S03 Geprüfter Stand:** Jeder Eintrag speichert Owner und Fingerabdruck des Objekts (Modell, Skill, Tool, Prompt-Vorlage; Wissensdatenbanken nur den Owner). Weicht das Objekt ab, wird der Eintrag beim Ansehen, Hinzufügen, Freigeben oder stündlich in der Wartung als „neu prüfen“ markiert, ausgeblendet und die Anbietergruppe benachrichtigt. Wieder sichtbar nach Speichern mit „Objekt erneut geprüft“ durch jemanden, der das Objekt aufnehmen darf. Neue Spalten `baseline` und `review_reason`, Migration beim Start.
+- **S04 Konnektoren:** Anträge aus dem Katalog speichern `catalog_id`; bei der Freigabe gelten die Katalogbedingungen (veröffentlicht, sichtbar, Zielgruppen). Anträge über den Reiter „Konnektoren“ bleiben unabhängig.
+- **S05 Anbieterrechte:** Nur Gruppen in `catalog_provider_group_ids` gelten als Anbieter, auch beim Entscheiden. Steht die Gruppe eines Eintrags nicht mehr dort, entscheidet die zentrale Freigabe.
+- **S07/P01 Seitenleiste:** neuer Endpunkt `/api/sidebar` (nur Schalter und Beschriftung). `loader.js` fragt nach einem vorübergehenden Fehler nach 10 Sekunden erneut, sonst alle 5 Minuten; der bisherige Stand bleibt bei Fehlern stehen.
+- **Tests:** Smoke-Tests 331 (0.13) bzw. 332 (0.14), neu 23 Regressionstests für die Berechtigungsfälle. Integrationstests je 100 von 100 gegen Open WebUI 0.13.0 und 0.14.0, darunter die Migration einer 2.0.0-phase1-Datenbank. Der Integrationslauf wartet jetzt auf den Code-Hash, nicht nur auf die Version.
+
+Bewusst für Phase 2 (laut Review): Rezertifizierung der Katalogzugriffe (S06), robusterer DOM-Einstieg (S08), File-Lock (S09), Link „in eigener Seite öffnen“ (S10), Race Conditions der Suche (S11), Barrierefreiheit des Overlays (S12), SQL-Filterung des Katalogs.
+
 ## 2.0.0-phase1 – 2026-12-15 (Katalog „Plugins“, Phase 1)
 
 Phase 1 aus dem Plan „Version 2: Integrierter Marktplatz“: ein Schaufenster auf geprüfte Objekte, die es in Open WebUI schon gibt. Hinzufügen gibt Lesezugriff nach einem Antrag. Kopiert, installiert oder geladen wird nichts.

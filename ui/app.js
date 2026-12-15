@@ -478,14 +478,16 @@ function installNode(d){
   if(!d.install.possible){w.appendChild(el('p',d.install.reason||'Hinzufügen ist nicht möglich.','muted'));return w;}
   if(d.state==='requested'){w.appendChild(el('p','Ihr Antrag läuft. Sie werden über die Entscheidung informiert, den Stand sehen Sie unter „Meine Anträge“.','muted'));return w;}
   const forMe=d.state!=='added';
-  const auds=me.audiences.filter(function(a){return !d.install.groups_only||a.type==='group';});
+  const auds=d.install.audiences||[];  // nur Zielgruppen, die den Eintrag sehen dürfen (vom Server, S01)
   w.appendChild(el('strong',forMe?'Hinzufügen':'Für Gruppen beantragen'));
-  if(!forMe)w.appendChild(el('p','Sie haben bereits Zugriff. Zusätzlich können Sie ihn für eigene Gruppen'+(d.install.groups_only?'':' oder Teams')+' beantragen.','muted small'));
+  const teams=!(d.install.groups_only||d.install.groups_limited);
+  if(!forMe)w.appendChild(el('p','Sie haben bereits Zugriff. Zusätzlich können Sie ihn für eigene Gruppen'+(teams?' oder Teams':'')+' beantragen.','muted small'));
+  if(d.install.groups_limited&&auds.length)w.appendChild(el('p','Der Eintrag ist nur für bestimmte Gruppen sichtbar. Beantragen lässt er sich nur für diese.','muted small'));
   if(!forMe&&!auds.length){w.appendChild(el('p','Sie sind in keiner Gruppe.','muted small'));return w;}
   const opts=el('div',null,'groups'),gbox=el('div',null,'groups');gbox.hidden=forMe;
   const radio=function(val,label,checked){const l=el('label');const i=el('input');i.type='radio';i.name='pl-for';i.value=val;i.checked=checked;
     i.onchange=function(){gbox.hidden=val==='me';};l.appendChild(i);l.appendChild(document.createTextNode(' '+label));opts.appendChild(l);};
-  if(forMe){radio('me','nur für mich',true);if(auds.length)radio('groups','für Gruppen'+(d.install.groups_only?'':' / Teams'),false);w.appendChild(opts);}
+  if(forMe){radio('me','nur für mich',true);if(auds.length)radio('groups','für Gruppen'+(teams?' / Teams':''),false);w.appendChild(opts);}
   auds.forEach(function(a){const l=el('label');const i=el('input');i.type='checkbox';i.value=a.type+':'+a.id;l.appendChild(i);
     l.appendChild(document.createTextNode(a.name+(a.type==='team'?' (Team)':'')));gbox.appendChild(l);});
   w.appendChild(gbox);
@@ -543,7 +545,8 @@ async function loadCatAdmin(){
     render(box,catAdmin.items,[
       ['Titel',function(x){return x.title;}],
       ['Art',function(x){return x.type_label;}],
-      ['Status',function(x){return el('span',CSTATUS[x.status]||x.status,x.status==='published'?'ok':x.status==='draft'?'muted':'warn');}],
+      ['Status',function(x){if(x.review_reason){const r=el('span','neu prüfen','err');r.title=x.review_reason;return r;}
+        return el('span',CSTATUS[x.status]||x.status,x.status==='published'?'ok':x.status==='draft'?'muted':'warn');}],
       ['Anbieter',function(x){return x.provider||'zentral';}],
       ['Sichtbar für',function(x){return x.visibility_names.join(', ')||'niemanden';}],
       ['Geändert',function(x){return fmt(x.updated_at);}],
@@ -578,6 +581,7 @@ function nameFromObject(){
 async function newEntry(){
   await ensureCatAdmin();catEdit=null;const f=document.getElementById('f-cat');f.reset();f.hidden=false;
   document.getElementById('ct-head').textContent='Neuer Eintrag';delete document.getElementById('ct-name').dataset.touched;
+  document.getElementById('ct-review').hidden=true;document.getElementById('ct-reconfirm-l').hidden=true;
   document.getElementById('ct-type').disabled=false;document.getElementById('ct-object').disabled=false;
   if(catAdmin.provider_groups.length)document.getElementById('ct-provider').value=catAdmin.provider_required?catAdmin.provider_groups[0].id:'';
   catVis(['*']);await loadCandidates();f.scrollIntoView({block:'start'});
@@ -591,7 +595,10 @@ async function editEntry(d){
   document.getElementById('ct-version').value=d.version||'';document.getElementById('ct-summary').value=d.summary||'';
   document.getElementById('ct-desc').value=d.description||'';document.getElementById('ct-cat').value=d.category||'';
   document.getElementById('ct-tags').value=(d.tags||[]).join(', ');document.getElementById('ct-provider').value=d.provider_group_id||'';
-  document.getElementById('ct-status').value=d.status;catVis(d.visibility||['*']);f.scrollIntoView({block:'start'});
+  document.getElementById('ct-status').value=d.status;catVis(d.visibility||['*']);
+  const rv=document.getElementById('ct-review');rv.hidden=!d.review_reason;
+  rv.textContent=d.review_reason?'Neu prüfen: '+d.review_reason+' Der Eintrag ist ausgeblendet, bis jemand das Objekt prüft und mit dem Haken unten speichert.':'';
+  document.getElementById('ct-reconfirm-l').hidden=false;f.scrollIntoView({block:'start'});
 }
 document.getElementById('ct-new').addEventListener('click',function(){newEntry();});
 document.getElementById('ct-cancel').addEventListener('click',function(){document.getElementById('f-cat').hidden=true;catEdit=null;});
@@ -608,7 +615,7 @@ document.getElementById('f-cat').addEventListener('submit',async function(ev){
     title:val('ct-name'),summary:val('ct-summary'),description:val('ct-desc'),category:val('ct-cat'),
     tags:val('ct-tags').split(',').map(function(x){return x.trim();}).filter(Boolean),
     provider_group_id:document.getElementById('ct-provider').value||'',visibility:all?['*']:groups,
-    version:val('ct-version'),status:document.getElementById('ct-status').value};
+    version:val('ct-version'),status:document.getElementById('ct-status').value,reconfirm:!!catEdit&&document.getElementById('ct-reconfirm').checked};
   if(!body.object_id){msg('Bitte ein Objekt wählen.',true);return;}
   try{
     if(catEdit)await api('/admin/catalog/'+encodeURIComponent(catEdit.id),{method:'PUT',body:JSON.stringify(body)});

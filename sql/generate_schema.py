@@ -33,9 +33,10 @@ def render() -> str:
     for t in tables:
         ddl = str(CreateTable(t, if_not_exists=True).compile(dialect=d)).strip()
         out += [ddl + ";", ""]
-    out.append("-- Upgrade von Versionen vor 0.4")
-    for col, typ in m._ADDED_COLUMNS.items():
-        out.append(f'ALTER TABLE {m.T.name} ADD COLUMN IF NOT EXISTS "{col}" {typ};')
+    out.append("-- Spalten, die nach dem ersten Anlegen dazukamen (Anträge: vor 0.4, Katalog: 2.0.0-phase1)")
+    for table, added in m._ADDED:
+        for col, typ in added.items():
+            out.append(f'ALTER TABLE {table.name} ADD COLUMN IF NOT EXISTS "{col}" {typ};')
     out += ["", "-- Indizes, darunter die partiellen Unique-Indizes auf offene Anträge (ab 0.7)"]
     for t in tables:
         for idx in sorted(t.indexes, key=lambda i: i.name):

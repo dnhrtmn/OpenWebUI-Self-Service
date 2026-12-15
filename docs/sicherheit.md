@@ -20,6 +20,19 @@ Der Katalog vergibt nur Lesezugriffe auf Objekte, die schon geprüft sind, und b
 
 Offen für Phase 2: Hinzufügen ohne Antrag nur für `open_for`, Entfernen eigener Zugriffe, Überwachung der Zahl der Grants je Objekt, Hinweis auf Einträge ohne Pflege seit 180 Tagen.
 
+### Code-Review der Phase 1 (15.12.2026), umgesetzt in 2.0.0-phase1.1
+
+| Nr. | Befund | Umsetzung | Nachweis |
+|---|---|---|---|
+| S01 | Sichtbarkeit lässt sich über Gruppenanträge unterlaufen | Sichtbarkeit ist eine Grenze: Zielgruppen nur aus der Sichtbarkeit, Teams nur bei „alle“; geprüft beim Antrag und bei der Freigabe | Smoke- und Integrationstest |
+| S02 | Zuständigkeit nach Wechsel der Anbietergruppe uneinheitlich | Sehen, Ablehnen, Freigeben nach der aktuellen Gruppe des Eintrags, Wert vom Antrag nur für das Audit, Nachricht an die neue Gruppe | Smoke- und Integrationstest |
+| S03 | Geprüfter Stand nicht dauerhaft gebunden | Owner und Fingerabdruck je Eintrag; Abweichung markiert „neu prüfen“, blendet aus, benachrichtigt; erneute Prüfung nur durch Berechtigte | Smoke- und Integrationstest |
+| S04 | Konnektor-Anträge umgehen den Katalog | `catalog_id` im Antrag, Katalogbedingungen bei der Freigabe | Smoke- und Integrationstest |
+| S05 | Entfernte Anbietergruppe behält Rechte | Anbieterrechte nur für Gruppen in `catalog_provider_group_ids`, sonst zentrale Freigabe | Smoke-Test |
+| S07 | Ein Fehler blendet die Seitenleiste dauerhaft aus | Erneute Abfrage nach 10 s bzw. 5 min, schlanker Endpunkt `/api/sidebar` | Smoke-Test, Browser-Test mit simuliertem 503 |
+
+Für Phase 2 vorgesehen: S06 Rezertifizierung der Katalogzugriffe, S08 DOM-Einstieg, S09 File-Lock, S10 Link „in eigener Seite öffnen“ im Overlay, S11 Race Conditions der Suche, S12 Barrierefreiheit, SQL-Filterung des Katalogs. Die Review empfiehlt außerdem, vor einer breiten Delegation an Fachbereiche Entwickeln, Sicherheitsprüfung, Veröffentlichen und Datenzugriff zu trennen; bis dahin bleibt die Anbietergruppe ein kleiner, vertrauenswürdiger Kreis.
+
 ## Stabilisierung (1.0.0)
 
 Leitlinie der Bewertung: wenige Befunde mit hohem realem Schadenspotenzial und geringem Aufwand beheben, komplexere Risiken über Konfiguration, vorhandene Plattformkomponenten und klare Zuständigkeiten abdecken. Die Function soll keine eigene Governance-Plattform werden.

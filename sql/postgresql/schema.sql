@@ -1,4 +1,4 @@
--- Workspace Self-Service 2.0.0-phase1: Tabellen und Indizes für PostgreSQL.
+-- Workspace Self-Service 2.0.0-phase1.1: Tabellen und Indizes für PostgreSQL.
 -- Erzeugt mit sql/generate_schema.py, nicht von Hand ändern.
 -- Idempotent: kann bei jedem Update erneut eingespielt werden.
 -- Bei gesetztem DATABASE_SCHEMA vorher: SET search_path TO <schema>;
@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS selfservice_catalog (
 	updated_by TEXT, 
 	created_at BIGINT NOT NULL, 
 	updated_at BIGINT NOT NULL, 
+	baseline JSON, 
+	review_reason TEXT, 
 	PRIMARY KEY (id), 
 	CONSTRAINT uq_wss_catalog_object UNIQUE (item_type, object_id)
 );
@@ -72,11 +74,13 @@ CREATE TABLE IF NOT EXISTS selfservice_state (
 	PRIMARY KEY (key)
 );
 
--- Upgrade von Versionen vor 0.4
+-- Spalten, die nach dem ersten Anlegen dazukamen (Anträge: vor 0.4, Katalog: 2.0.0-phase1)
 ALTER TABLE kb_selfservice_request ADD COLUMN IF NOT EXISTS "kind" TEXT;
 ALTER TABLE kb_selfservice_request ADD COLUMN IF NOT EXISTS "target_type" TEXT;
 ALTER TABLE kb_selfservice_request ADD COLUMN IF NOT EXISTS "target_id" TEXT;
 ALTER TABLE kb_selfservice_request ADD COLUMN IF NOT EXISTS "payload" JSON;
+ALTER TABLE selfservice_catalog ADD COLUMN IF NOT EXISTS "baseline" JSON;
+ALTER TABLE selfservice_catalog ADD COLUMN IF NOT EXISTS "review_reason" TEXT;
 
 -- Indizes, darunter die partiellen Unique-Indizes auf offene Anträge (ab 0.7)
 CREATE INDEX IF NOT EXISTS ix_kb_selfservice_request_status ON kb_selfservice_request (status);

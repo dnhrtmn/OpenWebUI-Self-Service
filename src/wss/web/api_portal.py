@@ -51,6 +51,13 @@ def _routes_portal(router, prefix: str) -> None:
             "plugins_label": _sidebar_label(v),
         }
 
+    @router.get(f"{prefix}/api/sidebar", include_in_schema=False)
+    async def sidebar(user=Depends(_active_user)):
+        # Schlank für loader.js (P01): nur ob der Eintrag erscheint und wie er heißt. Das Skript fragt
+        # alle fünf Minuten nach, /api/me wäre dafür zu teuer (Gruppen, Zuständigkeiten, Katalog).
+        v, _ = await _settings()
+        return {"enabled": bool(v.get("sidebar_enabled")), "label": _sidebar_label(v)}
+
     # ---- Konnektor-Katalog ----
     @router.get(f"{prefix}/api/connectors", include_in_schema=False)
     async def connectors(user=Depends(_active_user)):
