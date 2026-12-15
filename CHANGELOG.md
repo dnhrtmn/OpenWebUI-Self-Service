@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.0-spike – 2026-12-15 (Spike: Eintrag „Plugins“ in der Seitenleiste)
+
+Erster Schritt zum Marktplatz aus dem Plan „Version 2: Integrierter Marktplatz“. Prüft das einzige echte technische Risiko: einen eigenen Eintrag in der Oberfläche von Open WebUI, ohne Open WebUI zu ändern. Standardmäßig aus.
+
+- **Seitenleiste:** Valves `sidebar_enabled` (Standard aus) und `sidebar_label` (Standard „Plugins“). Die Function hängt einen markierten Block an `static/loader.js` an, das Skript zeigt den Eintrag nach „Workspace“, eingeklappt, ausgeklappt und in der Schublade auf dem Handy.
+- **Overlay:** Klick öffnet das Portal mit dem neuen Reiter „Plugins“ (noch Platzhalter) über dem Chat. Mit `XFRAME_OPTIONS=DENY` öffnet sich eine eigene Seite.
+- **Mehrere Replicas:** Schreiben beim Start, bei Änderungen und jede Minute im Wartungs-Task, Entfernen beim Deaktivieren. Health meldet `sidebar` je Replica und die Warnung `sidebar_not_installed`.
+- **Portal-Header:** `frame-ancestors 'self'` und `X-Frame-Options: SAMEORIGIN` statt `'none'`/`DENY`, damit das Overlay funktioniert. Fremde Seiten können das Portal weiter nicht einrahmen.
+- **Build:** `ui/loader.js` wird zur Konstante `_LOADER_JS`, mit Prüfung des Platzhalters und `node --check`.
+- **Tests:** Smoke-Tests 261 je Profil (neu: 14 zur Seitenleiste), Build-Tests 17, Integrationstests mit Browser gegen Open WebUI 0.13.0 und 0.14.0 je 71 von 71. Zusätzlich von Hand geprüft: Neustart einer Replica, `XFRAME_OPTIONS=DENY`, Deaktivieren und Aktivieren über zwei Replicas.
+
 ## 1.0.0 – 2026-12-13 (Stabilisierung)
 
 Umsetzung des pragmatischen Backlogs aus der Aufwand-Nutzen-Bewertung des Security-Reviews: wenige Befunde mit hohem realem Risiko beheben, keine neue Plattform bauen. Keine neuen Tabellen, Spalten oder Valves.

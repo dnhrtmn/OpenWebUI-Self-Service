@@ -1,7 +1,7 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 1.0.0
+version: 2.0.0-spike
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
@@ -88,7 +88,7 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "1.0.0"
+VERSION = "2.0.0-spike"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
@@ -98,6 +98,7 @@ PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "g
 RECOVERY_AFTER = 600  # Sekunden in "approving", danach gilt eine Freigabe als unterbrochen
 MAINT_INTERVAL = 600  # Abgleich hängender Freigaben
 MAINT_HOURLY = 3600  # Drift-Erkennung und Compliance-Check
+SIDEBAR_INTERVAL = 60  # Sekunden: Block in static/loader.js je Replica prüfen
 MAINT_START_DELAY = 30
 MAINTENANCE_ENABLED = True  # Tests schalten den Hintergrund-Task ab
 ANALYZE_TIMEOUT = 10
@@ -123,7 +124,7 @@ TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 _STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": {}, "table_ready": False,
                 "valves_error": None, "prefix_error": None, "core_handler": None, "code_sha256": None,
                 "names": {}, "policy": None, "unique_indexes": None, "schema_error": None, "resp": {},
-                "maintenance": None}
+                "maintenance": None, "sidebar": None}
 _RATE: dict = {}  # Rate-Limit ohne Redis: {(bucket, user, minute): count} je Replica
 _FALLBACK_ID = re.sub(r"^function_(.+?)(_[0-9a-f]{32})?$", r"\1", __name__)
 
@@ -485,6 +486,104 @@ def _kind_enabled(kind: str, v: dict) -> bool:
 
 
 # ===========================================================================
+# src/wss/sidebar.py
+# ===========================================================================
+# Eintrag „Plugins“ in der Seitenleiste von Open WebUI (ab 2.0).
+#
+# Open WebUI lädt auf jeder Seite /static/loader.js, eine Datei für Anpassungen, die es bei jedem
+# Start neu aus dem Frontend kopiert. Die Function hängt dort einen markierten Block an, den
+# tools/build.py aus ui/loader.js erzeugt. Das Skript zeigt den Eintrag, wenn /api/me antwortet
+# (Portal an, Person angemeldet), und öffnet das Portal als Overlay.
+#
+# Jede Replica hat ihr eigenes Static-Verzeichnis. Geschrieben wird beim Start (das Event kommt auf
+# jeder Replica), bei Änderungen an der Function und im Wartungs-Task, entfernt beim Deaktivieren.
+
+
+# import hashlib
+import json
+import os
+from pathlib import Path
+# from typing import Optional
+
+# from .core import _STATE, log
+# from .settings import _clean_prefix
+
+SIDEBAR_BEGIN = "/* openwebui-self-service:begin */"
+SIDEBAR_END = "/* openwebui-self-service:end */"
+SIDEBAR_LABEL_MAX = 40
+
+
+def _static_dir() -> Optional[Path]:
+    try:
+        from open_webui.config import STATIC_DIR
+
+        return Path(STATIC_DIR)
+    except Exception:
+        return None
+
+
+def _strip_sidebar(text: str) -> str:
+    """Alle eigenen Blöcke entfernen, alles andere in loader.js bleibt, wie es ist."""
+    while SIDEBAR_BEGIN in text and SIDEBAR_END in text[text.index(SIDEBAR_BEGIN):]:
+        a = text.index(SIDEBAR_BEGIN)
+        b = text.index(SIDEBAR_END, a) + len(SIDEBAR_END)
+        head, tail = text[:a].rstrip("\n"), text[b:].lstrip("\n")
+        text = head + ("\n" if head and tail else "") + tail
+    return text + ("\n" if text and not text.endswith("\n") else "")
+
+
+def _sidebar_label(v: dict) -> str:
+    label = " ".join(str(v.get("sidebar_label") or "").split())[:SIDEBAR_LABEL_MAX]
+    return label or "Plugins"
+
+
+def _sidebar_block(prefix: str, label: str) -> str:
+    # Nur Präfix und Beschriftung, JSON-escaped (ensure_ascii, kein "</"), sonst steht der Code fest im Bundle.
+    cfg = json.dumps({"prefix": prefix, "label": label}).replace("</", "<\\/")
+    return f"{SIDEBAR_BEGIN}\n{_LOADER_JS.replace('__WSS_CONFIG__', cfg)}{SIDEBAR_END}\n"  # noqa: F821, _LOADER_JS baut tools/build.py
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Erst eine Nachbardatei schreiben, dann umbenennen: Browser lesen nie eine halbe Datei."""
+    tmp = path.with_name(f".{path.name}.wss-{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _sidebar_sync(v: dict, active: bool) -> dict:
+    """Block schreiben oder entfernen, je nach Valves und Aktiv-Status. Ergebnis steht in _STATE["sidebar"]."""
+    want = bool(active and v.get("portal_enabled", True) and v.get("sidebar_enabled"))
+    static = _static_dir()
+    status = {"enabled": want, "installed": False, "static_dir": str(static) if static else None, "error": None,
+              "sha256": None}
+    try:
+        loader = static / "loader.js" if static is not None and static.is_dir() else None
+        if loader is None:
+            if want:
+                raise FileNotFoundError("Static-Verzeichnis von Open WebUI nicht gefunden")
+        else:
+            current = loader.read_text(encoding="utf-8") if loader.exists() else ""
+            new = _strip_sidebar(current)
+            if want:
+                block = _sidebar_block(_STATE.get("prefix") or _clean_prefix(v.get("route_prefix")), _sidebar_label(v))
+                new = (new.rstrip("\n") + "\n\n" if new.strip() else "") + block
+                status["sha256"] = hashlib.sha256(block.encode()).hexdigest()
+            if new != current:
+                _write_atomic(loader, new)
+            status["installed"] = want
+    except Exception as e:  # z. B. schreibgeschütztes Static-Verzeichnis: Portal läuft weiter, Health warnt
+        status["error"] = f"{type(e).__name__}: {e}"[:300]
+        if (_STATE.get("sidebar") or {}).get("error") != status["error"]:
+            log.warning("self-service: Seitenleiste nicht aktualisiert: %s", status["error"])
+    _STATE["sidebar"] = status
+    return status
+
+
+# ===========================================================================
 # src/wss/access.py
 # ===========================================================================
 # Rollen, Zuständigkeiten und Zielgruppen.
@@ -694,7 +793,7 @@ async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], 
 # Bearer-Pflicht für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit.
 
 # import hashlib
-import json
+# import json
 # import time
 # from typing import Optional
 
@@ -2537,15 +2636,17 @@ async def _purge(v: dict) -> int:
 # ===========================================================================
 # Hintergrund-Task je Replica.
 #
-# Alle MAINT_INTERVAL Sekunden: Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
+# Jede Minute (SIDEBAR_INTERVAL): Eintrag in der Seitenleiste prüfen. Alle MAINT_INTERVAL Sekunden:
+# Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
 # Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check
 # und Aufbewahrung.
 
 # import asyncio
 # import time
 
-# from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, _STATE, log, _now
+# from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, SIDEBAR_INTERVAL, _STATE, log, _now
 # from ..settings import _kind_enabled, _settings
+# from ..sidebar import _sidebar_sync
 # from ..recert import _recert_remind, _resume_revocations
 # from .recovery import _reconcile
 # from .drift import _check_connector_grants, _sweep_share_drift
@@ -2569,20 +2670,23 @@ async def _maintenance_once(v: dict, hourly: bool) -> dict:
 
 async def _maintenance_loop() -> None:
     await asyncio.sleep(MAINT_START_DELAY)
-    last_hourly = 0.0
+    last_run = last_hourly = -float("inf")
     while True:
         try:
             v, active = await _settings()
-            if active:
+            # Seitenleiste jede Minute: Valves-Änderungen kommen nur auf einer Replica als Event an.
+            _sidebar_sync(v, active)
+            if active and time.monotonic() - last_run >= MAINT_INTERVAL:
                 hourly = time.monotonic() - last_hourly >= MAINT_HOURLY
                 await _maintenance_once(v, hourly)
+                last_run = time.monotonic()
                 if hourly:
-                    last_hourly = time.monotonic()
+                    last_hourly = last_run
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning("self-service: Wartung fehlgeschlagen: %s", e)
-        await asyncio.sleep(MAINT_INTERVAL)
+        await asyncio.sleep(SIDEBAR_INTERVAL)
 
 
 def _start_maintenance(app) -> None:
@@ -2633,6 +2737,9 @@ async def _health() -> tuple[int, dict]:
             warnings.append("revocation_stuck")
     except Exception as e:
         log.warning("self-service: Health ohne Entzugsstatus: %s", e)
+    sidebar = _STATE["sidebar"] or {}
+    if sidebar.get("enabled") and not sidebar.get("installed"):
+        warnings.append("sidebar_not_installed")
     policy = _STATE["policy"]
     if policy and policy["violations"]:
         warnings.append("policy_violations")
@@ -2648,6 +2755,8 @@ async def _health() -> tuple[int, dict]:
         "policy_violations": len(policy["violations"]) if policy else None,
         "policy_checked_at": policy["checked_at"] if policy else None,
         "maintenance_at": (_STATE["maintenance"] or {}).get("at"),
+        "sidebar": {"enabled": bool(sidebar.get("enabled")), "installed": bool(sidebar.get("installed")),
+                    "sha256": sidebar.get("sha256")},
         "ts": _now(),
     }
     return (503 if problems else 200), body
@@ -2844,16 +2953,17 @@ from open_webui.utils.auth import bearer_security, get_current_user
 
 
 def _page_headers(nonce: str) -> dict:
-    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce, keine Einbettung in fremde Frames.
+    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce. Einbetten nur von derselben Herkunft
+    # (ab 2.0: Overlay aus der Seitenleiste), fremde Seiten können das Portal nicht einrahmen.
     return {
         "Cache-Control": "no-store",
         "Content-Security-Policy": (
             f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
-            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
         ),
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
-        "X-Frame-Options": "DENY",
+        "X-Frame-Options": "SAMEORIGIN",
     }
 
 
@@ -2907,6 +3017,7 @@ from fastapi import Depends, HTTPException, Request
 
 # from ..core import CONFIRM_KINDS, KINDS
 # from ..settings import _kind_enabled, _settings
+# from ..sidebar import _sidebar_label
 # from ..access import (
 #     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
 # )
@@ -2940,6 +3051,8 @@ def _routes_portal(router, prefix: str) -> None:
             "connector_reviewers": v.get("connector_reviewers", "admins"),
             "is_admin": user.role == "admin",
             "confirm_kinds": list(CONFIRM_KINDS),
+            "plugins": bool(v.get("sidebar_enabled")),
+            "plugins_label": _sidebar_label(v),
         }
 
     # ---- Konnektor-Katalog ----
@@ -3264,6 +3377,7 @@ def _routes_admin(router, prefix: str) -> None:
                 "policy": _STATE["policy"],
                 "approving": await _count(T.c.status == "approving"),
                 "schema_error": _STATE["schema_error"], "maintenance": _STATE["maintenance"],
+                "sidebar": _STATE["sidebar"],
                 "share_mode": v.get("share_mode"), "retention_days": v.get("retention_days"),
                 "share_drift_action": v.get("share_drift_action")}
 
@@ -3488,6 +3602,7 @@ from open_webui.events import EVENTS
 # from .core import KINDS, _STATE, log
 # from .db import _ensure_table
 # from .settings import _clean_prefix, _kind_enabled, _settings
+# from .sidebar import _sidebar_sync
 # from .ops.drift import _check_connector_grants, _check_share_drift
 # from .ops.policy import _policy_check
 # from .ops.maintenance import _start_maintenance
@@ -3501,6 +3616,7 @@ async def _init(app, valves: dict, force: bool = False) -> None:
     prefix = _clean_prefix(valves.get("route_prefix"))
     _mount(app, prefix)
     _STATE.update(mounted=True, prefix=prefix, cache={})
+    _sidebar_sync((await _settings())[0], active=True)  # gespeicherte Valves; ungültige schalten den Eintrag ab
     _start_maintenance(app)
     log.info("self-service bereit unter %s (guard=%s/%s, arten=%s)", prefix, valves["guard_native_create"],
              valves["guard_mode"], ",".join(k for k in KINDS if _kind_enabled(k, valves)))
@@ -3510,6 +3626,8 @@ class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
         portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
+        sidebar_enabled: bool = Field(default=False, description="Ab 2.0 (Spike): Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
+        sidebar_label: str = Field(default="Plugins", description="Beschriftung des Eintrags in der Seitenleiste, höchstens 40 Zeichen.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
         enable_share: bool = Field(default=True, description="Freigabe-Anträge für eigene Objekte (Teilen mit Gruppen/Teams), Typen siehe share_types.")
         share_types: str = Field(default="model", description="Kommagetrennt: model, skill. Skills standardmäßig nicht, sie laufen über die Einreichung.")
@@ -3565,6 +3683,7 @@ class Event:
             return
         if own and name in ("function.disable_started", "function.disabling"):
             _STATE["cache"] = {}
+            _sidebar_sync(valves, active=False)  # andere Replicas: das Skript blendet den Eintrag aus, die Wartung räumt auf
             return
         if not _STATE["mounted"]:  # Code-Update ohne Neustart
             await _init(__app__, valves)
@@ -3637,13 +3756,16 @@ dl.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:8px
 .toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.toolbar input[type=text]{flex:1;min-width:200px}
 .toolbar label{display:inline-flex;gap:6px;font-weight:400;margin:0}
 details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
+.embedded .back{display:none}.embedded main{padding-top:8px}
 </style></head><body><main>
-<p><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
+<p class="back"><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
 <h1>Self-Service</h1>
 <p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle, Tool- und Skill-Einreichungen sowie Zugriff auf Konnektoren. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
 <nav id="tabs"></nav>
 <div id="msg"></div>
 
+<section data-tab="plugins" hidden><h2 id="pl-title">Plugins</h2>
+<p class="muted">Hier entsteht der Katalog mit gepr&uuml;ften Modellen, Skills, Prompts, Wissensdatenbanken, Konnektoren und Tools. Bis dahin finden Sie Antr&auml;ge und Einreichungen in den anderen Reitern.</p></section>
 <section data-tab="knowledge" hidden><h2>Neue Wissensdatenbank beantragen</h2>
 <p class="muted small">Nach der Freigabe wird die Wissensdatenbank angelegt. Sie werden Eigent&uuml;mer:in und k&ouml;nnen Dokumente hochladen.</p>
 <form id="f-knowledge">
@@ -3735,6 +3857,7 @@ function kindText(it){return it.kind==='share'?('Freigabe '+(TARGET[it.target_ty
 
 function tabs(){
   const t=[];
+  if(me.plugins){t.push(['plugins',me.plugins_label]);document.getElementById('pl-title').textContent=me.plugins_label;}
   if(me.enabled.knowledge)t.push(['knowledge','Wissensdatenbank']);
   if(me.enabled.share&&me.share_types.length)t.push(['share',(me.share_types.indexOf('skill')>=0?'Modell/Skill':'Modell')+' freigeben']);
   if(me.enabled.tool)t.push(['tool','Tool einreichen']);
@@ -4109,13 +4232,190 @@ document.getElementById('sk-check').addEventListener('click',async function(){
   try{const a=await api('/skills/analyze',{method:'POST',body:JSON.stringify(skillBody())});box.textContent='';box.appendChild(analysisNode(a));}
   catch(e){box.textContent=e.message;box.className='err small';}});
 function val(id){return document.getElementById(id).value;}
+// Im Overlay aus der Seitenleiste (ab 2.0): kein Rücklink, Esc schließt das Overlay.
+if(window.self!==window.top){
+  document.body.classList.add('embedded');
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
+}
 (async function(){
   if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
-    show(location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
+    show(location.hash==='#plugins'&&me.plugins?'plugins':location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();
 })();
 </script></body></html>
+"""
+
+
+# ===========================================================================
+# Eintrag in der Seitenleiste aus ui/loader.js, src/wss/sidebar.py schreibt ihn in static/loader.js.
+# ===========================================================================
+_LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Service-Portal (OpenWebUI-Self-Service, ab 2.0).
+// Die Function hängt diesen Block an /static/loader.js an und entfernt ihn beim Deaktivieren.
+// Sichtbar nur, wenn /api/me des Portals antwortet und der Eintrag eingeschaltet ist.
+(() => {
+  if (window.__wssSidebar) return;
+  window.__wssSidebar = true;
+  const CFG = __WSS_CONFIG__;
+  const ATTR = "data-wss-entry";
+  const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9M8 5.25l8 4.5"/></svg>';
+  const state = { token: undefined, allowed: false, embed: true, busy: false };
+
+  // Darf die Person den Eintrag sehen? Einmal je Anmeldung nachfragen.
+  async function check() {
+    const token = localStorage.getItem("token");
+    if (token === state.token || state.busy) return;
+    state.busy = true;
+    try {
+      if (!token) {
+        state.allowed = false;
+      } else {
+        const r = await fetch(CFG.prefix + "/api/me", { headers: { Authorization: "Bearer " + token } });
+        state.allowed = r.ok && (await r.json()).plugins === true;
+        // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
+        const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
+        const csp = r.headers.get("content-security-policy") || "";
+        state.embed = xfo !== "DENY" && !/frame-ancestors\\s+'none'/i.test(csp);
+      }
+    } catch (e) {
+      state.allowed = false;
+    } finally {
+      state.token = token;
+      state.busy = false;
+      schedule();
+    }
+  }
+
+  // Die vorhandene Zeile „Workspace“ (sonst Notizen, Suche, Neuer Chat) als Vorlage nehmen: gleiche Optik in hell und dunkel.
+  function anchor() {
+    const nav = document.getElementById("sidebar");
+    if (!nav) return null;
+    const a = nav.querySelector('a[href="/workspace"], a[href^="/workspace/"]') || nav.querySelector('a[href="/notes"]') ||
+      nav.querySelector("#sidebar-search-button") || nav.querySelector("#sidebar-new-chat-button");
+    return a ? { nav, a } : null;
+  }
+
+  function rowOf(el, nav) {
+    let row = el;
+    while (row.parentElement && row.parentElement !== nav &&
+           row.parentElement.querySelectorAll("a[href], button").length <= 1) row = row.parentElement;
+    return row;
+  }
+
+  function textNode(root, text) {
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) if (text && n.nodeValue.trim() === text) return n;
+    return null;
+  }
+
+  function entry(row, a) {
+    const label = (a.textContent || "").trim();
+    const node = row.cloneNode(true);
+    node.setAttribute(ATTR, "1");
+    [node, ...node.querySelectorAll("[id], [aria-current], [data-sveltekit-preload-data]")].forEach(e => {
+      e.removeAttribute("id"); e.removeAttribute("aria-current"); e.removeAttribute("data-sveltekit-preload-data");
+    });
+    const link = node.matches("a, button") ? node : node.querySelector("a[href], button");
+    node.querySelectorAll("button").forEach(b => { if (b !== link && !b.contains(link)) b.remove(); });
+    if (link) {
+      if (link.tagName === "A") link.setAttribute("href", CFG.prefix + "#plugins");
+      link.setAttribute("aria-label", CFG.label);
+      link.setAttribute("title", CFG.label);
+    }
+    const svg = node.querySelector("svg");
+    if (svg) {
+      const box = document.createElement("div");
+      box.innerHTML = ICON;
+      const icon = box.firstElementChild;
+      if (svg.getAttribute("class")) icon.setAttribute("class", svg.getAttribute("class"));
+      svg.replaceWith(icon);
+    }
+    const t = textNode(node, label);
+    if (t) t.nodeValue = t.nodeValue.replace(label, CFG.label);
+    return node;
+  }
+
+  function inject() {
+    check();
+    const present = document.querySelectorAll("[" + ATTR + "]");
+    if (!state.allowed) { present.forEach(n => n.remove()); return; }
+    const hit = anchor();
+    if (!hit || hit.nav.querySelector("[" + ATTR + "]")) return;
+    try {
+      const row = rowOf(hit.a, hit.nav);
+      row.after(entry(row, hit.a));
+    } catch (e) {
+      console.warn("[Self-Service] Eintrag in der Seitenleiste nicht möglich", e);
+    }
+  }
+
+  let queued = false;
+  function schedule() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; inject(); });
+  }
+
+  // Overlay mit dem Portal (eigene Route, eigene CSP), schließt mit Esc, Klick daneben oder ×.
+  let overlay = null;
+  function onKey(e) { if (e.key === "Escape") { e.preventDefault(); close(); } }
+  function close() {
+    if (!overlay) return;
+    overlay.remove();
+    overlay = null;
+    document.removeEventListener("keydown", onKey, true);
+  }
+  function open() {
+    if (!state.embed) { location.href = CFG.prefix + "#plugins"; return; }
+    if (overlay) return;
+    overlay = document.createElement("div");
+    overlay.setAttribute("data-wss-overlay", "1");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.45);display:flex;" +
+      "align-items:center;justify-content:center;padding:2vh 2vw";
+    const box = document.createElement("div");
+    box.style.cssText = "position:relative;width:min(1200px,100%);height:100%;border-radius:14px;overflow:hidden;" +
+      "box-shadow:0 20px 60px rgba(0,0,0,.35);background:Canvas";
+    const frame = document.createElement("iframe");
+    frame.src = CFG.prefix + "?embed=1#plugins";
+    frame.title = CFG.label;
+    frame.style.cssText = "width:100%;height:100%;border:0;display:block";
+    const x = document.createElement("button");
+    x.type = "button";
+    x.textContent = "×";
+    x.setAttribute("aria-label", "Schließen");
+    x.setAttribute("data-wss-close", "1");
+    x.style.cssText = "position:absolute;top:8px;right:12px;width:32px;height:32px;border:0;border-radius:8px;" +
+      "font-size:22px;line-height:32px;cursor:pointer;background:rgba(127,127,127,.18);color:CanvasText";
+    x.addEventListener("click", close);
+    box.append(frame, x);
+    overlay.append(box);
+    overlay.addEventListener("mousedown", e => { if (e.target === overlay) close(); });
+    document.body.append(overlay);
+    document.addEventListener("keydown", onKey, true);
+    frame.focus();
+  }
+
+  // Esc im Portal (iframe) schließt das Overlay
+  window.addEventListener("message", e => {
+    if (e.origin === location.origin && e.data && e.data.type === "wss-close") close();
+  });
+  // Ein Klick öffnet das Overlay, mit Strg oder Mittelklick bleibt der Link ein normaler Link.
+  const hitOf = e => e.target && e.target.closest && e.target.closest("[" + ATTR + "]");
+  window.addEventListener("click", e => {
+    if (!hitOf(e) || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    open();
+  }, true);
+  window.addEventListener("keydown", e => {
+    if ((e.key === "Enter" || e.key === " ") && hitOf(e)) { e.preventDefault(); e.stopImmediatePropagation(); open(); }
+  }, true);
+
+  new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+  schedule();
+})();
 """

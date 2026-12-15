@@ -44,11 +44,13 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
   "enabled": {"knowledge": true, "share": true, "tool": true, "skill": true},
   "share_types": ["model"],
   "tool_max_kb": 256,
-  "skill_max_kb": 1024
+  "skill_max_kb": 1024,
+  "plugins": false,
+  "plugins_label": "Plugins"
 }
 ```
 
-Teams erscheinen erst ab Open WebUI 0.14.
+Teams erscheinen erst ab Open WebUI 0.14. `plugins` (ab 2.0) zeigt, ob der Eintrag in der Seitenleiste eingeschaltet ist, das Skript in `loader.js` richtet sich danach.
 
 ## `GET /self-service/api/my-items`
 
@@ -250,7 +252,7 @@ Leere `approver_group_id` entfernt die Zuordnung (zentrale Regel). `404` für un
 
 ## `GET /self-service/api/health`
 
-Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`.
+Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`. Ab 2.0 zusätzlich `sidebar` mit `enabled`, `installed` und `sha256` des Blocks in `loader.js` (je Replica), ohne Pfade. Details mit Fehlergrund und Static-Verzeichnis stehen im Admin-Status (`GET /self-service/api/admin/status`, Feld `sidebar`).
 
 ## `POST /self-service/api/requests/{id}/approve`
 

@@ -34,6 +34,7 @@ ap.add_argument("--function", default=os.path.join(os.path.dirname(__file__), ".
 ap.add_argument("--function-id", default="workspace_self_service")
 ap.add_argument("--db-url", default=None)
 ap.add_argument("--keep-going", action="store_true")
+ap.add_argument("--browser", default=None, help="Chrome/Chromium für den Test der Seitenleiste (Playwright), sonst ohne Browser")
 args = ap.parse_args()
 
 A, B = args.a.rstrip("/"), args.b.rstrip("/")
@@ -147,6 +148,7 @@ if not get(A, f"/api/v1/functions/id/{fid}", adm).json().get("is_active"):
     post(A, f"/api/v1/functions/id/{fid}/toggle", adm)
 V08 = tuple(int(x) for x in VERSION.split(".")[:2]) >= (0, 8)
 V10 = tuple(int(x) for x in VERSION.split(".")[:2]) >= (1, 0)
+V20 = tuple(int(x) for x in VERSION.split(".")[:2]) >= (2, 0)
 g_dept = group("Fachbereich Vertrieb", ["emil"])
 VALVES = {"approver_group_ids": g_approve, "maintainer_group_id": g_pflege, "author_group_ids": g_authors,
           "guard_mode": "capture", "enable_tool": True, "enable_skill": True, "rate_limit_per_minute": 0,
@@ -466,6 +468,68 @@ if V10:
                                                       "justification": "x", "audience": [{"type": "group", "id": g_sales}]})
     check("Owner der Kopie (S29): vorab angelegte Kopie wird nicht übernommen", r.status_code == 409
           and "Veröffentlichungskonto" in r.text, r.text)
+
+# ---------------------------------------------------------------------------
+# Seitenleiste „Plugins“ (ab 2.0): Block in static/loader.js je Replica, Overlay im Browser
+# ---------------------------------------------------------------------------
+if V20:
+    MARK = "/* openwebui-self-service:begin */"
+    for base in (A, B):  # Valves auf jeder Replica speichern: das Event kommt nur dort an
+        VALVES.update(sidebar_enabled=True, sidebar_label="Plugins")
+        post(base, f"/api/v1/functions/id/{fid}/valves/update", adm, json=VALVES)
+    time.sleep(16)
+    for name, base in (("A", A), ("B", B)):
+        js = get(base, "/static/loader.js", None).text
+        code, h = health(base)
+        check(f"Seitenleiste {name}: Block in /static/loader.js, Health installiert", js.count(MARK) == 1
+              and '"prefix": "/self-service"' in js and h.get("sidebar", {}).get("installed") is True, h.get("sidebar"))
+    me = get(A, f"{P}/api/me", tok["anna"]).json()
+    check("Seitenleiste: /api/me meldet den Eintrag", me.get("plugins") is True and me.get("plugins_label") == "Plugins", me)
+    r = get(A, P, tok["anna"], cookies={"token": tok["anna"]})
+    check("Seitenleiste: Portal darf nur von derselben Herkunft eingebettet werden",
+          "frame-ancestors 'self'" in r.headers.get("content-security-policy", "")
+          and r.headers.get("x-frame-options") == "SAMEORIGIN", dict(r.headers))
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        sync_playwright = None
+        if args.browser:
+            check("Seitenleiste im Browser: Playwright installiert (pip install playwright)", False)
+    if args.browser and sync_playwright:
+        with sync_playwright() as pw:
+            br = pw.chromium.launch(executable_path=args.browser, args=["--no-sandbox", "--no-proxy-server"])
+            for name, base in (("A", A), ("B", B)):
+                ctx = br.new_context(viewport={"width": 1400, "height": 900})
+                host = base.split("//", 1)[1].split(":")[0]
+                ctx.add_cookies([{"name": "token", "value": tok["anna"], "domain": host, "path": "/"}])
+                ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(tok['anna'])});")
+                pg = ctx.new_page()
+                pg.goto(base + "/", wait_until="domcontentloaded")
+                ok_entry = ok_overlay = ok_close = False
+                try:
+                    pg.wait_for_selector("[data-wss-entry]", timeout=20000)
+                    ok_entry = pg.eval_on_selector("[data-wss-entry]", "e => e.innerText.includes('Plugins') || "
+                                                   "!!e.querySelector('[aria-label=\\'Plugins\\']')")  # eingeklappt: nur Icon
+                    pg.click("[data-wss-entry]")
+                    frame = pg.frame_locator("[data-wss-overlay] iframe")
+                    frame.locator("section[data-tab='plugins']:not([hidden]) h2").wait_for(timeout=20000)
+                    ok_overlay = frame.locator("section[data-tab='plugins'] h2").inner_text() == "Plugins"
+                    pg.screenshot(path=f"/tmp/wss-sidebar-{name}.png")
+                    frame.locator("body").press("Escape")
+                    pg.wait_for_selector("[data-wss-overlay]", state="detached", timeout=5000)
+                    ok_close = True
+                except Exception as e:
+                    print("   Browser:", type(e).__name__, str(e)[:200])
+                check(f"Seitenleiste {name} im Browser: Eintrag „Plugins“, Overlay mit Portal, Esc schließt",
+                      ok_entry and ok_overlay and ok_close, (ok_entry, ok_overlay, ok_close))
+                ctx.close()
+            br.close()
+    for base in (A, B):
+        VALVES["sidebar_enabled"] = False
+        post(base, f"/api/v1/functions/id/{fid}/valves/update", adm, json=VALVES)
+    time.sleep(16)
+    check("Seitenleiste aus: Block auf beiden Replicas entfernt",
+          all(MARK not in get(base, "/static/loader.js", None).text for base in (A, B)))
 
 # ---------------------------------------------------------------------------
 # Rechte-Policy, Rate-Limit über Redis, Deaktivierung

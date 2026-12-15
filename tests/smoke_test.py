@@ -156,7 +156,8 @@ csp = r.headers.get("content-security-policy", "")
 nonce = re.search(r"'nonce-([^']+)'", csp)
 check("Portal: CSP mit Nonce, Skript und Styles tragen sie",
       nonce is not None and f'<script nonce="{nonce.group(1)}">' in r.text and f'<style nonce="{nonce.group(1)}">' in r.text
-      and "frame-ancestors 'none'" in csp and r.headers.get("x-content-type-options") == "nosniff", csp)
+      and "frame-ancestors 'self'" in csp and r.headers.get("x-frame-options") == "SAMEORIGIN"
+      and r.headers.get("x-content-type-options") == "nosniff", csp)
 check("Portal: Nonce je Aufruf neu", nonce.group(1) not in c.get(P, headers=H("u-1")).headers.get("content-security-policy", ""))
 r = c.get("/kb-antrag", follow_redirects=False)
 check("Alter Pfad /kb-antrag leitet aufs Portal", r.status_code == 302 and r.headers["location"] == P)
@@ -1141,6 +1142,80 @@ r = c.post(f"{P}/api/admin/maintenance", headers=H("u-adm"))
 check("Wartung per Admin-Endpunkt", r.status_code == 200 and {"reconciled", "drift", "purged"} <= set(r.json()), r.text)
 check("Wartung: nur Admins", c.post(f"{P}/api/admin/maintenance", headers=H("u-1")).status_code == 403)
 
+
+# Seitenleiste „Plugins“ (2.0, Spike): Block in static/loader.js
+from open_webui import config as OWC  # noqa: E402
+
+static = Path(tempfile.mkdtemp(prefix="wss-static-"))
+OWC.STATIC_DIR = static
+ORIGINAL = "// loader.js von Open WebUI\nconsole.log('owui');\n"
+(static / "loader.js").write_text(ORIGINAL, encoding="utf-8")
+loader = static / "loader.js"
+s0 = mod._sidebar_sync(settings(), True)
+check("Seitenleiste: aus per Standard, loader.js unverändert", loader.read_text() == ORIGINAL and not s0["enabled"]
+      and c.get(f"{P}/api/me", headers=H("u-1")).json()["plugins"] is False, s0)
+F.VALVES.update(sidebar_enabled=True, sidebar_label="Plugins")
+s1 = mod._sidebar_sync(settings(), True)
+txt = loader.read_text()
+check("Seitenleiste: Block angehängt, Inhalt von Open WebUI bleibt", s1["installed"] and txt.startswith(ORIGINAL)
+      and txt.count(mod.SIDEBAR_BEGIN) == 1 and '"prefix": "/self-service"' in txt and "__WSS_CONFIG__" not in txt, s1)
+before = loader.stat().st_mtime_ns
+mod._sidebar_sync(settings(), True)
+check("Seitenleiste: erneutes Schreiben ändert nichts", loader.stat().st_mtime_ns == before and loader.read_text() == txt)
+check("Seitenleiste: keine Zwischendateien im Static-Verzeichnis", sorted(p.name for p in static.iterdir()) == ["loader.js"])
+node = __import__("shutil").which("node")
+if node:
+    nr = subprocess.run([node, "--check", str(loader)], capture_output=True, text=True)
+    check("Seitenleiste: loader.js mit eingesetzter Konfiguration ist gültiges JavaScript", nr.returncode == 0, nr.stderr)
+F.VALVES["sidebar_label"] = "</script><b>" + "x" * 60
+mod._sidebar_sync(settings(), True)
+txt = loader.read_text()
+check("Seitenleiste: Beschriftung escaped und auf 40 Zeichen gekürzt", "</script>" not in txt and "<\\/script>" in txt
+      and mod._sidebar_label(settings()) == ("</script><b>" + "x" * 60)[:40], txt[-300:])
+F.VALVES["sidebar_label"] = "Plugins"
+mod._sidebar_sync(settings(), True)
+me = c.get(f"{P}/api/me", headers=H("u-1")).json()
+check("Seitenleiste: /api/me meldet Eintrag und Beschriftung", me["plugins"] is True and me["plugins_label"] == "Plugins", me)
+hb = c.get(f"{P}/api/health").json()
+check("Seitenleiste: Health meldet installiert, ohne Pfad", hb["sidebar"]["installed"] and hb["sidebar"]["sha256"]
+      and "static_dir" not in hb["sidebar"] and "sidebar_not_installed" not in hb["warnings"], hb.get("sidebar"))
+mod._sidebar_sync(settings(), False)
+check("Seitenleiste: inaktive Function entfernt den Block, Original exakt zurück", loader.read_text() == ORIGINAL)
+mod._sidebar_sync(settings(), True)
+asyncio.run(mod.Event().event({"subject": {"id": "workspace_self_service"}},
+                              __event_name__="function.disabling" if WITH_TEAMS else "function.disable_started",
+                              __app__=app, __id__="workspace_self_service"))
+check("Seitenleiste: Deaktivieren entfernt den Block", loader.read_text() == ORIGINAL)
+F.VALVES["portal_enabled"] = False
+mod._sidebar_sync(settings(), True)
+check("Seitenleiste: Portal aus -> kein Block", loader.read_text() == ORIGINAL)
+F.VALVES["portal_enabled"] = True
+_orig_write = mod._write_atomic
+
+
+def _readonly(path, text):
+    raise PermissionError(13, "Read-only file system", str(path))
+
+mod._write_atomic = _readonly
+s2 = mod._sidebar_sync(settings(), True)
+mod._write_atomic = _orig_write
+hb = c.get(f"{P}/api/health").json()
+st = c.get(f"{P}/api/admin/status", headers=H("u-adm")).json()
+check("Seitenleiste: schreibgeschützt -> Warnung im Health, Details im Admin-Status, Portal läuft",
+      not s2["installed"] and "sidebar_not_installed" in hb["warnings"] and "Read-only" in st["sidebar"]["error"]
+      and c.get(f"{P}/api/me", headers=H("u-1")).status_code == 200, (hb["warnings"], st.get("sidebar")))
+OWC.STATIC_DIR = static / "fehlt"
+s3 = mod._sidebar_sync(settings(), True)
+check("Seitenleiste: Static-Verzeichnis fehlt -> Warnung statt Absturz", not s3["installed"] and "nicht gefunden" in s3["error"])
+OWC.STATIC_DIR = static
+mod._sidebar_sync(settings(), True)
+loader.write_text("// neu von Open WebUI nach Neustart\n", encoding="utf-8")
+mod._STATE["mounted"] = False
+asyncio.run(mod.Event().event({}, __event_name__="system.startup.completed", __app__=app, __id__="workspace_self_service"))
+check("Seitenleiste: Start schreibt den Block wieder (Open WebUI setzt loader.js beim Start zurück)",
+      loader.read_text().count(mod.SIDEBAR_BEGIN) == 1 and loader.read_text().startswith("// neu von Open WebUI"))
+F.VALVES["sidebar_enabled"] = False
+mod._sidebar_sync(settings(), True)
 
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten

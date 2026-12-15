@@ -1,14 +1,16 @@
 """Hintergrund-Task je Replica.
 
-Alle MAINT_INTERVAL Sekunden: Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
+Jede Minute (SIDEBAR_INTERVAL): Eintrag in der Seitenleiste prüfen. Alle MAINT_INTERVAL Sekunden:
+Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
 Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check
 und Aufbewahrung."""
 
 import asyncio
 import time
 
-from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, _STATE, log, _now
+from ..core import MAINT_HOURLY, MAINT_INTERVAL, MAINT_START_DELAY, MAINTENANCE_ENABLED, SIDEBAR_INTERVAL, _STATE, log, _now
 from ..settings import _kind_enabled, _settings
+from ..sidebar import _sidebar_sync
 from ..recert import _recert_remind, _resume_revocations
 from .recovery import _reconcile
 from .drift import _check_connector_grants, _sweep_share_drift
@@ -32,20 +34,23 @@ async def _maintenance_once(v: dict, hourly: bool) -> dict:
 
 async def _maintenance_loop() -> None:
     await asyncio.sleep(MAINT_START_DELAY)
-    last_hourly = 0.0
+    last_run = last_hourly = -float("inf")
     while True:
         try:
             v, active = await _settings()
-            if active:
+            # Seitenleiste jede Minute: Valves-Änderungen kommen nur auf einer Replica als Event an.
+            _sidebar_sync(v, active)
+            if active and time.monotonic() - last_run >= MAINT_INTERVAL:
                 hourly = time.monotonic() - last_hourly >= MAINT_HOURLY
                 await _maintenance_once(v, hourly)
+                last_run = time.monotonic()
                 if hourly:
-                    last_hourly = time.monotonic()
+                    last_hourly = last_run
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning("self-service: Wartung fehlgeschlagen: %s", e)
-        await asyncio.sleep(MAINT_INTERVAL)
+        await asyncio.sleep(SIDEBAR_INTERVAL)
 
 
 def _start_maintenance(app) -> None:

@@ -20,7 +20,7 @@ env_vars() {
 }
 
 replica() {  # A|B Port
-  env_vars; export DATA_DIR="$BASE/data$1"; mkdir -p "$DATA_DIR"
+  env_vars; export DATA_DIR="$BASE/data$1"; mkdir -p "$DATA_DIR"; export STATIC_DIR="$DATA_DIR/static"  # je Replica, wie in Containern
   nohup "$BASE/venv/bin/open-webui" serve --host 127.0.0.1 --port "$2" > "$BASE/owui$1.log" 2>&1 &
   echo $! > "$BASE/owui$1.pid"
   for _ in $(seq 1 90); do curl -fsS "http://127.0.0.1:$2/health" >/dev/null 2>&1 && return 0; sleep 2; done

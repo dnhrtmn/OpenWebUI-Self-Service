@@ -28,6 +28,7 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | Modul | Verwendet |
 |---|---|
 | `open_webui.env` | `DATABASE_SCHEMA` |
+| `open_webui.config` (ab 2.0) | `STATIC_DIR`: Static-Verzeichnis, in dem `loader.js` liegt |
 | `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `EVENTS.CONFIG_TOOL_SERVERS_UPDATED`, `publish_event`; empfangen ab 0.7: `model.updated`, `skill.updated`, `config.tool_servers.updated`, `user.permissions_updated`, `group.updated`, `group.created` |
 | `open_webui.config` (optional) | `DEFAULT_USER_PERMISSIONS` (Compliance-Check) |
 | `open_webui.internal.db` | `get_async_db_context`, `engine` |
@@ -62,5 +63,6 @@ Vor jedem Upgrade von Open WebUI:
 7. **Event-Namen (Katalog):** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
 8. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
 9. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
-10. **Integrationstest:** `tests/integration/run_integration.py` gegen die neue Version in der Testumgebung, siehe [integrationstests.md](integrationstests.md).
-11. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
+10. **Seitenleiste (ab 2.0):** Lädt `index.html` weiterhin `/static/loader.js`, und kopiert `config.py` die Datei beim Start neu? Gibt es in der Seitenleiste noch `#sidebar`, den Link `a[href="/workspace"]` (sonst `/notes`, `#sidebar-search-button`, `#sidebar-new-chat-button`) und den Schalter `button[aria-label^="Open Sidebar"]`? Der Integrationstest mit `--browser` prüft das eingeklappt und ausgeklappt.
+11. **Integrationstest:** `tests/integration/run_integration.py` gegen die neue Version in der Testumgebung, siehe [integrationstests.md](integrationstests.md).
+12. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.

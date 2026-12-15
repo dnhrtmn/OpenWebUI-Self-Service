@@ -31,3 +31,4 @@ dl.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:8px
 .toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.toolbar input[type=text]{flex:1;min-width:200px}
 .toolbar label{display:inline-flex;gap:6px;font-weight:400;margin:0}
 details.req{margin-top:8px}details.req summary{cursor:pointer;color:var(--acc)}
+.embedded .back{display:none}.embedded main{padding-top:8px}

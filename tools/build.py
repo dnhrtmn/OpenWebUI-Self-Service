@@ -15,7 +15,8 @@ mit einem gemeinsamen Namensraum zusammen:
 - wörtlich doppelte externe Importe werden auskommentiert,
 - Modul-Docstrings werden zu Kommentaren,
 - jede Quellzeile bleibt eine Zeile, damit --where exakt zurückrechnen kann,
-- ui/index.html mit ui/style.css und ui/app.js wird zur Konstante _PAGE_HTML.
+- ui/index.html mit ui/style.css und ui/app.js wird zur Konstante _PAGE_HTML,
+- ui/loader.js (Eintrag in der Seitenleiste, ab 2.0) zur Konstante _LOADER_JS.
 
 --check setzt Regeln durch, ohne die das Bundle anders liefe, als die Quellen aussehen:
 
@@ -27,7 +28,8 @@ mit einem gemeinsamen Namensraum zusammen:
 4. Alle Dateien unter src/wss/ stehen in MODULES, Unterpaket-__init__.py enthalten nur einen
    Docstring.
 5. "version" im Kopf (src/wss/__init__.py) entspricht VERSION in core.py.
-6. Die Seite hat genau ein <style> und ein <script> (CSP-Nonce) und einen __PREFIX_JSON__.
+6. Die Seite hat genau ein <style> und ein <script> (CSP-Nonce) und einen __PREFIX_JSON__,
+   ui/loader.js genau einen __WSS_CONFIG__ und keine Blockmarken.
 7. Das Bundle enthält nirgends "from utils", "from apps", "from main" oder "from config": Open WebUI
    ersetzt diese Zeichenfolgen beim Laden im ganzen Text (utils/plugin.py, upgrade_source).
 8. Das Bundle entspricht den Quellen.
@@ -59,6 +61,7 @@ MODULES = [
     "core.py",
     "db.py",
     "settings.py",
+    "sidebar.py",
     "access.py",
     "security.py",
     "items.py",
@@ -93,7 +96,7 @@ MODULES = [
     "web/mount.py",
     "event.py",
 ]
-BUILD_NAMES = {"_PAGE_HTML"}  # erzeugt dieses Skript aus ui/
+BUILD_NAMES = {"_PAGE_HTML", "_LOADER_JS"}  # erzeugt dieses Skript aus ui/
 MODULE_NAMES = {"__name__", "__file__", "__doc__"}
 BUILTINS = set(dir(builtins))
 BANNER = "# " + "=" * 75
@@ -286,6 +289,20 @@ def page_html() -> str:
     return page
 
 
+LOADER_MARKS = ("openwebui-self-service:begin", "openwebui-self-service:end")
+
+
+def loader_js() -> str:
+    js = (UI / "loader.js").read_text(encoding="utf-8")
+    if js.count("__WSS_CONFIG__") != 1:
+        raise BuildError("ui/loader.js: __WSS_CONFIG__ muss genau einmal vorkommen")
+    if any(m in js for m in LOADER_MARKS):
+        raise BuildError("ui/loader.js: darf die Blockmarken aus src/wss/sidebar.py nicht enthalten")
+    if not js.endswith("\n"):
+        raise BuildError("ui/loader.js: muss mit einem Zeilenumbruch enden")
+    return js
+
+
 def py_triple(value: str) -> str:
     """Python-Literal in drei Anführungszeichen, Zeilenumbrüche bleiben Zeilenumbrüche."""
     body = value.replace("\\", "\\\\").replace('"""', '\\"\\"\\"').replace("\r", "\\r")
@@ -355,11 +372,16 @@ def layout() -> tuple[str, list[tuple[int, int, str]]]:
     start = len(out) + 1
     lit = "_PAGE_HTML = " + py_triple(html)
     out += lit.split("\n")
+    js_loader = loader_js()
+    out += ["", "", BANNER, "# Eintrag in der Seitenleiste aus ui/loader.js, src/wss/sidebar.py schreibt ihn in static/loader.js.",
+            BANNER]
+    loader_at = len(out) + 1
+    out += ("_LOADER_JS = " + py_triple(js_loader)).split("\n")
     # Zeilen der Seite: index.html bis <style>, style.css, index.html, app.js, Rest
     css_at = start + html[: html.index("<style>")].count("\n") + 1
     js_at = start + html[: html.index("<script>")].count("\n") + 1
     parts += [(start, css_at - start, "ui/index.html"), (css_at, css.count("\n"), "ui/style.css"),
-              (js_at, js.count("\n"), "ui/app.js")]
+              (js_at, js.count("\n"), "ui/app.js"), (loader_at, js_loader.count("\n"), "ui/loader.js")]
     return "\n".join(out) + "\n", parts
 
 
@@ -423,9 +445,10 @@ def node_check() -> str | None:
     node = shutil.which("node")
     if not node:
         return "node nicht gefunden, ui/app.js nicht auf Syntax geprüft"
-    r = subprocess.run([node, "--check", str(UI / "app.js")], capture_output=True, text=True)
-    if r.returncode:
-        raise BuildError("ui/app.js: " + (r.stderr.strip().splitlines() or ["Syntaxfehler"])[-1])
+    for name in ("app.js", "loader.js"):
+        r = subprocess.run([node, "--check", str(UI / name)], capture_output=True, text=True)
+        if r.returncode:
+            raise BuildError(f"ui/{name}: " + (r.stderr.strip().splitlines() or ["Syntaxfehler"])[-1])
     return None
 
 

@@ -52,7 +52,7 @@ Bewusst zurückgestellt: eigene Sandbox für Tools, mehrstufige Genehmigungen, e
 | S11 | Skill-Dateien nicht voll prüfbar | Endungs-Allowlist, Binärdateien abgelehnt, Pfadregeln, Dateizahl begrenzt, alle Hinweise gezählt, Regeln auch bei Freigabe | `skill_allowed_extensions`, `skill_allow_binary`, `skill_max_files` |
 | S12 | Abhängigkeit von nativen Rechten | eingebauter Compliance-Check der Standardrechte und aller Gruppen | `policy_check`, `author_group_ids` |
 | S13 | Keine Aufbewahrungsregeln | Hash im Audit-Log umgesetzt, Löschfristen folgen in Phase 2 | – |
-| S14 | HTTP-Härtung | CSP mit Nonce, `nosniff`, `frame-ancestors 'none'`, Allowlist für `route_prefix` | – |
+| S14 | HTTP-Härtung | CSP mit Nonce, `nosniff`, `frame-ancestors 'none'` (ab 2.0 `'self'` und `X-Frame-Options: SAMEORIGIN` für das Overlay aus der Seitenleiste, fremde Seiten können das Portal weiter nicht einrahmen), Allowlist für `route_prefix` | – |
 | S15 | Approver zu weitreichend | Approver dürfen Zielgruppen nur streichen, erweitern nur Admins | – |
 | K2 | Konnektor-Freigabe überschrieben | Abgleich bei `config.tool_servers.updated` und stündlich, Meldung, keine automatische Wiederherstellung | – |
 | K3 | Verbindungsliste beschädigt | Audit-Zeile `connector_write` mit alten Grants und Hash der Liste vor und nach dem Schreiben | – |

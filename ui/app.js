@@ -25,6 +25,7 @@ function kindText(it){return it.kind==='share'?('Freigabe '+(TARGET[it.target_ty
 
 function tabs(){
   const t=[];
+  if(me.plugins){t.push(['plugins',me.plugins_label]);document.getElementById('pl-title').textContent=me.plugins_label;}
   if(me.enabled.knowledge)t.push(['knowledge','Wissensdatenbank']);
   if(me.enabled.share&&me.share_types.length)t.push(['share',(me.share_types.indexOf('skill')>=0?'Modell/Skill':'Modell')+' freigeben']);
   if(me.enabled.tool)t.push(['tool','Tool einreichen']);
@@ -399,11 +400,16 @@ document.getElementById('sk-check').addEventListener('click',async function(){
   try{const a=await api('/skills/analyze',{method:'POST',body:JSON.stringify(skillBody())});box.textContent='';box.appendChild(analysisNode(a));}
   catch(e){box.textContent=e.message;box.className='err small';}});
 function val(id){return document.getElementById(id).value;}
+// Im Overlay aus der Seitenleiste (ab 2.0): kein Rücklink, Esc schließt das Overlay.
+if(window.self!==window.top){
+  document.body.classList.add('embedded');
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
+}
 (async function(){
   if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
-    show(location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
+    show(location.hash==='#plugins'&&me.plugins?'plugins':location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();
 })();

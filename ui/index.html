@@ -2,12 +2,14 @@
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Self-Service</title>
 <link rel="stylesheet" href="style.css"></head><body><main>
-<p><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
+<p class="back"><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
 <h1>Self-Service</h1>
 <p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle, Tool- und Skill-Einreichungen sowie Zugriff auf Konnektoren. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
 <nav id="tabs"></nav>
 <div id="msg"></div>
 
+<section data-tab="plugins" hidden><h2 id="pl-title">Plugins</h2>
+<p class="muted">Hier entsteht der Katalog mit gepr&uuml;ften Modellen, Skills, Prompts, Wissensdatenbanken, Konnektoren und Tools. Bis dahin finden Sie Antr&auml;ge und Einreichungen in den anderen Reitern.</p></section>
 <section data-tab="knowledge" hidden><h2>Neue Wissensdatenbank beantragen</h2>
 <p class="muted small">Nach der Freigabe wird die Wissensdatenbank angelegt. Sie werden Eigent&uuml;mer:in und k&ouml;nnen Dokumente hochladen.</p>
 <form id="f-knowledge">

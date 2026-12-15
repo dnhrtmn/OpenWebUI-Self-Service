@@ -9,6 +9,7 @@ from open_webui.events import EVENTS
 from .core import KINDS, _STATE, log
 from .db import _ensure_table
 from .settings import _clean_prefix, _kind_enabled, _settings
+from .sidebar import _sidebar_sync
 from .ops.drift import _check_connector_grants, _check_share_drift
 from .ops.policy import _policy_check
 from .ops.maintenance import _start_maintenance
@@ -22,6 +23,7 @@ async def _init(app, valves: dict, force: bool = False) -> None:
     prefix = _clean_prefix(valves.get("route_prefix"))
     _mount(app, prefix)
     _STATE.update(mounted=True, prefix=prefix, cache={})
+    _sidebar_sync((await _settings())[0], active=True)  # gespeicherte Valves; ungültige schalten den Eintrag ab
     _start_maintenance(app)
     log.info("self-service bereit unter %s (guard=%s/%s, arten=%s)", prefix, valves["guard_native_create"],
              valves["guard_mode"], ",".join(k for k in KINDS if _kind_enabled(k, valves)))
@@ -31,6 +33,8 @@ class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
         portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
+        sidebar_enabled: bool = Field(default=False, description="Ab 2.0 (Spike): Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
+        sidebar_label: str = Field(default="Plugins", description="Beschriftung des Eintrags in der Seitenleiste, höchstens 40 Zeichen.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
         enable_share: bool = Field(default=True, description="Freigabe-Anträge für eigene Objekte (Teilen mit Gruppen/Teams), Typen siehe share_types.")
         share_types: str = Field(default="model", description="Kommagetrennt: model, skill. Skills standardmäßig nicht, sie laufen über die Einreichung.")
@@ -86,6 +90,7 @@ class Event:
             return
         if own and name in ("function.disable_started", "function.disabling"):
             _STATE["cache"] = {}
+            _sidebar_sync(valves, active=False)  # andere Replicas: das Skript blendet den Eintrag aus, die Wartung räumt auf
             return
         if not _STATE["mounted"]:  # Code-Update ohne Neustart
             await _init(__app__, valves)

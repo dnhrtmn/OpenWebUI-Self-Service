@@ -80,11 +80,22 @@ Bei jedem Update der Function das Skript aus der neuen Version erneut einspielen
 
 ## Wartung
 
-Jede Replica führt die Wartung selbst aus (alle 10 Minuten Abgleich, stündlich der Rest). Sofort ausführen: Reiter „Betrieb“ → „Wartung jetzt ausführen“ oder `POST /self-service/api/admin/maintenance`. Die Antwort zählt, was passiert ist:
+Jede Replica führt die Wartung selbst aus (jede Minute die Seitenleiste, alle 10 Minuten Abgleich, stündlich der Rest). Sofort ausführen: Reiter „Betrieb“ → „Wartung jetzt ausführen“ oder `POST /self-service/api/admin/maintenance`. Die Antwort zählt, was passiert ist:
 
 ```json
 {"reconciled": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0, "purged": 12}
 ```
+
+## Seitenleiste „Plugins“ (ab 2.0, Spike)
+
+Mit dem Valve `sidebar_enabled` erscheint in der Seitenleiste von Open WebUI ein Eintrag (Beschriftung: `sidebar_label`, Standard „Plugins“). Er öffnet das Portal als Overlay über dem Chat, mit Esc, Klick daneben oder × geht es wieder zu. Standard ist aus, bis der Katalog aus Phase 1 da ist.
+
+- **So funktioniert es:** Open WebUI lädt auf jeder Seite `/static/loader.js` und kopiert die Datei bei jedem Start neu ins Static-Verzeichnis. Die Function hängt dort einen markierten Block an (`/* openwebui-self-service:begin */` … `:end */`), der Rest der Datei bleibt unverändert. Geschrieben wird atomar über eine Nachbardatei.
+- **Wer den Eintrag sieht:** alle Angemeldeten, für die `/self-service/api/me` antwortet. Das Skript fragt einmal je Anmeldung. Portal aus, Function inaktiv oder `sidebar_enabled` aus blenden den Eintrag aus, auch wenn der Block noch in der Datei steht.
+- **Mehrere Replicas:** Jede Replica hat ihr eigenes Static-Verzeichnis. Die Function schreibt beim Start, bei Änderungen an der Function und jede Minute im Wartungs-Task. Ein Valve-Wechsel erreicht die anderen Replicas deshalb nach spätestens einer Minute. Gemessen auf zwei Replicas: Nach dem Deaktivieren war der Eintrag auf der auslösenden Replica sofort weg, auf der anderen nach unter 75 Sekunden.
+- **Einbetten verboten:** Setzt der Betrieb `XFRAME_OPTIONS=DENY` oder eine CSP mit `frame-ancestors 'none'` für Open WebUI, öffnet der Eintrag das Portal als eigene Seite statt als Overlay.
+- **Voraussetzung:** ein beschreibbares Static-Verzeichnis (`STATIC_DIR`, im Image standardmäßig `/app/backend/open_webui/static`). Prüfung: siehe Plan „Version 2: Integrierter Marktplatz“. Ist es schreibgeschützt, läuft das Portal weiter, Health meldet die Warnung `sidebar_not_installed` und der Admin-Status unter `sidebar.error` den Grund.
+- **Abschalten:** Valve aus oder Function deaktivieren entfernt den Block. Nach einem Neustart von Open WebUI ist `loader.js` ohnehin wieder im Auslieferungszustand.
 
 ## Upgrades von Open WebUI
 
