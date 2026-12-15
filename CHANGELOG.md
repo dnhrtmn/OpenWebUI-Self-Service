@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.0-phase1 – 2026-12-15 (Katalog „Plugins“, Phase 1)
+
+Phase 1 aus dem Plan „Version 2: Integrierter Marktplatz“: ein Schaufenster auf geprüfte Objekte, die es in Open WebUI schon gibt. Hinzufügen gibt Lesezugriff nach einem Antrag. Kopiert, installiert oder geladen wird nichts.
+
+- **Katalog:** neue Tabelle `selfservice_catalog` mit Titel, Kurzbeschreibung, Beschreibung, Kategorie, Schlagworten, Anbietergruppe, Sichtbarkeit (alle oder Gruppen), Version und Status (Entwurf, veröffentlicht, abgekündigt). Alle sechs Inhaltstypen: Modell, Skill, Prompt-Vorlage, Wissensdatenbank, Tool, Konnektor.
+- **Nur geprüfte Objekte:** Modelle, Skills und Tools von Admins oder dem Veröffentlichungskonto, eigene Prompt-Vorlagen und Wissensdatenbanken, Konnektoren mit Katalogangaben (Admins oder Datenverantwortliche).
+- **Anbietergruppe:** Valve `catalog_provider_group_ids`. Mitglieder pflegen die Einträge ihrer Gruppe und entscheiden Zugriffsanträge darauf, Admins pflegen alles. Reiter „Katalog pflegen“.
+- **Antragsart `access`:** Lesezugriff auf einen Eintrag für sich oder eigene Gruppen und Teams, Grants einzeln und idempotent. Prüfung zum Freigabezeitpunkt: Eintrag veröffentlicht und für die Person sichtbar, Objekt vorhanden, Entscheidung durch die aktuelle Anbietergruppe. Konnektoren laufen weiter über die Art `connector`. Neuer Unique-Index `uq_wss_open_access`.
+- **Reiter „Plugins“:** Kacheln mit Stand je Person (verfügbar, beantragt, hinzugefügt), Suche, Filter nach Art und Kategorie, Details mit Konnektoren und Wissensdatenbanken eines Modells, Befehl einer Prompt-Vorlage, Anmeldung eines Konnektors. Keine Systemprompts, Prompt-Texte oder Zugangsdaten.
+- **Schrift:** Das Portal nutzt die Schrift von Open WebUI (Inter aus `/assets/fonts`, gleiche Schriftliste), im Overlay auch die im Konto gewählte Schrift, Textgröße und das Farbschema. CSP um `font-src 'self'` ergänzt.
+- **Audit:** `catalog_publish` (angelegt, geändert, mit Vorher-Stand) und `catalog_delete`.
+- **Valve** `enable_access` (Standard an): Der Reiter erscheint für Anbieter immer, für alle anderen, sobald ein Eintrag sichtbar ist.
+- **Tests:** Smoke-Tests 309 je Profil (neu: 48 zum Katalog), Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 je 92 von 92, darunter echte Grants auf Modell, Prompt-Vorlage, Wissensdatenbank und Konnektor über zwei Replicas sowie Suche, Details, Hinzufügen und Pflege im Browser.
+
+Noch nicht enthalten (Phase 2): Hinzufügen ohne Antrag (`open_for`, Spalte schon angelegt), „Meine Sammlung“ mit Entfernen, Hinweise auf neue Versionen, Import und Export, Nutzungszahlen.
+
 ## 2.0.0-spike – 2026-12-15 (Spike: Eintrag „Plugins“ in der Seitenleiste)
 
 Erster Schritt zum Marktplatz aus dem Plan „Version 2: Integrierter Marktplatz“. Prüft das einzige echte technische Risiko: einen eigenen Eintrag in der Oberfläche von Open WebUI, ohne Open WebUI zu ändern. Standardmäßig aus.

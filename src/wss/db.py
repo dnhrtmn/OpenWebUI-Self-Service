@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 from sqlalchemy import (
-    JSON, BigInteger, Column, Index, MetaData, Table, Text, and_, func, insert, select, text, update,
+    JSON, BigInteger, Column, Index, MetaData, Table, Text, UniqueConstraint, and_, func, insert, select, text, update,
 )
 from sqlalchemy.exc import IntegrityError
 
@@ -55,6 +55,10 @@ UNIQUE_INDEXES = [
     Index("uq_wss_open_connector", T.c.kind, T.c.target_id, T.c.user_id, unique=True,
           postgresql_where=and_(_OPEN, T.c.kind == "connector"),
           sqlite_where=and_(_OPEN, T.c.kind == "connector")),
+    # ab 2.0: ein offener Zugriffsantrag je Person und Katalogeintrag
+    Index("uq_wss_open_access", T.c.kind, T.c.target_id, T.c.user_id, unique=True,
+          postgresql_where=and_(_OPEN, T.c.kind == "access"),
+          sqlite_where=and_(_OPEN, T.c.kind == "access")),
 ]
 
 # Ab 0.7: kleiner Schlüssel-Wert-Speicher für replica-übergreifende Entscheidungen
@@ -88,6 +92,32 @@ T_CONN = Table(
     Column("data", JSON, nullable=False),  # route, owner, data_class, notes, requestable, hidden
     Column("updated_by", Text, nullable=True),
     Column("updated_at", BigInteger, nullable=True),
+)
+
+
+# Ab 2.0: Katalog des Marktplatzes. Ein Eintrag verweist auf ein geprüftes Objekt in Open WebUI,
+# Zugriffe selbst stehen weiter in dessen access_grants (bzw. in tool_server.connections).
+T_CAT = Table(
+    "selfservice_catalog",
+    _META,
+    Column("id", Text, primary_key=True),
+    Column("item_type", Text, nullable=False),  # model|skill|prompt|knowledge|tool|connector
+    Column("object_id", Text, nullable=False),  # ID in Open WebUI, bei Konnektoren der Katalogschlüssel
+    Column("title", Text, nullable=False),
+    Column("summary", Text, nullable=False, default=""),  # ein Satz für Liste und Suche
+    Column("description", Text, nullable=False, default=""),  # Markdown, nur in den Details
+    Column("category", Text, nullable=False, default=""),
+    Column("tags", JSON, nullable=True),
+    Column("provider_group_id", Text, nullable=True),  # pflegt den Eintrag und entscheidet Anträge
+    Column("visibility", JSON, nullable=False),  # ["*"] = alle, sonst Gruppen-IDs
+    Column("open_for", JSON, nullable=True),  # Phase 2: Gruppen, die ohne Antrag hinzufügen dürfen
+    Column("version", Text, nullable=False, default=""),
+    Column("status", Text, nullable=False),  # draft|published|deprecated
+    Column("created_by", Text, nullable=True),
+    Column("updated_by", Text, nullable=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("updated_at", BigInteger, nullable=False),
+    UniqueConstraint("item_type", "object_id", name="uq_wss_catalog_object"),
 )
 
 
@@ -175,7 +205,8 @@ async def _list(*where, limit: int = 200, offset: int = 0) -> list[dict]:
 
 # Kleine Payload-Felder, die Listen brauchen. Code, Dateien und Snapshots bleiben in der Datenbank (S34).
 LIST_PAYLOAD_KEYS = ("analysis", "sha256", "drift", "mode", "published_id", "version", "purged_at", "recert",
-                     "missing", "source_skill_id", "personal", "type", "interrupted")
+                     "missing", "source_skill_id", "personal", "type", "interrupted",
+                     "catalog_id", "object_id", "provider_group_id")  # ab 2.0: Zuständigkeit für Katalog-Anträge
 
 
 async def _list_light(*where, limit: int = 200, offset: int = 0) -> list[dict]:

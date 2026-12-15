@@ -2,6 +2,24 @@
 
 Version 0.7.0 setzt Phase 1, Version 0.8.0 Phase 2 der Sicherheitsstrategie zur Security-Review vom 12.12.2026 um (geprüfter Stand dort: 0.5.0). Version 1.0.0 setzt die Stabilisierung aus der Aufwand-Nutzen-Bewertung vom 13.12.2026 um. Diese Seite beschreibt, was die Function selbst absichert und was im Betrieb dazugehört.
 
+## Katalog „Plugins“ (2.0, Phase 1)
+
+Der Katalog vergibt nur Lesezugriffe auf Objekte, die schon geprüft sind, und bleibt damit in den Grenzen von 1.0.
+
+| Thema | Umsetzung | Nachweis |
+|---|---|---|
+| Kein Code | Der Katalog installiert, kopiert und lädt nichts. Tools im Katalog sind die vom AI-Team gebauten, Hinzufügen gibt nur Lesezugriff | Smoke-Test, Integrationstest |
+| Nur geprüfte Objekte | Aufnahme nur für Modelle, Skills und Tools von Admins oder dem Veröffentlichungskonto, eigene Prompt-Vorlagen und Wissensdatenbanken, Konnektoren durch Admins oder Datenverantwortliche. Ein eigenes, ungeprüftes Modell wird abgewiesen (`403`) | Smoke-Test, Integrationstest |
+| Wer pflegt | Admins alles, Anbietergruppe (`catalog_provider_group_ids`) nur Einträge der eigenen Gruppe; Anbieter können einen Eintrag nicht an eine fremde Gruppe abgeben | Smoke-Test |
+| Wer entscheidet | Anbietergruppe des Eintrags und Admins, ohne Gruppe die zentrale Freigabe. Vier-Augen-Prinzip wie bei allen Anträgen | Smoke-Test, Integrationstest |
+| Prüfung zum Freigabezeitpunkt | Eintrag noch veröffentlicht, Objekt vorhanden und unverändert zugeordnet, Eintrag für die antragstellende Person sichtbar, Zuständigkeit nach dem aktuellen Eintrag; Mitgliedschaft in den gewählten Zielgruppen wie bei allen Anträgen | Smoke-Test, Integrationstest |
+| Keine Geheimnisse | Details zeigen weder Systemprompts noch Prompt-Texte noch Zugangsdaten oder URLs von Konnektoren | Smoke-Test, Integrationstest |
+| Grants | einzeln und idempotent ergänzt, nie die Liste zurückgeschrieben; Recovery erkennt eine unterbrochene Freigabe an vorhandenen Grants | Smoke-Test |
+| Nachvollziehbar | jedes Hinzufügen ist ein Antrag (Quelle `catalog`), Pflege im Audit-Log als `catalog_publish` (mit Vorher-Stand) und `catalog_delete` | Smoke-Test |
+| Seitenleiste und Overlay | `loader.js`-Block nur mit Präfix und Beschriftung (JSON-escaped), Portal nur von derselben Herkunft einbettbar, bei `XFRAME_OPTIONS=DENY` eigene Seite. Die Seite lädt nur Schriften von Open WebUI (`font-src 'self'`) und führt kein `eval` aus | Smoke-Test, Browser-Test |
+
+Offen für Phase 2: Hinzufügen ohne Antrag nur für `open_for`, Entfernen eigener Zugriffe, Überwachung der Zahl der Grants je Objekt, Hinweis auf Einträge ohne Pflege seit 180 Tagen.
+
 ## Stabilisierung (1.0.0)
 
 Leitlinie der Bewertung: wenige Befunde mit hohem realem Schadenspotenzial und geringem Aufwand beheben, komplexere Risiken über Konfiguration, vorhandene Plattformkomponenten und klare Zuständigkeiten abdecken. Die Function soll keine eigene Governance-Plattform werden.

@@ -1,6 +1,6 @@
 # OpenWebUI-Self-Service
 
-Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stellen Anträge, Prüfende entscheiden, und erst danach wird etwas angelegt oder geteilt. Fünf Antragsarten und ein Konnektor-Katalog:
+Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stellen Anträge, Prüfende entscheiden, und erst danach wird etwas angelegt oder geteilt. Sechs Antragsarten, ein Konnektor-Katalog und ab 2.0 ein Katalog geprüfter Inhalte („Plugins“):
 
 | Antragsart | Was passiert nach der Freigabe | Wer prüft |
 |---|---|---|
@@ -9,10 +9,11 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 | **Tool-Einreichung** | Ab 1.0 nur Einreichung: Admins nehmen Code oder Entwurf an, das AI-Team setzt das Tool selbst um (z. B. als MCP-Server). Das Portal installiert nichts und lädt keinen Code. | nur Admins |
 | **Skill-Einreichung** | Ein eigener Skill oder eine eingefügte `SKILL.md` wird nach Inhaltsprüfung als neuer Skill veröffentlicht. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff. | nur Admins |
 | **Konnektor-Zugriff** | Die Person oder gewählte Gruppen bekommen Lesezugriff auf einen bestehenden MCP- oder OpenAPI-Tool-Server. Die Function ergänzt dazu die Zugriffsrechte der Verbindung. | Admins (umstellbar auf Approver) |
+| **Zugriff aus dem Katalog** (ab 2.0) | Die Person oder eigene Gruppen/Teams bekommen Lesezugriff auf ein geprüftes Modell, einen Skill, eine Prompt-Vorlage, eine Wissensdatenbank oder ein Tool aus dem Katalog. Kopiert oder installiert wird nichts. Konnektoren im Katalog laufen als Konnektor-Zugriff. | Anbietergruppe des Eintrags |
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 1.0.0, Stabilisierung nach der Aufwand-Nutzen-Bewertung des Security-Reviews ([docs/sicherheit.md](docs/sicherheit.md)). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL und Redis: je 64 von 64 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Smoke-Tests gegen nachgebaute Schnittstellen (247 Checks je Profil) und CI bei jedem Push.
+> **Status:** Version 2.0.0-phase1 (Vorabversion): Katalog „Plugins“ mit Eintrag in der Seitenleiste, Phase 1 des Plans für Version 2. Stabil freigegeben ist 1.0.0 ([docs/sicherheit.md](docs/sicherheit.md)). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 92 von 92 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Smoke-Tests gegen nachgebaute Schnittstellen (309 Checks je Profil) und CI bei jedem Push.
 
 ## Warum so und nicht nativ?
 
@@ -26,7 +27,8 @@ Details: [docs/architektur.md](docs/architektur.md).
 
 ## Funktionsumfang
 
-- **Portal** unter `/self-service` mit Reitern je Antragsart, „Meine Anträge“ und „Zu prüfen“. Der alte Pfad `/kb-antrag` leitet weiter.
+- **Portal** unter `/self-service` mit Reitern je Antragsart, „Meine Anträge“ und „Zu prüfen“. Der alte Pfad `/kb-antrag` leitet weiter. Schrift, Textgröße und Hell-/Dunkel-Schema folgen Open WebUI (ab 2.0).
+- **Katalog „Plugins“ (ab 2.0):** Suche und Filter über geprüfte Modelle, Skills, Prompt-Vorlagen, Wissensdatenbanken, Tools und Konnektoren, Details mit Wirkung des Hinzufügens, Hinzufügen für sich oder eigene Gruppen als Antrag. Admins und die Anbietergruppe pflegen die Einträge („Katalog pflegen“), aufnehmen lassen sich nur geprüfte Objekte. Optional ein Eintrag „Plugins“ in der Seitenleiste von Open WebUI, der das Portal als Overlay öffnet ([docs/betrieb.md](docs/betrieb.md#katalog-plugins-ab-20)).
 - **Wissensdatenbanken:** Antrag über das Portal oder den abgefangenen nativen Dialog (`capture`), Pflege-Gruppe für die native Oberfläche
 - **Freigaben:** Auswahl eigener Modelle mit Anzeige der aktuellen Freigabe. Bestehende Freigaben bleiben erhalten, neue Lesezugriffe kommen hinzu. Welche Typen freigebbar sind, steuert `share_types` (Standard nur Modelle).
 - **Skills:** Einreichung aus einem eigenen Skill (mit allen Dateien) oder als eingefügte `SKILL.md`. Prüfung ohne Ausführung: Dateien, Skripte, Binärdateien, Netzwerk- und Shell-Befehle, URLs, Zugangsdaten, möglicher Prompt-Injection-Text. Admins sehen jede Datei mit Zeilennummern.
@@ -60,6 +62,10 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 |---|---|---|
 | `route_prefix` | `/self-service` | Pfad des Portals, nur `a-z`, `0-9`, `-`. `/kb-antrag` leitet dorthin um. |
 | `portal_enabled` | an | Portal und API. Aus = nur noch der Guard wirkt. |
+| `sidebar_enabled` | aus | Ab 2.0: Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay (schreibt einen Block in `static/loader.js`) |
+| `sidebar_label` | `Plugins` | Beschriftung des Eintrags, höchstens 40 Zeichen |
+| `enable_access` | an | Ab 2.0: Katalog (Reiter „Plugins“) und Zugriffsanträge auf Einträge |
+| `catalog_provider_group_ids` | leer | Ab 2.0: Gruppen-IDs der Anbieter (anfangs das AI-Team). Pflegen die Einträge ihrer Gruppe und entscheiden Anträge darauf. |
 | `enable_knowledge` | an | Anträge auf Wissensdatenbanken |
 | `enable_share` | an | Freigabe-Anträge für eigene Objekte |
 | `share_types` | `model` | Per Freigabe-Antrag teilbare Typen (`model`, `skill`). Skills standardmäßig nicht. |

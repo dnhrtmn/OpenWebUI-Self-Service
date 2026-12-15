@@ -8,15 +8,14 @@ from ..core import ADMIN_KINDS, LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
 from ..db import T, _count, _get, _list_light, _transition
 from ..settings import _kind_enabled, _settings
 from ..access import (
-    _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types, _user_audiences,
+    _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types,
 )
 from ..security import _audit, _rate_limit, _require_bearer
 from ..items import _get_item
-from ..connectors import _catalog
 from ..analysis.tool import _analyze_tool
 from ..analysis.skill import _analyze_skill
 from ..analysis.run import _run_analysis
-from ..submit import _create_request
+from ..submit import _create_request, _submit_connector
 from ..kinds.share import _changes, _release_id, _release_meta, _release_of, _snapshot, _snapshot_sha
 from ..approval import _approve, _reject
 from .schemas import AnalyzeBody, DecisionBody, RequestBody, SkillAnalyzeBody
@@ -33,7 +32,8 @@ def _routes_requests(router, prefix: str) -> None:
         if scope == "pending":
             # Erst die Rolle, dann die Datenbank (S34): Wer nichts entscheidet, löst keine Abfrage aus.
             ctx = await _decide_ctx(user, v)
-            if not (ctx["central"] or ctx["admin"] or any(gid in ctx["member"] for gid in ctx["resp"].values())):
+            if not (ctx["central"] or ctx["admin"] or ctx["providers"]
+                    or any(gid in ctx["member"] for gid in ctx["resp"].values())):
                 raise HTTPException(status_code=403)
             # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche) in Python; offene Anträge
             # sind wenige Hundert und werden ohne Code, Dateien und Snapshots geladen.
@@ -137,26 +137,8 @@ def _routes_requests(router, prefix: str) -> None:
                 **common)
 
         elif body.kind == "connector":
-            entry = next((c for c in await _catalog(user, v) if c["key"] == body.connector_key), None)
-            if entry is None:
-                raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
-            if entry["my_access"] and not body.audience:
-                raise HTTPException(status_code=409, detail="Sie haben bereits Zugriff auf diesen Konnektor.")
-            if not entry["requestable"]:
-                raise HTTPException(status_code=403, detail=entry.get("not_requestable_reason") or "Für diesen Konnektor sind keine Anträge möglich.")
-            if any(a.type != "group" for a in body.audience):
-                raise HTTPException(status_code=400, detail="Konnektoren lassen sich nur für Personen und Gruppen freigeben, nicht für Teams.")
-            personal = not body.audience
-            if not personal:  # vor dem Anlegen prüfen: nur eigene Gruppen
-                own = {a["id"] for a in await _user_audiences(user) if a["type"] == "group"}
-                if not any(a.id in own for a in body.audience):
-                    raise HTTPException(status_code=400, detail="Nur eigene Gruppen können gewählt werden.")
-            rec = await _create_request(
-                user, kind="connector", name=entry["name"], target_type="connector", target_id=entry["key"],
-                payload={"personal": personal, "type": entry["type"]},
-                conflicts=[((T.c.kind == "connector", T.c.target_id == entry["key"], T.c.user_id == user.id,
-                             T.c.status.in_(LIMIT_STATES)), "Für diesen Konnektor läuft bereits ein Antrag von Ihnen.")],
-                **common)
+            rec = await _submit_connector(user, body.connector_key or "", body.audience, description=body.description,
+                                          justification=body.justification, source="portal", v=v)
 
         elif body.kind == "skill":
             from open_webui.models.skills import Skills

@@ -168,7 +168,7 @@ me = c.get(f"{P}/api/me", headers=H("u-1")).json()
 exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
 check("me: Zielgruppen, aktive Antragsarten, freigebbare Typen",
       ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True,
-                                                                   "connector": True}
+                                                                   "connector": True, "access": True}
       and me["share_types"] == ["model"], me)
 check("me: Rollen User", me["is_approver"] is False and me["is_admin_reviewer"] is False)
 
@@ -1216,6 +1216,187 @@ check("Seitenleiste: Start schreibt den Block wieder (Open WebUI setzt loader.js
       loader.read_text().count(mod.SIDEBAR_BEGIN) == 1 and loader.read_text().startswith("// neu von Open WebUI"))
 F.VALVES["sidebar_enabled"] = False
 mod._sidebar_sync(settings(), True)
+
+
+# Katalog „Plugins“ (2.0, Phase 1): Einträge, Sichtbarkeit, Pflegerechte, Antragsart access
+from types import SimpleNamespace  # noqa: E402
+from open_webui.models import prompts as PR  # noqa: E402
+
+G.GROUPS["g-ai"] = ("AI-Team", {"u-ai"})
+U.USERS["u-ai"] = SimpleNamespace(id="u-ai", name="Ines AI-Team", email="ines@example.org", role="user")
+K.KNOWLEDGE["kb-hr"] = SimpleNamespace(id="kb-hr", name="HR-Richtlinien", user_id="u-ai", description="Urlaub, Reisen",
+                                       access_grants=[])
+K.KNOWLEDGE["kb-fremd"] = SimpleNamespace(id="kb-fremd", name="Fremde Ablage", user_id="u-2", description="", access_grants=[])
+CFG.STORE["tool_server.connections"].append({"url": "https://mcp-docs.intern", "type": "mcp", "auth_type": "none",
+                                             "key": "GEHEIM-DOCS", "config": {"enable": True, "access_grants": []},
+                                             "info": {"id": "docs", "name": "Doku-Suche", "description": "Handbücher"}})
+F.VALVES.update(catalog_provider_group_ids="g-ai")
+settings()
+mod._STATE["names"] = {}
+CAT = f"{P}/api/catalog"
+ADM = f"{P}/api/admin/catalog"
+
+
+def cat_items(user_id, query=""):
+    r = c.get(f"{CAT}{query}", headers=H(user_id))
+    assert r.status_code == 200, r.text
+    return {i["title"]: i for i in r.json()["items"]}, r.json()
+
+
+def entry_body(**kw):
+    return {"item_type": "model", "object_id": "", "title": "", "summary": "", "description": "", "category": "",
+            "tags": [], "provider_group_id": "g-ai", "visibility": ["*"], "version": "", "status": "published", **kw}
+
+
+me1 = c.get(f"{P}/api/me", headers=H("u-1")).json()
+me_ai = c.get(f"{P}/api/me", headers=H("u-ai")).json()
+check("Katalog: /api/me meldet Katalog, Anbieter und Anbieter als Prüfende",
+      me1["catalog"] == {"enabled": True, "provider": False, "visible": 0} and me_ai["catalog"]["provider"]
+      and me_ai["is_approver"] is True, (me1["catalog"], me_ai))
+check("Katalog: Pflege nur für Admins und Anbietergruppe", c.get(ADM, headers=H("u-1")).status_code == 403
+      and c.get(ADM, headers=H("u-ai")).status_code == 200 and c.get(ADM, headers=H("u-adm")).status_code == 200)
+cand = {t: {x["id"] for x in c.get(f"{ADM}/candidates?type={t}", headers=H("u-ai")).json()["items"]}
+        for t in ("model", "prompt", "tool", "knowledge", "connector", "skill")}
+check("Katalog: nur geprüfte Objekte als Kandidaten (Modelle/Tools von Admins, eigene Prompts und KBs)",
+      "gpt-oss" in cand["model"] and "m-1" not in cand["model"] and cand["prompt"] == {"p-1"}
+      and "vorhanden" in cand["tool"] and cand["knowledge"] == {"kb-hr"} and cand["connector"] == set()
+      and "s-1" not in cand["skill"], cand)
+check("Katalog: Konnektoren nehmen Admins auf",
+      "mcp:docs" in {x["id"] for x in c.get(f"{ADM}/candidates?type=connector", headers=H("u-adm")).json()["items"]})
+r = c.post(ADM, headers=H("u-ai"), json=entry_body(object_id="m-1", title="Fremdes Original"))
+check("Katalog: ungeprüftes Modell einer Person -> 403", r.status_code == 403 and "geprüft" in r.json()["detail"], r.text)
+r = c.post(ADM, headers=H("u-ai"), json=entry_body(object_id="gpt-oss", title="GPT-OSS", provider_group_id=""))
+check("Katalog: Anbieter müssen eine eigene Anbietergruppe setzen", r.status_code == 403, r.text)
+AUDIT.clear()
+r = c.post(ADM, headers=H("u-ai"), json=entry_body(object_id="gpt-oss", title="GPT-OSS", summary="Allzweckmodell",
+                                                    category="Allgemein", tags=["chat", "Chat", " text "], version="1.0"))
+check("Katalog: Eintrag angelegt, Audit catalog_publish", r.status_code == 200
+      and any('"action": "catalog_publish"' in a and '"created"' in a for a in AUDIT), (r.text, AUDIT[-1:]))
+e_model = r.json()["id"]
+check("Katalog: Objekt nur einmal im Katalog",
+      c.post(ADM, headers=H("u-ai"), json=entry_body(object_id="gpt-oss", title="x")).status_code == 409)
+e_prompt = c.post(ADM, headers=H("u-ai"), json=entry_body(item_type="prompt", object_id="p-1", title="Angebot schreiben",
+                                                           summary="Vorlage für Angebote", category="Vertrieb",
+                                                           visibility=["g-sales"])).json()["id"]
+e_kb = c.post(ADM, headers=H("u-ai"), json=entry_body(item_type="knowledge", object_id="kb-hr", title="HR-Richtlinien",
+                                                       status="draft")).json()["id"]
+e_tool = c.post(ADM, headers=H("u-adm"), json=entry_body(item_type="tool", object_id="vorhanden", title="Wetter-Tool",
+                                                          provider_group_id="", visibility=["g-approve"])).json()["id"]
+e_docs = c.post(ADM, headers=H("u-adm"), json=entry_body(item_type="connector", object_id="mcp:docs", title="Doku-Suche",
+                                                          provider_group_id="")).json()["id"]
+check("Katalog: Admins legen ohne Anbietergruppe an (zentrale Freigabe)", e_tool and e_docs)
+r = c.post(ADM, headers=H("u-ai"), json=entry_body(item_type="prompt", object_id="p-2", title="x"))
+check("Katalog: fremde Prompt-Vorlage -> 403", r.status_code == 403, r.text)
+adm_ai = c.get(ADM, headers=H("u-ai")).json()
+check("Katalog: Anbieter sehen in der Pflege nur Einträge ihrer Gruppe",
+      {i["title"] for i in adm_ai["items"]} == {"GPT-OSS", "Angebot schreiben", "HR-Richtlinien"}
+      and adm_ai["provider_groups"] == [{"id": "g-ai", "name": "AI-Team"}], adm_ai["items"])
+check("Katalog: Schlagworte bereinigt", next(i for i in adm_ai["items"] if i["title"] == "GPT-OSS")["tags"] == ["chat", "text"])
+check("Katalog: fremde Einträge nicht änderbar",
+      c.put(f"{ADM}/{e_tool}", headers=H("u-ai"), json=entry_body(item_type="tool", title="x")).status_code == 404)
+check("Katalog: Art und Objekt bleiben fest",
+      c.put(f"{ADM}/{e_model}", headers=H("u-ai"), json=entry_body(item_type="prompt", title="x")).status_code == 400)
+check("Katalog: unbekannte Gruppe in der Sichtbarkeit -> 400",
+      c.put(f"{ADM}/{e_model}", headers=H("u-ai"), json=entry_body(title="GPT-OSS", visibility=["g-gibtsnicht"])).status_code == 400)
+
+items1, raw = cat_items("u-1")
+check("Katalog: Sichtbarkeit je Gruppe, Entwürfe verborgen",
+      set(items1) == {"GPT-OSS", "Angebot schreiben", "Doku-Suche"}, set(items1))
+check("Katalog: Stand je Eintrag (Zugriff über Gruppe = hinzugefügt)",
+      items1["GPT-OSS"]["state"] == "added" and items1["Angebot schreiben"]["state"] == "available", items1)
+check("Katalog: Liste ohne Beschreibung, mit Kategorien und Typen",
+      "description" not in items1["GPT-OSS"] and raw["categories"] == ["Allgemein", "Vertrieb"]
+      and {t["id"] for t in raw["types"]} == {"model", "prompt", "connector"}, raw)
+check("Katalog: Suche über Titel, Text und Schlagworte",
+      set(cat_items("u-1", "?q=angebot")[0]) == {"Angebot schreiben"} and set(cat_items("u-1", "?q=CHAT")[0]) == {"GPT-OSS"}
+      and set(cat_items("u-1", "?type=connector")[0]) == {"Doku-Suche"} and set(cat_items("u-1", "?category=Vertrieb")[0]) == {"Angebot schreiben"})
+check("Katalog: andere Person sieht nur, was für alle sichtbar ist", set(cat_items("u-2")[0]) == {"GPT-OSS", "Doku-Suche"})
+check("Katalog: /api/me zählt sichtbare Einträge", c.get(f"{P}/api/me", headers=H("u-1")).json()["catalog"]["visible"] == 3)
+check("Katalog: Details verborgener Einträge -> 404", c.get(f"{CAT}/{e_tool}", headers=H("u-1")).status_code == 404
+      and c.get(f"{CAT}/{e_kb}", headers=H("u-1")).status_code == 404)
+d = c.get(f"{CAT}/{e_prompt}", headers=H("u-1"))
+check("Katalog: Details mit Befehl und Wirkung, ohne Prompt-Text",
+      d.status_code == 200 and d.json()["object"]["command"] == "/angebot" and "Schreibe ein Angebot" not in d.text
+      and "/-Befehl" in d.json()["effect"] and d.json()["install"]["possible"] and not d.json()["can_maintain"], d.text)
+d = c.get(f"{CAT}/{e_docs}", headers=H("u-2"))
+check("Katalog: Konnektor-Details ohne Zugangsdaten und URL",
+      d.status_code == 200 and "GEHEIM" not in d.text and "mcp-docs.intern" not in d.text and d.json()["install"]["groups_only"], d.text)
+d = c.get(f"{CAT}/{e_kb}", headers=H("u-ai")).json()
+check("Katalog: Anbieter sehen eigene Entwürfe mit Pflegeangaben", d["can_maintain"] and d["status"] == "draft"
+      and d["visibility"] == ["*"] and not d["install"]["possible"], d)
+
+ib = {"justification": "Angebote für Kunden", "audience": []}
+r = c.post(f"{CAT}/{e_model}/install", headers=H("u-1"), json=ib)
+check("Hinzufügen: schon Zugriff -> 409", r.status_code == 409, r.text)
+r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={"justification": " ", "audience": []})
+check("Hinzufügen: ohne Begründung -> 400", r.status_code == 400, r.text)
+r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": [{"type": "group", "id": "g-approve"}]})
+check("Hinzufügen: fremde Gruppe -> 400", r.status_code == 400, r.text)
+r = c.post(f"{CAT}/{e_tool}/install", headers=H("u-1"), json=ib)
+check("Hinzufügen: verborgener Eintrag -> 404", r.status_code == 404, r.text)
+r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json=ib)
+check("Hinzufügen: Antrag der Art access, Inbox an die Anbietergruppe",
+      r.status_code == 200 and r.json()["kind"] == "access" and set(N.SENT[-1][0]) == {"u-ai"}, (r.text, N.SENT[-1][0]))
+acc1 = r.json()["id"]
+check("Hinzufügen: zweiter Antrag -> 409", c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json=ib).status_code == 409)
+check("Hinzufügen: Stand 'beantragt'", cat_items("u-1")[0]["Angebot schreiben"]["state"] == "requested")
+m1 = next(x for x in mine("u-1") if x["id"] == acc1)
+check("Hinzufügen: in „Meine Anträge“ mit Katalogangaben", m1["kind"] == "access" and m1["personal"]
+      and m1["catalog_id"] == e_prompt and m1["item_label"] == "Prompt-Vorlage" and m1["source"] == "catalog", m1)
+pend_ai = c.get(f"{P}/api/requests?scope=pending", headers=H("u-ai"))
+pend_appr = {x["id"] for x in c.get(f"{P}/api/requests?scope=pending", headers=H("u-appr")).json()["items"]}
+check("Prüfen: Anbietergruppe sieht den Antrag, zentrale Approver nicht",
+      pend_ai.status_code == 200 and acc1 in {x["id"] for x in pend_ai.json()["items"]} and acc1 not in pend_appr,
+      pend_ai.text[:300])
+r = c.post(f"{P}/api/requests/{acc1}/approve", headers=H("u-appr"), json={"comment": ""})
+check("Prüfen: fremde Approver -> 403", r.status_code == 403, r.text)
+EV.CALLS.clear()
+r = c.post(f"{P}/api/requests/{acc1}/approve", headers=H("u-ai"), json={"comment": "passt"})
+check("Prüfen: Anbieter gibt frei, Lesezugriff für die Person, Event",
+      r.status_code == 200 and ("user", "u-1", "read") in mod._grant_tuples(PR.PROMPTS["p-1"].access_grants)
+      and [n for n, _ in EV.CALLS] == ["prompt.access_updated"] and status_of(acc1) == "approved", (r.text, EV.CALLS))
+check("Prüfen: Inbox an die Person mit Wirkung", "/-Befehl" in N.SENT[-1][2]["message"] and N.SENT[-1][0] == {"u-1": "system.announcement"},
+      N.SENT[-1])
+check("Hinzufügen: danach Stand 'hinzugefügt'", cat_items("u-1")[0]["Angebot schreiben"]["state"] == "added")
+check("Abgleich: unterbrochene Freigabe mit vorhandenem Grant gilt als erledigt", run(mod._probe(run(mod._get(acc1)))) is not None)
+
+aud = [{"type": "team", "id": "t-proj"}] if WITH_TEAMS else [{"type": "group", "id": "g-sales"}]
+r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": aud})
+acc2 = r.json().get("id")
+r2 = c.post(f"{P}/api/requests/{acc2}/approve", headers=H("u-ai"), json={})
+check("Hinzufügen für Gruppe/Team: Grant für die Zielgruppe", r.status_code == 200 and r2.status_code == 200
+      and (aud[0]["type"], aud[0]["id"], "read") in mod._grant_tuples(PR.PROMPTS["p-1"].access_grants), (r.text, r2.text))
+
+r = c.post(f"{CAT}/{e_model}/install", headers=H("u-2"), json=ib)
+acc3 = r.json().get("id")
+c.put(f"{ADM}/{e_model}", headers=H("u-ai"), json=entry_body(title="GPT-OSS", status="deprecated"))
+r2 = c.post(f"{P}/api/requests/{acc3}/approve", headers=H("u-ai"), json={})
+check("Prüfen: Eintrag inzwischen abgekündigt -> 409, Antrag bleibt offen",
+      r.status_code == 200 and r2.status_code == 409 and status_of(acc3) == "pending", r2.text)
+c.put(f"{ADM}/{e_model}", headers=H("u-ai"), json=entry_body(title="GPT-OSS", visibility=["g-sales"]))
+r2 = c.post(f"{P}/api/requests/{acc3}/approve", headers=H("u-ai"), json={})
+check("Prüfen: Eintrag für die Person nicht mehr sichtbar -> 409", r2.status_code == 409 and "sichtbar" in r2.json()["detail"], r2.text)
+c.post(f"{P}/api/requests/{acc3}/reject", headers=H("u-ai"), json={"comment": "nur Vertrieb"})
+check("Prüfen: Ablehnen", status_of(acc3) == "rejected")
+
+r = c.post(f"{CAT}/{e_docs}/install", headers=H("u-2"), json=ib)
+check("Hinzufügen: Konnektor läuft über die Art connector (Zuständige wie bisher)",
+      r.status_code == 200 and r.json()["kind"] == "connector" and set(N.SENT[-1][0]) == {"u-adm", "u-adm2"}
+      and next(x for x in mine("u-2") if x["id"] == r.json()["id"])["source"] == "catalog", r.text)
+check("Hinzufügen: Konnektor-Stand 'beantragt'", cat_items("u-2")[0]["Doku-Suche"]["state"] == "requested")
+
+AUDIT.clear()
+r = c.delete(f"{ADM}/{e_kb}", headers=H("u-ai"))
+check("Katalog: Anbieter löscht eigenen Eintrag, Audit catalog_delete",
+      r.status_code == 200 and any('"action": "catalog_delete"' in a for a in AUDIT)
+      and c.get(f"{CAT}/{e_kb}", headers=H("u-ai")).status_code == 404, r.text)
+check("Katalog: fremden Eintrag löschen -> 404", c.delete(f"{ADM}/{e_tool}", headers=H("u-ai")).status_code == 404)
+F.VALVES["enable_access"] = False
+settings()
+check("Katalog per Valve aus: API 403, /api/me meldet aus", c.get(CAT, headers=H("u-1")).status_code == 403
+      and c.get(f"{P}/api/me", headers=H("u-1")).json()["catalog"]["enabled"] is False)
+F.VALVES["enable_access"] = True
+settings()
 
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten

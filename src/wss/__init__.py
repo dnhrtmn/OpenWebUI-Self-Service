@@ -1,9 +1,9 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 2.0.0-spike
+version: 2.0.0-phase1
 required_open_webui_version: 0.13.0
-description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins sowie einen Konnektor-Katalog mit Zugriffsanträgen. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
+description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
 # ---------------------------------------------------------------------------
@@ -25,6 +25,9 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   connector  Zugriff auf einen bestehenden Konnektor (MCP- oder OpenAPI-Tool-Server)
 #              beantragen, für sich oder eigene Gruppen. Freigabe ergänzt die
 #              access_grants der Verbindung in tool_server.connections.
+#   access     Ab 2.0: Lesezugriff auf einen Katalogeintrag (Modell, Skill, Prompt-Vorlage,
+#              Wissensdatenbank, Tool), für sich oder eigene Gruppen und Teams. Entscheidet
+#              die Anbietergruppe des Eintrags. Konnektoren laufen weiter als connector.
 #
 # Dazu ein Konnektor-Katalog: alle Verbindungen mit Status je Person, Modellen, in
 # denen sie hinterlegt sind, und Katalogangaben der Admins (eigene Tabelle).
@@ -37,6 +40,9 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 # je Zielgruppe und Konnektor, Rezertifizierung von Konnektor-Zugriffen, Aufbewahrungsfristen,
 # trennbare Datenbankmigrationen (sql/).
 #
+# Ab 2.0: Katalog „Plugins“ (eigene Tabelle) mit Suche, Details und Hinzufügen, gepflegt
+# von Admins und der Anbietergruppe; Eintrag in der Seitenleiste über static/loader.js.
+#
 # Aufbau (src/wss/, Reihenfolge im Bundle)
 #   core.py         Konstanten, Labels, Zustand je Replica
 #   db.py           Tabellen, Migration, atomare Zustandswechsel
@@ -45,6 +51,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   security.py     Bearer-Pflicht, Audit, Hashes, Rate-Limit
 #   items.py        eigene Modelle und Skills
 #   connectors.py   Konnektoren und Katalog
+#   catalog.py      Katalog „Plugins“: Einträge, Sichtbarkeit, Pflegerechte (ab 2.0)
 #   analysis/       statische Prüfung von Tools und Skills (ohne Ausführung)
 #   notify.py       Open-WebUI-Inbox
 #   submit.py       Anträge anlegen
@@ -55,7 +62,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   ops/            Recovery, Drift, Compliance, Aufbewahrung, Hintergrund-Task, Health
 #   web/            Seite, JSON-API, Guard, Einhängen der Routen
 #   event.py        Event-Function
-#   ui/             Portal-Seite (index.html, style.css, app.js)
+#   ui/             Portal-Seite (index.html, style.css, app.js), Seitenleiste (loader.js)
 #
 # Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
 # Dokumentation: docs/ im Repository OpenWebUI-Self-Service.

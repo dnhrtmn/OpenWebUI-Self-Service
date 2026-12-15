@@ -8,7 +8,7 @@ from fastapi import Depends, HTTPException
 from open_webui.models.users import Users
 from open_webui.utils.auth import get_verified_user
 
-from ..core import ADMIN_KINDS
+from ..core import ADMIN_KINDS, ITEM_LABEL
 from ..settings import _settings
 from ..items import _get_item
 from ..analysis.skill import _file_size
@@ -55,6 +55,12 @@ def _public(rec: dict, names: dict[tuple, str], users: dict[str, dict], with_con
     if rec["kind"] == "connector":
         out["personal"] = bool(payload.get("personal"))
         out["connector_type"] = payload.get("type")
+    if rec["kind"] == "access":
+        out["personal"] = bool(payload.get("personal"))
+        out["catalog_id"] = payload.get("catalog_id")
+        out["object_id"] = payload.get("object_id")
+        out["item_label"] = ITEM_LABEL.get(rec.get("target_type"), rec.get("target_type"))
+        out["version"] = payload.get("version")
     return out
 
 

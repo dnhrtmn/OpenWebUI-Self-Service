@@ -19,6 +19,8 @@ Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene M
 | Owner nach Freigabe | Antragsteller:in | unverändert (Antragsteller:in) | freigebende Admin-Person | freigebende Admin-Person (veröffentlichte Fassung) | – |
 | Eingriff in Core-Routen | Guard auf `POST /api/v1/knowledge/create` | keiner | keiner | keiner | keiner, schreibt `tool_server.connections` |
 
+Ab 2.0 kommt die Art `access` hinzu: Lesezugriff auf einen Eintrag im Katalog „Plugins“ (Modell, Skill, Prompt-Vorlage, Wissensdatenbank, Tool). Sie genehmigt weder Anlegen noch Teilen eines eigenen Objekts, sondern die Nutzung eines geprüften Objekts. Prüfende sind die Anbietergruppe des Eintrags und Admins, es gibt keinen Eingriff in Core-Routen. Konnektoren im Katalog laufen über die Art `connector`.
+
 Functions sind bewusst keine Antragsart: Sie lassen sich nur von Admins anlegen und wirken für alle Nutzer:innen. Für Code ist ein Pull Request im Plugin-Repository der bessere Freigabeschritt.
 
 ## Wissensdatenbanken: Anlegen genehmigen
@@ -243,13 +245,13 @@ Tabelle `kb_selfservice_request` in der Open-WebUI-Datenbank (Schema aus `DATABA
 |---|---|---|
 | `id` | Text, PK | UUID des Antrags |
 | `user_id` | Text, Index | Antragsteller:in |
-| `kind` | Text | `knowledge`, `share`, `tool`, `skill`, `connector` (leer = `knowledge`, Altbestand) |
+| `kind` | Text | `knowledge`, `share`, `tool`, `skill`, `connector`, ab 2.0 `access` (leer = `knowledge`, Altbestand) |
 | `name` | Text | Name der Wissensdatenbank, des Modells, des Tools bzw. des veröffentlichten Skills (max. 120) |
 | `description` | Text | Beschreibung (max. 2000) |
 | `justification` | Text | Begründung (max. 2000) |
 | `audience` | JSON | `[{"type": "group"\|"team", "id": "…"}]`, erhalten Lesezugriff |
 | `status` | Text, Index | `pending`, `approving`, `approved`, `rejected`, `failed`, `withdrawn` |
-| `source` | Text | `portal` oder `native` (abgefangener nativer Dialog) |
+| `source` | Text | `portal`, `native` (abgefangener nativer Dialog) oder ab 2.0 `catalog` |
 | `target_type` | Text | `model`, `skill` (Freigabe), `tool` bzw. `skill` (Einreichung), `connector` |
 | `target_id` | Text | ID des Modells/Skills (Freigabe), die beantragte Tool- oder Skill-ID bzw. der Katalog-Schlüssel des Konnektors |
 | `payload` | JSON | Tool: `{"content", "analysis"}`. Skill: `{"files", "analysis", "source_skill_id", "source_version_id"}`. Konnektor: `{"personal", "type"}` |
@@ -265,6 +267,22 @@ Tabelle `selfservice_connector_meta` (ab 0.6.0) für die Katalogangaben:
 | `connector_key` | Text, PK | Katalog-Schlüssel, z. B. `mcp:crm` |
 | `data` | JSON | `route` (`direct`, `litellm`, `other`), `owner`, `data_class`, `notes`, `requestable`, `hidden` |
 | `updated_by`, `updated_at` | Text, BigInteger | letzte Änderung |
+
+Tabelle `selfservice_catalog` (ab 2.0): Katalog „Plugins“.
+
+| Spalte | Typ | Inhalt |
+|---|---|---|
+| `id` | Text, PK | UUID des Eintrags |
+| `item_type`, `object_id` | Text | Inhaltstyp (`model`, `skill`, `prompt`, `knowledge`, `tool`, `connector`) und ID in Open WebUI bzw. Katalog-Schlüssel des Konnektors, eindeutig je Paar (`uq_wss_catalog_object`) |
+| `title`, `summary`, `description` | Text | Titel, ein Satz für Liste und Suche, Beschreibung (Markdown-Teilmenge) |
+| `category`, `tags` | Text, JSON | Einordnung für Suche und Filter |
+| `provider_group_id` | Text | Anbietergruppe: pflegt den Eintrag und entscheidet Anträge, leer = zentrale Freigabe |
+| `visibility` | JSON | `["*"]` = alle, sonst Gruppen-IDs |
+| `open_for` | JSON | Phase 2: Gruppen, die ohne Antrag hinzufügen dürfen |
+| `version`, `status` | Text | Version des Eintrags, `draft`, `published` oder `deprecated` |
+| `created_by`, `updated_by`, `created_at`, `updated_at` | Text, BigInteger | Pflege |
+
+Anträge der Art `access` speichern in `target_type` den Inhaltstyp, in `target_id` den Eintrag und in `payload` `catalog_id`, `object_id`, `personal`, `provider_group_id`, `version`, nach der Freigabe `granted`. Ein offener Antrag je Person und Eintrag: Unique-Index `uq_wss_open_access`.
 
 Tabelle `selfservice_state` (ab 0.7.0): Schlüssel-Wert-Speicher, damit nur eine Replica eine Meldung verschickt (z. B. `policy` mit dem Fingerabdruck der letzten Abweichungen, `recert:<Konnektor>` mit dem Zeitpunkt der letzten Erinnerung).
 

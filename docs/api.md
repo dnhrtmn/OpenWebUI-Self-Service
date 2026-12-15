@@ -46,7 +46,8 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
   "tool_max_kb": 256,
   "skill_max_kb": 1024,
   "plugins": false,
-  "plugins_label": "Plugins"
+  "plugins_label": "Plugins",
+  "catalog": {"enabled": true, "provider": false, "visible": 12}
 }
 ```
 
@@ -249,6 +250,23 @@ Leere `approver_group_id` entfernt die Zuordnung (zentrale Regel). `404` für un
 ```
 
 `POST /self-service/api/recert/{id}/revoke` mit `{"comment": "…"}` entfernt die damals gesetzten Grants aus der Verbindung und setzt den Antrag auf `revoked`. `409`, wenn der Zugriff nicht mehr aktiv ist. Ab 1.0 in drei Schritten: `revoking`, Grants entfernen, `revoked`. Grants, die ein anderer aktiver Antrag auf denselben Konnektor trägt, bleiben. Bei einem Schreibfehler kommt `500` und der Antrag steht wieder auf `approved`. Bricht die Replica mittendrin ab, setzt die Wartung den Entzug nach 10 Minuten fort.
+
+## Katalog (ab 2.0)
+
+Alle Pfade unter `/self-service/api`, mit `enable_access` aus antworten sie `403`. Schreibende Aufrufe brauchen den Bearer-Header.
+
+| Methode und Pfad | Zweck |
+|---|---|
+| `GET /catalog?q=&type=&category=&page=&per_page=` | Suche über veröffentlichte, für die Person sichtbare Einträge. Je Eintrag `state`: `available`, `requested` oder `added`. Dazu `categories` und `types` (mit Anzahl) für die Filter. Ohne Beschreibung. |
+| `GET /catalog/{id}` | Details mit `description`, `object` (Modell: Basismodell, Konnektoren, Wissensdatenbanken; Prompt-Vorlage: Befehl; Konnektor: Anmeldung, Katalogangaben), `effect` und `install` (`possible`, `reason`, `groups_only`). Anbieter sehen zusätzlich Entwürfe und die Pflegeangaben. |
+| `POST /catalog/{id}/install` | Body `{"justification", "audience": []}`. Ohne Zielgruppe für sich, sonst für eigene Gruppen/Teams (Konnektoren nur Gruppen). Antwort `{"ok", "id", "kind"}` mit `kind` `access` oder `connector`. `409` bei vorhandenem Zugriff oder offenem Antrag. |
+| `GET /admin/catalog` | Pflegbare Einträge (Admins alle, Anbieter die ihrer Gruppe), wählbare Anbietergruppen, alle Gruppen für die Sichtbarkeit, Inhaltstypen, Kategorien. |
+| `GET /admin/catalog/candidates?type=` | Objekte, die die Person aufnehmen darf und die noch nicht im Katalog stehen. |
+| `POST /admin/catalog` | Eintrag anlegen: `item_type`, `object_id`, `title`, `summary`, `description`, `category`, `tags`, `provider_group_id`, `visibility` (`["*"]` = alle), `version`, `status` (`draft`, `published`, `deprecated`). `403` für nicht geprüfte Objekte, `409` wenn das Objekt schon im Katalog steht. |
+| `PUT /admin/catalog/{id}` | Eintrag ändern, gleicher Body. Art und Objekt bleiben fest (`400`). |
+| `DELETE /admin/catalog/{id}` | Eintrag löschen. Erteilte Zugriffe bleiben. |
+
+Zugriffsanträge aus dem Katalog erscheinen in `GET /requests` mit `kind: "access"`, `target_type` = Inhaltstyp, `target_id` = Eintrag, dazu `catalog_id`, `object_id`, `item_label`, `personal`, `version`. Freigeben und Ablehnen wie bei allen Anträgen.
 
 ## `GET /self-service/api/health`
 

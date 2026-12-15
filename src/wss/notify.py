@@ -2,7 +2,7 @@
 
 from open_webui.internal.db import get_async_db_context
 
-from .core import TARGET_LABEL, log
+from .core import ITEM_LABEL, TARGET_LABEL, log
 
 
 async def _inbox(user_ids: set[str], message: str, key: str, v: dict) -> None:
@@ -33,4 +33,6 @@ def _describe(rec: dict) -> str:
         return f"Skill „{rec['name']}“ ({rec.get('target_id')})"
     if rec["kind"] == "connector":
         return f"Zugriff auf Konnektor „{rec['name']}“"
+    if rec["kind"] == "access":
+        return f"Zugriff auf {ITEM_LABEL.get(rec.get('target_type'), 'Objekt')} „{rec['name']}“"
     return f"Wissensdatenbank „{rec['name']}“"

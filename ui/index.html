@@ -4,12 +4,39 @@
 <link rel="stylesheet" href="style.css"></head><body><main>
 <p class="back"><a href="/">&larr; zur&uuml;ck zu Open WebUI</a></p>
 <h1>Self-Service</h1>
-<p class="muted">Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle, Tool- und Skill-Einreichungen sowie Zugriff auf Konnektoren. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
+<p class="muted">Katalog gepr&uuml;fter Inhalte, Antr&auml;ge auf Wissensdatenbanken, Freigaben f&uuml;r eigene Modelle, Tool- und Skill-Einreichungen sowie Zugriff auf Konnektoren. Jeder Antrag wird gepr&uuml;ft, bevor er wirksam wird.</p>
 <nav id="tabs"></nav>
 <div id="msg"></div>
 
 <section data-tab="plugins" hidden><h2 id="pl-title">Plugins</h2>
-<p class="muted">Hier entsteht der Katalog mit gepr&uuml;ften Modellen, Skills, Prompts, Wissensdatenbanken, Konnektoren und Tools. Bis dahin finden Sie Antr&auml;ge und Einreichungen in den anderen Reitern.</p></section>
+<div id="pl-browse">
+<p class="muted small">Gepr&uuml;fte Modelle, Skills, Prompt-Vorlagen, Wissensdatenbanken, Tools und Konnektoren. Hinzuf&uuml;gen gibt Ihnen Lesezugriff, sobald die Anbieter zustimmen. Installiert oder kopiert wird nichts.</p>
+<div class="toolbar"><input type="text" id="pl-q" placeholder="Suchen (Titel, Beschreibung, Schlagwort)" aria-label="Katalog durchsuchen">
+<select id="pl-type" aria-label="Art"><option value="">Alle Arten</option></select>
+<select id="pl-cat" aria-label="Kategorie"><option value="">Alle Kategorien</option></select></div>
+<div id="pl-list" class="tiles"></div></div>
+<div id="pl-detail" hidden></div></section>
+<section data-tab="catalog" hidden><h2>Katalog pflegen</h2>
+<p class="muted small">Ein Eintrag verweist auf ein gepr&uuml;ftes Objekt in Open WebUI: Modelle, Skills und Tools von Admins oder dem Ver&ouml;ffentlichungskonto, eigene Prompt-Vorlagen und Wissensdatenbanken, Konnektoren mit Katalogangaben. Antr&auml;ge auf einen Eintrag entscheidet seine Anbietergruppe.</p>
+<p><button type="button" id="ct-new">Neuer Eintrag</button></p>
+<form id="f-cat" class="card" hidden>
+<h2 id="ct-head">Neuer Eintrag</h2>
+<div class="row"><div><label for="ct-type">Art *</label><select id="ct-type"></select></div>
+<div><label for="ct-object">Objekt *</label><select id="ct-object"></select></div></div>
+<div class="row"><div><label for="ct-name">Titel *</label><input id="ct-name" type="text" maxlength="120" required></div>
+<div><label for="ct-version">Version</label><input id="ct-version" type="text" maxlength="30" placeholder="z. B. 1.0"></div></div>
+<label for="ct-summary">Kurzbeschreibung (ein Satz f&uuml;r Liste und Suche)</label><input id="ct-summary" type="text" maxlength="300">
+<label for="ct-desc">Beschreibung (Abs&auml;tze, Listen mit &bdquo;-&ldquo;, **fett**)</label><textarea id="ct-desc" maxlength="8000"></textarea>
+<div class="row"><div><label for="ct-cat">Kategorie</label><input id="ct-cat" type="text" maxlength="60" list="ct-cats"><datalist id="ct-cats"></datalist></div>
+<div><label for="ct-tags">Schlagworte (kommagetrennt, h&ouml;chstens 10)</label><input id="ct-tags" type="text"></div></div>
+<div class="row"><div><label for="ct-provider">Anbietergruppe (entscheidet Antr&auml;ge)</label><select id="ct-provider"></select></div>
+<div><label for="ct-status">Status</label><select id="ct-status"><option value="draft">Entwurf</option><option value="published">ver&ouml;ffentlicht</option><option value="deprecated">abgek&uuml;ndigt</option></select></div></div>
+<label>Sichtbar f&uuml;r</label>
+<div class="groups"><label><input type="radio" name="ct-vis" value="all" id="ct-vis-all" checked> alle</label>
+<label><input type="radio" name="ct-vis" value="groups" id="ct-vis-groups"> bestimmte Gruppen</label></div>
+<div id="ct-groups" class="groups" hidden></div>
+<p><button type="submit">Speichern</button> <button type="button" class="sec" id="ct-cancel">Abbrechen</button></p></form>
+<div id="ct-list" class="muted">l&auml;dt&hellip;</div></section>
 <section data-tab="knowledge" hidden><h2>Neue Wissensdatenbank beantragen</h2>
 <p class="muted small">Nach der Freigabe wird die Wissensdatenbank angelegt. Sie werden Eigent&uuml;mer:in und k&ouml;nnen Dokumente hochladen.</p>
 <form id="f-knowledge">

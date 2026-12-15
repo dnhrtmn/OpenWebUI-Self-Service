@@ -68,6 +68,16 @@ Stabilisierung nach der Aufwand-Nutzen-Bewertung des Security-Reviews. Keine neu
 - **Modellkopien:** Erreicht eine Kopie mehrere Fachbereiche, geben neue Versionen nur noch die zentralen Approver frei. Eine vorhandene Kopie `<ID>-freigabe` muss `publisher_user_id` oder einer Person gehören, die eine Freigabe dieser Kopie entschieden hat, sonst `409`.
 - Rolling Restart wie immer. Wer eine interne CI nutzt: `tools/check.sh` dort aufrufen.
 
+### Update auf 2.0.0-phase1 (Vorabversion)
+
+Katalog „Plugins“, Phase 1 des Plans für Version 2. Ohne weitere Einstellung ändert sich für Nutzer:innen nichts Sichtbares: Der Reiter „Plugins“ erscheint erst, wenn ein Eintrag veröffentlicht ist oder die Seitenleiste eingeschaltet wird.
+
+- **Neue Tabelle** `selfservice_catalog` und neuer Unique-Index `uq_wss_open_access` auf `kb_selfservice_request`. Mit `auto_migrate` an legt die Function beides beim Start an. Mit `auto_migrate` aus zuerst `sql/postgresql/schema.sql` einspielen (idempotent), sonst meldet Health `schema_missing`.
+- **Neue Valves:** `enable_access` (Standard an) und `catalog_provider_group_ids` (leer). Für den Pilot die ID der Gruppe des AI-Teams eintragen.
+- **Header der Portalseite:** `font-src 'self'` für die Schrift von Open WebUI (ab 2.0.0-spike schon `frame-ancestors 'self'`).
+- Offene Zugriffsanträge zählen wie alle Anträge gegen `max_open_requests_per_user`. Wer viele Einträge auf einmal hinzufügen lassen will, stößt bei Standard 3 schnell an die Grenze; für den Pilot ggf. erhöhen.
+- Rolling Restart wie immer.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:
@@ -86,9 +96,21 @@ Jede Replica führt die Wartung selbst aus (jede Minute die Seitenleiste, alle 1
 {"reconciled": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0, "purged": 12}
 ```
 
-## Seitenleiste „Plugins“ (ab 2.0, Spike)
+## Katalog „Plugins“ (ab 2.0)
 
-Mit dem Valve `sidebar_enabled` erscheint in der Seitenleiste von Open WebUI ein Eintrag (Beschriftung: `sidebar_label`, Standard „Plugins“). Er öffnet das Portal als Overlay über dem Chat, mit Esc, Klick daneben oder × geht es wieder zu. Standard ist aus, bis der Katalog aus Phase 1 da ist.
+Der Katalog zeigt geprüfte Objekte, die es in Open WebUI schon gibt: Modelle, Skills, Prompt-Vorlagen, Wissensdatenbanken, Tools und Konnektoren. Hinzufügen ist in Phase 1 immer ein Antrag; nach der Freigabe hat die Person (oder die gewählte Gruppe) Lesezugriff auf das Objekt. Kopiert oder installiert wird nichts.
+
+- **Wer pflegt:** Admins alle Einträge, Mitglieder der Anbietergruppen (`catalog_provider_group_ids`) die Einträge ihrer Gruppe. Reiter „Katalog pflegen“: Art und Objekt wählen, Titel, Kurzbeschreibung, Beschreibung, Kategorie, Schlagworte, Anbietergruppe, Sichtbarkeit (alle oder bestimmte Gruppen), Version, Status.
+- **Was aufgenommen werden kann:** Modelle, Skills und Tools im Besitz von Admins oder des Veröffentlichungskontos (`publisher_user_id`); eigene Modelle laufen vorher über „Modell freigeben“, Skills über „Skill einreichen“. Prompt-Vorlagen von Admins oder eigene. Wissensdatenbanken nehmen ihre Owner oder Admins auf. Konnektoren Admins oder die Datenverantwortlichen (Zuständigkeit je Konnektor), nur wenn Anträge für den Konnektor erlaubt und er nicht verborgen ist.
+- **Wer entscheidet:** die Anbietergruppe des Eintrags, dazu Admins. Einträge ohne Anbietergruppe (nur Admins können das so anlegen) entscheiden die zentralen Approver. Konnektoren entscheiden weiter die Zuständigen wie im Reiter „Konnektoren“.
+- **Sichtbarkeit:** Nutzer:innen sehen veröffentlichte Einträge für alle oder für eine ihrer Gruppen. Entwürfe und abgekündigte Einträge sehen nur Anbieter und Admins. Wird ein Eintrag nach dem Antrag abgekündigt, zurückgezogen oder für die Person unsichtbar, lässt sich der Antrag nur noch ablehnen.
+- **Löschen** entfernt nur den Eintrag. Erteilte Zugriffe bleiben, sie stehen weiter in den Rechten des Objekts.
+- **Ausschalten:** `enable_access` aus blendet Reiter und API aus (`403`), bestehende Zugriffe bleiben.
+- **Prüfen, wer Zugriff hat:** wie bisher in den Zugriffsrechten des Objekts in Open WebUI; jeder Zugriff aus dem Katalog ist zusätzlich ein Antrag mit Status `approved` (Quelle `catalog`) im Audit-Log.
+
+## Seitenleiste „Plugins“ (ab 2.0)
+
+Mit dem Valve `sidebar_enabled` erscheint in der Seitenleiste von Open WebUI ein Eintrag (Beschriftung: `sidebar_label`, Standard „Plugins“). Er öffnet das Portal als Overlay über dem Chat, mit Esc, Klick daneben oder × geht es wieder zu. Standard ist aus; für den Pilot einschalten. Der Eintrag öffnet den Reiter „Plugins“ (Katalog).
 
 - **So funktioniert es:** Open WebUI lädt auf jeder Seite `/static/loader.js` und kopiert die Datei bei jedem Start neu ins Static-Verzeichnis. Die Function hängt dort einen markierten Block an (`/* openwebui-self-service:begin */` … `:end */`), der Rest der Datei bleibt unverändert. Geschrieben wird atomar über eine Nachbardatei.
 - **Wer den Eintrag sieht:** alle Angemeldeten, für die `/self-service/api/me` antwortet. Das Skript fragt einmal je Anmeldung. Portal aus, Function inaktiv oder `sidebar_enabled` aus blenden den Eintrag aus, auch wenn der Block noch in der Datei steht.

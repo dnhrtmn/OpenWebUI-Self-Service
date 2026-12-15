@@ -57,16 +57,17 @@ Reihenfolge wie im Bundle (`MODULES` in `tools/build.py`):
 | `security.py` | Bearer-Pflicht, Audit-Log, Inhalts-Hashes, Rate-Limit |
 | `items.py` | eigene Modelle und Skills der Antragsteller:innen |
 | `connectors.py` | Konnektoren aus `tool_server.connections`, Katalog ohne Geheimnisse |
+| `catalog.py` | Katalog „Plugins“ (ab 2.0): Einträge, Sichtbarkeit, Pflegerechte, aufnehmbare Objekte, Stand je Person |
 | `analysis/tool.py`, `analysis/skill.py`, `analysis/run.py` | statische Prüfung von Tools und Skills, Ausführung im Thread-Pool mit Zeitlimit |
 | `notify.py` | Open-WebUI-Inbox |
 | `submit.py` | Anträge anlegen: Limits, Konflikte, Benachrichtigung |
 | `fingerprint.py` | Fingerabdruck für die Drift-Erkennung |
-| `kinds/knowledge.py`, `share.py`, `tool.py`, `skill.py`, `connector.py` | Fachlogik je Antragsart, aufgerufen über `HANDLERS` |
+| `kinds/knowledge.py`, `share.py`, `tool.py`, `skill.py`, `connector.py`, `access.py` | Fachlogik je Antragsart, aufgerufen über `HANDLERS` (`access`: Lesezugriff auf einen Katalogeintrag, ab 2.0) |
 | `approval.py` | Freigeben und Ablehnen, Prüfung zum Freigabezeitpunkt |
 | `recert.py` | Rezertifizierung von Konnektor-Zugriffen |
 | `ops/recovery.py`, `drift.py`, `policy.py`, `retention.py`, `maintenance.py`, `health.py` | Betrieb |
 | `web/schemas.py`, `web/common.py` | Request-Bodies, gemeinsame Hilfen der Routen |
-| `web/page.py`, `api_portal.py`, `api_requests.py`, `api_admin.py`, `api_recert.py`, `guard.py` | Routengruppen (`_routes_*`) |
+| `web/page.py`, `api_portal.py`, `api_requests.py`, `api_admin.py`, `api_recert.py`, `api_catalog.py`, `guard.py` | Routengruppen (`_routes_*`) |
 | `web/mount.py` | Routen einhängen (Prune-Muster), Selbsttest des Guards |
 | `event.py` | Event-Function, Valves, Reaktion auf Events |
 

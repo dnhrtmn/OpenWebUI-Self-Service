@@ -6,8 +6,8 @@
 
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
-| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 71 von 71 Prüfungen bestanden (Function 2.0.0-spike mit Browser-Test, 15.12.2026); 64 von 64 mit 1.0.0 |
-| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 71 von 71 Prüfungen bestanden (Function 2.0.0-spike mit Browser-Test, 15.12.2026); 64 von 64 mit 1.0.0 |
+| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 92 von 92 Prüfungen bestanden (Function 2.0.0-phase1 mit Browser-Test, 15.12.2026); 64 von 64 mit 1.0.0 |
+| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 92 von 92 Prüfungen bestanden (Function 2.0.0-phase1 mit Browser-Test, 15.12.2026); 64 von 64 mit 1.0.0 |
 
 In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
 
@@ -19,6 +19,7 @@ In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehler
 - **Gleichzeitigkeit:** 8 parallele Anträge über A und B gegen das Limit (Advisory Lock), gleiche Tool-ID von zwei Personen gleichzeitig (Unique-Index).
 - **Echte Core-Handler:** Skill über `create_new_skill` mit Bestätigungspflicht. Tool ab 1.0: Annahme legt nichts an (bis 0.9 `create_new_tools`).
 - **Ab 2.0 (Spike):** Block in `/static/loader.js` auf beiden Replicas, Health je Replica, `/api/me` mit `plugins`, Header für das Overlay. Mit `--browser /pfad/zu/chrome` (Playwright) zusätzlich im echten Browser: Eintrag „Plugins“ in der Seitenleiste, Klick öffnet das Overlay mit dem Portal, Esc schließt es, auf A und B. Lokal bekommt jede Replica ein eigenes `STATIC_DIR` wie in Containern.
+- **Katalog (ab 2.0):** Anbietergruppe mit eigener Person, Admin legt Modell, Prompt-Vorlage und Wissensdatenbank über die echte API an. Kandidaten nur geprüfter Modelle, Einträge für alle vier Inhaltstypen über A und B, Sichtbarkeit je Gruppe, Stand „hinzugefügt“ bei vorhandenem Konnektor-Zugriff, Details ohne Systemprompt. Antrag auf B, Freigabe durch die Anbieterin auf A (zentrale Approver `403`), danach echte Grants: Modell lesbar, Prompt-Vorlage für die Gruppe lesbar und für andere nicht, Wissensdatenbank lesbar, Konnektor über die Art `connector` mit Grant in der Verbindung. Eintrag zwischenzeitlich Entwurf: Freigabe `409`. Mit `--browser`: Kacheln, Details mit Beschreibung, Hinzufügen über die Oberfläche, Reiter „Katalog pflegen“ mit Formular.
 - **Ab 1.0:** vier Konnektor-Freigaben gleichzeitig auf beiden Replicas ohne verlorenen Grant, zwei Entzüge gleichzeitig, abgebrochener Entzug wird von der Wartung fortgesetzt, vorab angelegte Modellkopie wird abgewiesen (S29), Prüfliste aus PostgreSQL ohne Code.
 - **Modelle:** eigenes Modell anlegen, teilen, Kopie mit Versionen 1 und 2, Diff mit echten `ModelMeta`/`ModelParams`, Historien-Eintrag in Open WebUI, Änderung am Original wirkt nicht.
 - **Konnektoren:** echte Verbindung, Katalog ohne Schlüssel, Antrag, Freigabe, Prüfung mit `has_connection_access`.

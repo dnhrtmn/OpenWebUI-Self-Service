@@ -101,7 +101,7 @@ admin_id = get(A, "/api/v1/auths/", adm).json()["id"]
 PW = "Test-Passwort-1"
 people = {}
 for key, name in [("anna", "Anna Antrag"), ("bernd", "Bernd Approver"), ("dora", "Dora Vertrieb"), ("emil", "Emil Extern"),
-                  ("admin2", "Zweit Admin")]:
+                  ("admin2", "Zweit Admin"), ("ines", "Ines AI-Team")]:
     email = f"{key}.{RUN}@example.org"
     role = "admin" if key == "admin2" else "user"
     r = post(A, "/api/v1/auths/add", adm, json={"name": name, "email": email, "password": PW, "role": role})
@@ -530,6 +530,132 @@ if V20:
     time.sleep(16)
     check("Seitenleiste aus: Block auf beiden Replicas entfernt",
           all(MARK not in get(base, "/static/loader.js", None).text for base in (A, B)))
+
+# ---------------------------------------------------------------------------
+# Katalog „Plugins“ (ab 2.0, Phase 1): Einträge, Antragsart access, echte Grants, Oberfläche
+# ---------------------------------------------------------------------------
+if V20:
+    g_ai = group("AI-Team", ["ines"])
+    set_valves(catalog_provider_group_ids=g_ai, max_open_requests_per_user=10)
+    CAT, ADM = f"{P}/api/catalog", f"{P}/api/admin/catalog"
+    cmodel = f"it-katalog-{RUN}"
+    r = post(A, "/api/v1/models/create", adm, json={"id": cmodel, "base_model_id": "gpt-test", "name": f"IT Katalog-Modell {RUN}",
+                                                   "meta": {"description": "vom AI-Team", "toolIds": [f"server:mcp:{cid}"]},
+                                                   "params": {"system": "intern"}})
+    check("Katalog: Admin legt geprüftes Modell an", r.status_code == 200, r.text)
+    r = post(A, "/api/v1/prompts/create", adm, json={"command": f"angebot{RUN}", "name": f"IT Angebot {RUN}",
+                                                    "content": "Schreibe ein Angebot für {{kunde}}"})
+    pid = r.json().get("id") if r.status_code == 200 else None
+    check("Katalog: Admin legt Prompt-Vorlage an", bool(pid), r.text)
+    r = post(A, "/api/v1/knowledge/create", adm, json={"name": f"IT Richtlinien {RUN}", "description": "Reisen, Urlaub"})
+    kid = r.json().get("id") if r.status_code == 200 else None
+    check("Katalog: Admin legt Wissensdatenbank an", bool(kid), r.text)
+    cand = {x["id"] for x in get(B, f"{ADM}/candidates?type=model", tok["ines"]).json().get("items", [])}
+    check("Katalog (B): Anbieterin sieht nur geprüfte Modelle als Kandidaten", cmodel in cand and model_id not in cand, cand)
+
+    def entry(base, who, **kw):
+        body = {"item_type": "model", "object_id": "", "title": "", "summary": "", "description": "", "category": "",
+                "tags": [], "provider_group_id": g_ai, "visibility": ["*"], "version": "1.0", "status": "published", **kw}
+        r = post(base, ADM, tok[who], json=body)
+        return r.json().get("id") if r.status_code == 200 else print("   Eintrag:", r.status_code, r.text[:200])
+
+    e_model = entry(B, "ines", object_id=cmodel, title=f"IT Katalog-Modell {RUN}", summary="Allzweckmodell des AI-Teams",
+                    category="Allgemein", description="Für Texte und Recherche.\n\n- nutzt den IT-MCP\n- **ohne** Internet")
+    e_prompt = entry(A, "admin", item_type="prompt", object_id=pid, title=f"IT Angebot {RUN}", category="Vertrieb",
+                     visibility=[g_sales])
+    e_kb = entry(A, "admin", item_type="knowledge", object_id=kid, title=f"IT Richtlinien {RUN}", category="Personal")
+    e_conn = entry(A, "admin", item_type="connector", object_id=f"mcp:{cid}", title=f"IT MCP {RUN}", provider_group_id="")
+    check("Katalog: Einträge für Modell, Prompt-Vorlage, Wissensdatenbank und Konnektor",
+          all((e_model, e_prompt, e_kb, e_conn)), (e_model, e_prompt, e_kb, e_conn))
+
+    def seen(base, who):
+        return {i["id"]: i for i in get(base, f"{CAT}?per_page=100", tok[who]).json().get("items", [])}
+
+    se, sa = seen(A, "emil"), seen(B, "anna")
+    check("Katalog: Sichtbarkeit je Gruppe, über beide Replicas", e_prompt in sa and e_prompt not in se
+          and {e_model, e_kb, e_conn} <= set(se), (list(se), list(sa)))
+    check("Katalog: Konnektor mit Zugriff gilt als hinzugefügt", se[e_conn]["state"] == "added", se.get(e_conn))
+    d = get(B, f"{CAT}/{e_model}", tok["emil"]).json()
+    check("Katalog: Details mit Konnektor des Modells, ohne Systemprompt",
+          d.get("object", {}).get("connectors") == [f"IT MCP {RUN}"] and "intern" not in json.dumps(d.get("object")), d.get("object"))
+
+    r = post(B, f"{CAT}/{e_model}/install", tok["emil"], json={"justification": "Texte schreiben", "audience": []})
+    acc = r.json().get("id")
+    check("Hinzufügen (B): Antrag der Art access", r.status_code == 200 and r.json().get("kind") == "access", r.text)
+    check("Hinzufügen: vorher kein Zugriff aufs Modell", get(A, f"/api/v1/models/model?id={cmodel}", tok["emil"]).status_code != 200)
+    pend = {x["id"] for x in get(A, f"{P}/api/requests?scope=pending", tok["ines"]).json().get("items", [])}
+    check("Prüfen (A): Anbieterin sieht den Antrag", acc in pend, pend)
+    r = post(A, f"{P}/api/requests/{acc}/approve", tok["bernd"], json={})
+    check("Prüfen: zentrale Approver entscheiden Katalog-Anträge nicht", r.status_code == 403, r.text)
+    r = post(A, f"{P}/api/requests/{acc}/approve", tok["ines"], json={"comment": "gern"})
+    check("Prüfen (A): Anbieterin gibt frei", r.status_code == 200, r.text)
+    check("Zugriff (B): Modell für die Person lesbar (echter Grant)",
+          get(B, f"/api/v1/models/model?id={cmodel}", tok["emil"]).status_code == 200)
+    check("Katalog (B): Stand danach hinzugefügt", seen(B, "emil")[e_model]["state"] == "added")
+
+    r = post(A, f"{CAT}/{e_prompt}/install", tok["anna"], json={"justification": "Vertrieb", "audience": [{"type": "group", "id": g_sales}]})
+    r2 = post(B, f"{P}/api/requests/{r.json().get('id')}/approve", tok["ines"], json={})
+    check("Prompt für Gruppe: Vertrieb liest die Vorlage, andere nicht", r.status_code == 200 and r2.status_code == 200
+          and get(A, f"/api/v1/prompts/id/{pid}", tok["dora"]).status_code == 200
+          and get(A, f"/api/v1/prompts/id/{pid}", tok["emil"]).status_code != 200, (r.text, r2.text))
+    r = post(A, f"{CAT}/{e_kb}/install", tok["emil"], json={"justification": "Reiseplanung", "audience": []})
+    r2 = post(A, f"{P}/api/requests/{r.json().get('id')}/approve", tok["ines"], json={})
+    check("Wissensdatenbank: Person liest nach Freigabe", r2.status_code == 200
+          and get(B, f"/api/v1/knowledge/{kid}", tok["emil"]).status_code == 200, r2.text)
+    wc = next(w for w in ("anna", "dora", "bernd") if seen(A, w)[e_conn]["state"] == "available")
+    r = post(B, f"{CAT}/{e_conn}/install", tok[wc], json={"justification": "Code-Suche", "audience": []})
+    r2 = post(A, f"{P}/api/requests/{r.json().get('id')}/approve", adm, json={})
+    entry_c = next((x for x in get(A, f"{P}/api/connectors", tok[wc]).json()["items"] if x["key"] == f"mcp:{cid}"), {})
+    check("Konnektor aus dem Katalog: Art connector, Grant in der Verbindung", r.json().get("kind") == "connector"
+          and r2.status_code == 200 and entry_c.get("my_access") is True, (r.text, r2.text))
+    r = post(B, f"{CAT}/{e_kb}/install", tok["anna"], json={"justification": "x", "audience": []})
+    put(A, f"{ADM}/{e_kb}", adm, json={"item_type": "knowledge", "object_id": kid, "title": f"IT Richtlinien {RUN}",
+                                       "provider_group_id": g_ai, "visibility": ["*"], "status": "draft"})
+    r2 = post(B, f"{P}/api/requests/{r.json().get('id')}/approve", tok["ines"], json={})
+    check("Prüfen: Eintrag inzwischen Entwurf -> 409", r2.status_code == 409, r2.text)
+    post(B, f"{P}/api/requests/{r.json().get('id')}/reject", tok["ines"], json={"comment": "überarbeitet"})
+
+    if args.browser and sync_playwright:
+        with sync_playwright() as pw:
+            br = pw.chromium.launch(executable_path=args.browser, args=["--no-sandbox", "--no-proxy-server"])
+            ok_list = ok_detail = ok_install = ok_admin = False
+            try:
+                for who, base in (("dora", B), ("ines", A)):
+                    ctx = br.new_context(viewport={"width": 1280, "height": 900})
+                    host = base.split("//", 1)[1].split(":")[0]
+                    ctx.add_cookies([{"name": "token", "value": tok[who], "domain": host, "path": "/"}])  # Seite prüft das Cookie
+                    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(tok[who])});")
+                    pg = ctx.new_page()
+                    pg.goto(base + P, wait_until="domcontentloaded")
+                    if who == "dora":
+                        pg.wait_for_selector("#pl-list button.tile", timeout=20000)
+                        ok_list = pg.locator("#pl-list button.tile").count() >= 3
+                        pg.screenshot(path="/tmp/wss-catalog-list.png")
+                        pg.locator("#pl-list button.tile", has_text=f"IT Katalog-Modell {RUN}").click()
+                        pg.wait_for_selector("#pl-detail h2", timeout=10000)
+                        ok_detail = pg.inner_text("#pl-detail h2") == f"IT Katalog-Modell {RUN}" and pg.locator("#pl-detail .md li").count() == 2
+                        pg.fill("#pl-just", "Texte im Vertrieb")
+                        pg.get_by_role("button", name="Hinzufügen beantragen").click()
+                        pg.locator("#msg", has_text="Antrag eingereicht").wait_for(timeout=10000)  # CSP: kein eval
+                        ok_install = "beantragt" in pg.inner_text("#pl-detail")
+                        pg.screenshot(path="/tmp/wss-catalog-detail.png")
+                    else:
+                        pg.wait_for_selector("#tabs button[data-tab='catalog']", timeout=20000)
+                        pg.click("#tabs button[data-tab='catalog']")
+                        pg.wait_for_selector("#ct-list table", timeout=10000)
+                        ok_admin = pg.locator("#ct-list tr").count() >= 2
+                        pg.click("#ct-new")
+                        pg.wait_for_selector("#ct-object option[value]", state="attached", timeout=10000)
+                        pg.screenshot(path="/tmp/wss-catalog-admin.png", full_page=True)
+                    ctx.close()
+            except Exception as e:
+                print("   Browser:", type(e).__name__, str(e)[:300])
+            br.close()
+        check("Katalog im Browser: Kacheln, Details mit Beschreibung, Hinzufügen, Pflege für Anbieter",
+              ok_list and ok_detail and ok_install and ok_admin, (ok_list, ok_detail, ok_install, ok_admin))
+        pend = [x for x in get(A, f"{P}/api/requests?scope=mine", tok["dora"]).json()["items"] if x["kind"] == "access"]
+        check("Katalog im Browser: Antrag liegt vor", any(x.get("catalog_id") == e_model and x["status"] == "pending" for x in pend), pend)
+    set_valves(max_open_requests_per_user=3)
 
 # ---------------------------------------------------------------------------
 # Rechte-Policy, Rate-Limit über Redis, Deaktivierung

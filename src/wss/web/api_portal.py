@@ -15,6 +15,7 @@ from ..items import _owned_items
 from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
 from ..kinds.share import _release_id, _release_meta, _release_of
 from ..recert import _recert_scope
+from ..catalog import _cat_list, _is_provider, _provider_ctx, _visible
 from .schemas import ConnectorMetaBody
 from .common import _active_user
 
@@ -26,8 +27,14 @@ def _routes_portal(router, prefix: str) -> None:
         v, _ = await _settings()
         ctx = await _decide_ctx(user, v)
         dept = any(st == "group" and gid in ctx["member"] for (st, _sid), gid in ctx["resp"].items())
+        catalog = {"enabled": _kind_enabled("access", v), "provider": False, "visible": 0}
+        if catalog["enabled"]:  # Reiter „Plugins“: für Anbieter immer, sonst sobald etwas sichtbar ist
+            pctx = await _provider_ctx(user, v)
+            catalog["provider"] = _is_provider(pctx)
+            catalog["visible"] = sum(1 for e in await _cat_list() if _visible(e, pctx["member"]))
         return {
-            "is_approver": ctx["central"] or dept,
+            "is_approver": ctx["central"] or dept or bool(ctx["providers"]),
+            "catalog": catalog,
             "recert": user.role == "admin" or bool(await _recert_scope(user)),
             "share_mode": v.get("share_mode", "copy"),
             "is_admin_reviewer": _is_admin_reviewer(user),
