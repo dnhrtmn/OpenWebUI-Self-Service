@@ -8,7 +8,7 @@ const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Ski
 const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
-let me=null,items=[],current='mine',conns=[],focusConn='';
+let me=null,items=[],current='mine',conns=[],focusConn='',focusEntry='';
 async function api(path,opts){
   opts=opts||{};
   const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
@@ -45,7 +45,7 @@ function show(name){
   document.querySelectorAll('section[data-tab]').forEach(function(s){s.hidden=s.dataset.tab!==name;});
   document.querySelectorAll('#tabs button').forEach(function(b){b.className=b.dataset.tab===name?'on':'';});
   if(name==='mine')loadMine(1);if(name==='review')loadPending(1);if(name==='status'){loadStatus();loadResp();}if(name==='recert')loadRecert();if(name==='share'||name==='skill')loadItems();if(name==='connectors')loadConnectors();
-  if(name==='plugins'){closeEntry();loadCatalog(1);}if(name==='catalog')loadCatAdmin();
+  if(name==='plugins'){closeEntry();loadCatalog(1);if(focusEntry){const id=focusEntry;focusEntry='';openEntry(id);}}if(name==='catalog')loadCatAdmin();
 }
 function audiencePickers(){
   document.querySelectorAll('[data-aud]').forEach(function(g){
@@ -320,7 +320,8 @@ function renderConnectors(){
   box.appendChild(el('p',list.length+' von '+conns.length+' Konnektoren','muted small'));
   list.forEach(function(c){box.appendChild(connectorCard(c));});
   if(focusConn){const k=focusConn;focusConn='';const card=[...box.querySelectorAll('[data-key]')].find(function(n){return n.dataset.key===k;});
-    if(card){const d=card.querySelector('details.req');if(d)d.open=true;card.scrollIntoView({block:'start'});}}
+    if(card){const d=card.querySelector('details.req');if(d)d.open=true;card.scrollIntoView({block:'start'});
+      const c=conns.find(function(x){return x.key===k;});if(c)document.getElementById('cn-q').value=c.name;}}
 }
 function connectorCard(c){
   const card=el('div',null,'card');card.dataset.key=c.key;const head=el('div');
@@ -657,6 +658,8 @@ if(window.self!==window.top){
     // #connectors/<Schlüssel> (Karte im Chat, ab 2.0.0-phase1.2): Konnektor suchen und Antrag aufklappen
     const hp=location.hash.split('/'),h=hp[0];
     if(h==='#connectors'&&hp.length>1){try{focusConn=decodeURIComponent(hp.slice(1).join('/'));}catch(e){focusConn='';}document.getElementById('cn-q').value=focusConn;}
+    // #plugins/<Eintrag> (Karte im Chat, ab 2.1.0): Details mit „Hinzufügen“ öffnen
+    if(h==='#plugins'&&hp.length>1&&/^[A-Za-z0-9._~-]{1,100}$/.test(hp[1]))focusEntry=hp[1];
     show((h==='#plugins'||!h)&&plugins?'plugins':h==='#connectors'&&me.enabled.connector?'connectors':h==='#mine'?'mine':h==='#catalog'&&me.catalog.provider?'catalog':h==='#review'&&reviewer()?'review':h==='#status'&&me.is_admin?'status':h==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();

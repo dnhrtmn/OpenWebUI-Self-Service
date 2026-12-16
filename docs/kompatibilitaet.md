@@ -30,6 +30,7 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | `open_webui.env` | `DATABASE_SCHEMA` |
 | `app.state` (ab 2.0.0-phase1.2) | `wss_chat`: Schnittstelle für Filter und Action, erreichbar über `__request__.app.state` |
 | Filter-Inlet (ab 2.0.0-phase1.2) | `__user__`, `__request__`, `__model__` (`info.meta.toolIds`), `__metadata__` (`task`), `__event_emitter__` (`embeds` mit HTML-Text, `notification`) |
+| Tool (ab 2.1.0) | Rückgabe `(HTMLResponse inline, Kontext)`, Karten in `[id*="-tool-call-embed-"] iframe`; `tool_ids` im Body wertet Open WebUI erst nach den Filtern aus |
 | Chat-Seite (ab 2.0.0-phase1.2) | Einbettungen in `[id$="-embeds-container"] iframe` mit `sandbox` ohne `allow-same-origin`; Nachricht `iframe:height` setzt die Höhe |
 | Action (ab 2.0.0-phase1.2) | `body.messages` bis zur Antwort, `body.id`, `__request__`, `__model__`, `__event_call__` mit `request:elicitation` (`mode`, `message`, `requestedSchema`, `server_name`, `timeout_ms`; Antwort `action`, `content`) bzw. `input` mit `input.type = select`, `__event_emitter__` (`notification`, `status`) |
 | `open_webui.config` (ab 2.0) | `STATIC_DIR`: Static-Verzeichnis, in dem `loader.js` liegt |

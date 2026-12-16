@@ -72,6 +72,7 @@ MODULES = [
     "analysis/run.py",
     "notify.py",
     "submit.py",
+    "rich_ui.py",
     "chat.py",
     "fingerprint.py",
     "kinds/knowledge.py",

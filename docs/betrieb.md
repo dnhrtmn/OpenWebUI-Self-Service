@@ -92,6 +92,16 @@ Konnektor-Hinweis im Chat ([chat-hinweis.md](chat-hinweis.md)). Keine neuen Tabe
 - Im Reiter „Konnektoren“ für wichtige Konnektoren Suchbegriffe pflegen, allgemeine Namen auf „im Chat erkennen: aus“.
 - Rückbau: Filter (und Action) deaktivieren, `chat_links` aus. Vorhandene Karten in alten Chats bleiben sichtbar, ihr Link zeigt dann den Strg-Klick-Hinweis.
 
+### Update auf 2.1.0-preview (Vorabversion)
+
+Plugin Discovery im Chat ([discovery.md](discovery.md)). Keine neuen Tabellen, Spalten oder Valves der Event-Function.
+
+- Event-Function aktualisieren, alle Replicas neu starten. Health: `"chat": {"api": 2}`.
+- Tool `workspace_tools/plugin_discovery.py` als `wss_plugin_discovery` einspielen, Lesezugriff für alle.
+- Filter auf 1.2.0 aktualisieren (er braucht API 2; mit älterer Event-Function bleibt er still). Valve `discovery_tool_id = wss_plugin_discovery`.
+- Modelle mit nativem Function Calling; `chat_links` an.
+- Rückbau: Tool deaktivieren und `discovery_tool_id` leeren.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:

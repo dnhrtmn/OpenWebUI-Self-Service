@@ -1,7 +1,7 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 2.0.0-phase1.2
+version: 2.1.0-preview
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
@@ -44,6 +44,8 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 # von Admins und der Anbietergruppe; Eintrag in der Seitenleiste über static/loader.js.
 # Ab 2.0.0-phase1.2: Konnektor-Hinweis im Chat. Filter und Action liegen als eigene Functions unter
 # functions/ (connector_hint_filter.py, connector_request_action.py) und nutzen app.state.wss_chat.
+# Ab 2.1.0: Plugin Discovery. Das Tool workspace_tools/plugin_discovery.py zeigt Katalog, eigene Konnektoren
+# und Anträge als Karte; der Filter schlägt passende Katalogeinträge vor.
 #
 # Aufbau (src/wss/, Reihenfolge im Bundle)
 #   core.py         Konstanten, Labels, Zustand je Replica
@@ -57,7 +59,8 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   analysis/       statische Prüfung von Tools und Skills (ohne Ausführung)
 #   notify.py       Open-WebUI-Inbox
 #   submit.py       Anträge anlegen
-#   chat.py         Konnektor-Hinweis im Chat: Schnittstelle app.state.wss_chat (ab 2.0.0-phase1.2)
+#   rich_ui.py      Karten im Chat: eine Gestaltung für Hinweis, Discovery, Konnektoren, Anträge (ab 2.1.0)
+#   chat.py         Self-Service im Chat: Schnittstelle app.state.wss_chat für Filter, Tool und Action
 #   fingerprint.py  Fingerabdruck für die Drift-Erkennung
 #   kinds/          Fachlogik je Antragsart
 #   approval.py     Freigeben und Ablehnen

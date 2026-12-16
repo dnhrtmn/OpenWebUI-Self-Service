@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0-preview – 2026-12-17 (Plugin Discovery im Chat)
+
+Der Self-Service kommt in den Chat: eigene Konnektoren, passende Katalogeinträge und eigene Anträge als Karte mit Weg ins Portal. Details: [docs/discovery.md](docs/discovery.md).
+
+- **Karten aus einer Hand:** neues Modul `src/wss/rich_ui.py`. Der Self-Service rendert alle Karten (Hinweis, Discovery, Konnektoren, Anträge) gleich, passend zu Open WebUI in hell und dunkel (Farbschema und Schrift über das Skript in der Seite), mobil umbrechend, mit Uhrzeit des Stands. Texte escaped, Ziele nur feste Portal-Anker.
+- **Schnittstelle API 2** (`app.state.wss_chat`): `discover`, `my_connectors`, `my_requests`, `hint_card`; `connector_hints` mit Katalogvorschlägen. Discovery ohne Embedding und ohne LLM-Aufruf, nur sichtbare und geprüfte Einträge, Konnektoren ohne sichtbaren Eintrag wie im Reiter „Konnektoren“.
+- **Neues Tool** `workspace_tools/plugin_discovery.py` (`discover_plugins`, `list_my_connectors`, `list_my_requests`): nur lesend, gibt Karte und Kontext zurück.
+- **Filter 1.2.0:** schlägt Katalogeinträge vor, deren Titel in der Nachricht steht; Karten kommen aus dem Self-Service; Valve `discovery_tool_id` schaltet das Tool in jedem Chat zu (Open WebUI wählt Standard-Tools eines Modells im Browser nicht zuverlässig vor). Systemprompt nur mit Texten der Admins, Katalogtitel als zitierte Daten.
+- **Portal:** `#plugins/<Eintrag>` öffnet die Details mit „Hinzufügen“; `#connectors/<Schlüssel>` zeigt den Namen im Suchfeld.
+- **Skript in der Seite:** nimmt auch Karten aus Tool-Aufrufen an, Ziel `#plugins[/<Eintrag>]`, antwortet mit Farbschema und Schrift.
+- **Tests:** Smoke-Tests 422 (0.13) bzw. 423 (0.14), neu 30 Checks (Discovery, Konnektoren, Anträge, Vorschläge, Härtung, Tool). Live in Open WebUI 0.14.0 mit nativem Tool-Calling (nachgebautes Modell) geprüft und fotografiert: hell, dunkel, mobil, Klickpfade ins Portal.
+
 ## 2.0.0-phase1.2 – 2026-12-16 (Konnektor-Hinweis im Chat)
 
 Fragt jemand im Chat nach einem Konnektor, der für die Person nicht freigeschaltet ist, sagt das Modell das jetzt und an der Antwort hängt eine Karte mit Link zum Antrag. Details: [docs/chat-hinweis.md](docs/chat-hinweis.md).

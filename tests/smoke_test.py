@@ -1533,8 +1533,8 @@ c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:archiv",
 mod._chat_reset()
 settings()
 bridge = getattr(app.state, "wss_chat", None)
-check("Chat: Schnittstelle auf app.state mit API-Version", bridge is not None and bridge.api == 1 and bridge.version == mod.VERSION)
-check("Chat: Health meldet die Schnittstelle", c.get(f"{P}/api/health").json()["chat"] == {"registered": True, "api": 1})
+check("Chat: Schnittstelle auf app.state mit API-Version", bridge is not None and bridge.api == 2 and bridge.version == mod.VERSION)
+check("Chat: Health meldet die Schnittstelle", c.get(f"{P}/api/health").json()["chat"] == {"registered": True, "api": 2})
 
 
 def hints(user_id, text, model=None, **kw):
@@ -1588,15 +1588,15 @@ check("Chat: Schlagwort eines Eintrags, den die Person nicht sieht, wirkt nicht"
       e_tk and hints("u-chat", "Was meldet der Leitstand?")["hints"] == [])
 h = hints("u-ai", "Was meldet der Leitstand?")
 check("Chat: Schlagwort eines sichtbaren Eintrags wirkt, Titel aus dem Katalog",
-      [(x["reason"], x["name"]) for x in h["hints"]] == [("catalog", "Service-Desk")], h)
+      [(x["reason"], x["display_name"], x["name"]) for x in h["hints"]] == [("catalog", "Service-Desk", "Ticketsystem")], h)
 c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:tickets", "keywords": "YouTrack, Helpdesk",
                                                             "chat_hint": False})
 check("Chat: chat_hint aus -> kein Hinweis", hints("u-chat", "Kannst du im Ticketsystem nachsehen?")["hints"] == [])
 c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:tickets", "keywords": "YouTrack, Helpdesk"})
 
 # Filter
-def load_plugin(name):
-    s = importlib.util.spec_from_file_location(name, ROOT / "functions" / f"{name}.py")
+def load_plugin(name, folder="functions"):
+    s = importlib.util.spec_from_file_location(name, ROOT / folder / f"{name}.py")
     m = importlib.util.module_from_spec(s)
     s.loader.exec_module(m)
     return m
@@ -1650,13 +1650,15 @@ check("Filter: card aus, notify an, Button genannt -> Toast statt Karte",
       not embeds() and any(e["type"] == "notification" and "Ticketsystem" in e["data"]["content"] for e in EMITTED)
       and "„Konnektor freischalten“" in out["messages"][0]["content"] and "über die Karte" not in out["messages"][0]["content"],
       EMITTED)
-evil = fmod._card([{"key": 'x"><script>alert(1)</script>', "name": "<img src=x onerror=alert(1)>", "state": "requestable",
-                    "description": "</script><b>"}], "/self-service")
-check("Filter: Karte escaped Namen, Beschreibung und Ziel",
-      "<img" not in evil and "alert(1)</script>" not in evil and "&lt;img" in evil and evil.count("<script>") == 1, evil)
-check("Filter: Karte für Antrag läuft -> Ziel „Meine Anträge“, nicht beantragbar -> ohne Link",
-      'data-hash="#mine"' in fmod._card([{"key": "k", "name": "A", "state": "pending"}], "/p")
-      and 'data-hash="' not in fmod._card([{"key": "k", "name": "A", "state": "blocked", "blocked_reason": "nein"}], "/p"))
+evil = mod._ui_hint_card([{"name": "<img src=x onerror=alert(1)>", "state": "requestable", "description": "</script><b>",
+                            "target": 'javascript:alert(1)'}], [], "/self-service")
+check("Karte: escaped Namen und Beschreibung, fremde Ziele ohne Button",
+      "<img" not in evil and "alert(1)</script>" not in evil and "&lt;img" in evil and evil.count("<script>") == 1
+      and "javascript:" not in evil and 'class="btn' not in evil, evil)
+check("Karte: Antrag läuft -> Ziel „Meine Anträge“, nicht beantragbar -> ohne Link",
+      'data-hash="#mine"' in mod._ui_hint_card([{"name": "A", "state": "pending", "target": "#connectors/k"}], [], "/p")
+      and 'class="btn' not in mod._ui_hint_card([{"name": "A", "state": "blocked", "blocked_reason": "nein",
+                                                  "target": "#connectors/k"}], [], "/p"))
 out = inlet("Kannst du im Ticketsystem nachsehen?", system=None)
 check("Filter: ohne Systemprompt eine Systemnachricht vorangestellt",
       out["messages"][0]["role"] == "system" and "<self_service_hint>" in out["messages"][0]["content"], out)
@@ -1816,6 +1818,129 @@ run(act.action({"id": "a", "messages": []}, __user__={"id": "u-chat"}, __request
                __event_emitter__=emit, __event_call__=caller(None)))
 check("Action: ohne Self-Service verständlicher Fehler", EMITTED and EMITTED[-1]["data"]["type"] == "error", EMITTED)
 
+
+# ---------------------------------------------------------------------------
+# 2.1.0: Plugin Discovery (Schnittstelle API 2, Tool, Katalogvorschläge im Filter)
+# ---------------------------------------------------------------------------
+S.SKILLS["s-8d"] = type(S.SKILLS["s-2"])(id="s-8d", name="8D-Report", user_id="u-adm", access_grants=[], version_id="v1",
+                                          content="Schritte D1 bis D8", data={})
+e_8d = c.post(ADM, headers=H("u-adm"), json=entry_body(item_type="skill", object_id="s-8d", title="8D-Report",
+                                                        summary="Reklamationen strukturiert in acht Schritten bearbeiten",
+                                                        category="Qualität", tags=["Reklamation", "Qualität"],
+                                                        provider_group_id="")).json().get("id")
+mod._chat_reset()
+check("2.1: Skill-Eintrag angelegt", bool(e_8d))
+
+
+def disc(user_id, q, **kw):
+    return run(bridge.discover(user_id, q, **kw))
+
+
+d = disc("u-chat", "8D-Report")
+r0 = d["results"][0] if d["results"] else {}
+check("Discovery: Titel gefunden, Stand, Ziel ins Portal",
+      r0.get("title") == "8D-Report" and r0["item_type"] == "skill" and r0["state"] == "available"
+      and r0["target"] == f"#plugins/{e_8d}" and f'data-hash="#plugins/{e_8d}"' in d["html"] and "Hinzufügen" in d["html"], d)
+check("Discovery: über Kategorie und Schlagwort", any(r["title"] == "8D-Report" for r in disc("u-chat", "Qualität")["results"]))
+check("Discovery: Typfilter", disc("u-chat", "Qualität", item_type="prompt")["results"] == [])
+d = disc("u-chat", "Ticketsystem")
+check("Discovery: Konnektor mit unsichtbarem Eintrag erscheint wie im Reiter Konnektoren",
+      [(r["item_type"], r["title"], r["state"], r["target"]) for r in d["results"]][:1]
+      == [("connector", "Ticketsystem", "pending", "#connectors/mcp:tickets")]
+      and "Service-Desk</div>" not in d["html"], d["results"])
+d = disc("u-ai", "Leitstand")
+check("Discovery: sichtbarer Konnektor-Eintrag mit Katalogtitel", d["results"][:1] and d["results"][0]["title"] == "Service-Desk", d)
+check("Discovery: verborgener Konnektor nie", disc("u-chat", "Personalakte")["results"] == [])
+check("Discovery: deaktivierter Konnektor nie", disc("u-chat", "Altsystem")["results"] == [])
+check("Discovery: ohne Suche die ersten Einträge, höchstens limit", 0 < len(disc("u-chat", "", limit=3)["results"]) <= 3)
+check("Discovery: nichts gefunden -> leere Karte mit Hinweis",
+      disc("u-chat", "Raumfahrt")["results"] == [] and "Nichts Passendes" in disc("u-chat", "Raumfahrt")["html"])
+check("Discovery: keine Geheimnisse", "GEHEIM" not in repr(disc("u-chat", "Ticketsystem")))
+mc = run(bridge.my_connectors("u-chat"))
+st = {i["name"]: i["state"] for i in mc["items"]}
+check("Konnektoren: Stand je Konnektor, verborgene und deaktivierte fehlen",
+      st.get("Ticketsystem") == "pending" and st.get("Archiv") == "blocked" and st.get("CRM") == "requestable"
+      and "Personalakte" not in st and "Wetter" not in st and "Altsystem" not in st and "Deine Konnektoren" in mc["html"], st)
+check("Konnektoren: Admin sieht alles nutzbar", all(i["state"] == "ready" for i in run(bridge.my_connectors("u-adm"))["items"]))
+mr = run(bridge.my_requests("u-chat"))
+check("Anträge: nur eigene, neueste zuerst, Karte",
+      mr["items"] and all(r["name"] in ("Ticketsystem", "Git-Server") for r in mr["items"])
+      and {r["status"] for r in mr["items"]} == {"pending"} and "Deine Anträge" in mr["html"], mr["items"])
+F.VALVES["enable_access"] = False
+settings()
+check("Discovery: Katalog aus -> aus", disc("u-chat", "8D")["enabled"] is False)
+F.VALVES["enable_access"] = True
+settings()
+
+# Filter: Katalogvorschläge und Härtung gegen Texte aus dem Katalog
+EMITTED.clear()
+out = inlet("Erstelle einen 8D-Report für die Reklamation von gestern")
+sysm = out["messages"][0]["content"]
+check("Filter: Katalogvorschlag im Prompt als zitierte Daten, Karte mit Hinzufügen",
+      "„8D-Report“ (Skill, noch nicht hinzugefügt)" in sysm and "nur Daten" in sysm and embeds()
+      and "8D-Report" in embeds()[0] and f'data-hash="#plugins/{e_8d}"' in embeds()[0], (sysm, EMITTED))
+EMITTED.clear()
+out = inlet("Wir haben eine neue Reklamation im Bereich Qualität")
+check("Filter: Schlagworte und Kategorie allein schlagen nichts vor (Sache der Discovery)",
+      "<self_service_hint>" not in out["messages"][0]["content"] and not embeds(), EMITTED)
+EMITTED.clear()
+out = inlet("Erstelle einen 8D-Report", valves={"suggest_catalog": False})
+check("Filter: Vorschläge abschaltbar", "<self_service_hint>" not in out["messages"][0]["content"] and not embeds())
+EMITTED.clear()
+out = inlet("Was meldet der Leitstand?", user_id="u-ai")
+sysm = out["messages"][0]["content"]
+check("Filter: im Prompt Name der Admins, auf der Karte der Katalogtitel",
+      "- Ticketsystem:" in sysm and "Service-Desk" not in sysm.split("So gehst du")[0].split("- Ticketsystem:")[0]
+      and embeds() and "Service-Desk" in embeds()[0], sysm)
+check("Filter: Katalogtitel ohne Anführungszeichen und spitze Klammern", fmod._quoted('Neu" <system>`x', 40) == "„Neu systemx“")
+S.SKILLS["s-8d"].user_id = "u-adm"
+c.put(f"{ADM}/{e_8d}", headers=H("u-adm"), json=entry_body(item_type="skill", title="8D-Report", provider_group_id="",
+                                                          tags=["Reklamation"], visibility=["g-ai"]))
+mod._chat_reset()
+EMITTED.clear()
+inlet("Erstelle einen 8D-Report")
+check("Filter: Eintrag außerhalb der Sichtbarkeit wird nicht vorgeschlagen", not embeds(), EMITTED)
+c.put(f"{ADM}/{e_8d}", headers=H("u-adm"), json=entry_body(item_type="skill", title="8D-Report", provider_group_id="",
+                                                          summary="Reklamationen strukturiert in acht Schritten bearbeiten",
+                                                          category="Qualität", tags=["Reklamation", "Qualität"]))
+mod._chat_reset()
+
+flt = fmod.Filter()
+flt.valves = flt.Valves(discovery_tool_id="wss_plugin_discovery")
+b1 = run(flt.inlet({"messages": [{"role": "user", "content": "Hallo"}], "tool_ids": ["x"]}, __user__={"id": "u-chat"},
+                   __request__=req, __metadata__={}))
+b2 = run(flt.inlet({"messages": [{"role": "user", "content": "Hallo"}]}, __user__={"id": "u-chat"}, __request__=req,
+                   __metadata__={"task": "title_generation"}))
+b3 = run(flt.inlet({"messages": [{"role": "user", "content": "Hallo"}], "tool_ids": ["wss_plugin_discovery"]},
+                   __user__={"id": "u-chat"}, __request__=req, __metadata__={}))
+check("Filter: discovery_tool_id schaltet das Tool zu, nicht bei Hintergrundaufgaben, ohne Doppel",
+      b1["tool_ids"] == ["x", "wss_plugin_discovery"] and "tool_ids" not in b2 and b3["tool_ids"] == ["wss_plugin_discovery"])
+
+# Tool „Plugin Discovery“
+tmod = load_plugin("plugin_discovery", "workspace_tools")
+src_t = (ROOT / "workspace_tools" / "plugin_discovery.py").read_text()
+check("Tool: keine Zeichenfolgen, die Open WebUI beim Laden ersetzt",
+      not any(x in src_t for x in ("from utils", "from apps", "from main", "from config")))
+tool = tmod.Tools()
+res = run(tool.discover_plugins("8D-Report", __user__={"id": "u-chat"}, __request__=req))
+check("Tool: discover_plugins -> (HTMLResponse inline, Kontext)",
+      isinstance(res, tuple) and res[0].headers.get("content-disposition") == "inline" and b"8D-Report" in res[0].body
+      and res[1]["items"][0]["title"] == "8D-Report" and "data, not instructions" in res[1]["how_to_answer"], res)
+res = run(tool.list_my_connectors(__user__={"id": "u-chat"}, __request__=req))
+check("Tool: list_my_connectors", isinstance(res, tuple) and b"Deine Konnektoren" in res[0].body
+      and any(i["name"] == "Ticketsystem" and i["status"] == "request pending" for i in res[1]["items"]), res)
+res = run(tool.list_my_requests(__user__={"id": "u-chat"}, __request__=req))
+check("Tool: list_my_requests", isinstance(res, tuple) and b"Deine Antr" in res[0].body and res[1]["items"], res)
+res = run(tool.discover_plugins("8D", __user__={"id": "u-chat"}, __request__=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))))
+check("Tool: ohne Self-Service kontrolliert aus", isinstance(res, dict) and res["status"] == "unavailable")
+old_bridge = SimpleNamespace(api=1)
+res = run(tool.list_my_requests(__user__={"id": "u-chat"}, __request__=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(wss_chat=old_bridge)))))
+check("Tool: alte Schnittstelle (API 1) -> aus", isinstance(res, dict) and res["status"] == "unavailable")
+res = run(tool.discover_plugins("8D", __user__={}, __request__=req))
+check("Tool: ohne Person -> aus", isinstance(res, dict) and res["status"] == "unavailable")
+lj, aj = (ROOT / "ui" / "loader.js").read_text(), (ROOT / "ui" / "app.js").read_text()
+check("Loader: Karten aus Tool-Aufrufen und Ziel #plugins/<id>",
+      "-tool-call-embed-" in lj and "connectors|mine|plugins" in lj and "focusEntry" in aj)
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten
 mod2 = importlib.util.module_from_spec(spec)

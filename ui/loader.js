@@ -164,15 +164,18 @@
   // Karten im Chat (Filter „Konnektor-Hinweis“, ab 2.0.0-phase1.2) laufen in einem abgeschotteten iframe
   // (srcdoc, Herkunft "null"). Ein Link daraus öffnete das Portal in einem ebenso abgeschotteten Tab ohne
   // Anmeldung. Deshalb bittet die Karte per Nachricht um das Overlay. Angenommen nur von iframes in einer
-  // Chat-Antwort und nur für feste Ziele im Portal; die Antwort auf "wss-ping" verrät nur das Farbschema.
-  const CARD_TARGET = /^#(connectors|mine)(\/[A-Za-z0-9:._~%-]{1,200})?$/;
+  // Chat-Antwort und nur für feste Ziele im Portal; die Antwort auf "wss-ping" verrät nur Farbschema und Schrift.
+  const CARD_TARGET = /^#(connectors|mine|plugins)(\/[A-Za-z0-9:._~%-]{1,200})?$/;
+  // Karten hängen an der Antwort (Filter) oder an einem Tool-Aufruf (Plugin Discovery, ab 2.1.0)
+  const CARD_FRAMES = '[id$="-embeds-container"] iframe, [id*="-tool-call-embed-"] iframe';
   window.addEventListener("message", e => {
     const d = e.data;
     if (!d || typeof d !== "object" || (d.type !== "wss-ping" && d.type !== "wss-open")) return;
-    const frame = [...document.querySelectorAll('[id$="-embeds-container"] iframe')].find(f => f.contentWindow === e.source);
+    const frame = [...document.querySelectorAll(CARD_FRAMES)].find(f => f.contentWindow === e.source);
     if (!frame) return;
     if (d.type === "wss-ping") {
-      e.source.postMessage({ type: "wss-pong", dark: document.documentElement.classList.contains("dark") }, "*");
+      e.source.postMessage({ type: "wss-pong", dark: document.documentElement.classList.contains("dark"),
+                             font: getComputedStyle(document.body).fontFamily }, "*");
     } else if (typeof d.hash === "string" && CARD_TARGET.test(d.hash)) {
       open(d.hash);
     }
