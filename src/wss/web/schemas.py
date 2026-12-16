@@ -33,6 +33,9 @@ class ConnectorMetaBody(BaseModel):
     notes: str = Field(default="", max_length=2000)
     requestable: bool = True
     hidden: bool = False
+    # ab 2.0.0-phase1.2: Chat-Hinweis. Suchbegriffe kommagetrennt, chat_hint = im Chat erkennen
+    keywords: str = Field(default="", max_length=500)
+    chat_hint: bool = True
 
 
 class ResponsibilityBody(BaseModel):

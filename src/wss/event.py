@@ -10,6 +10,7 @@ from .core import KINDS, _STATE, log
 from .db import _ensure_table
 from .settings import _clean_prefix, _kind_enabled, _settings
 from .sidebar import _sidebar_sync
+from .chat import _chat_register, _chat_reset
 from .ops.drift import _check_connector_grants, _check_share_drift
 from .ops.policy import _policy_check
 from .ops.maintenance import _start_maintenance
@@ -24,6 +25,8 @@ async def _init(app, valves: dict, force: bool = False) -> None:
     _mount(app, prefix)
     _STATE.update(mounted=True, prefix=prefix, cache={})
     _sidebar_sync((await _settings())[0], active=True)  # gespeicherte Valves; ungültige schalten den Eintrag ab
+    _chat_reset()
+    _chat_register(app)  # app.state.wss_chat für Filter „Konnektor-Hinweis“ und Action „Konnektor freischalten“
     _start_maintenance(app)
     log.info("self-service bereit unter %s (guard=%s/%s, arten=%s)", prefix, valves["guard_native_create"],
              valves["guard_mode"], ",".join(k for k in KINDS if _kind_enabled(k, valves)))
@@ -108,6 +111,8 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
     servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
     policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
                      ev("GROUP_CREATED", "group.created")}
+    if name == servers_upd:  # Chat-Hinweis: Verbindungen geändert, Index sofort neu aufbauen
+        _chat_reset()
     if name not in {model_upd, skill_upd, servers_upd} | policy_events:
         return
     try:

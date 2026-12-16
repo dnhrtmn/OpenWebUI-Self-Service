@@ -3,6 +3,7 @@
 from ..core import RECOVERY_AFTER, _STATE, VERSION, log, _now
 from ..db import T, _list
 from ..settings import _settings
+from ..chat import CHAT_API
 
 
 async def _health() -> tuple[int, dict]:
@@ -54,6 +55,7 @@ async def _health() -> tuple[int, dict]:
         "maintenance_at": (_STATE["maintenance"] or {}).get("at"),
         "sidebar": {"enabled": bool(sidebar.get("enabled")), "installed": bool(sidebar.get("installed")),
                     "sha256": sidebar.get("sha256")},
+        "chat": {"registered": bool(_STATE["chat"]), "api": CHAT_API},  # ab 2.0.0-phase1.2
         "ts": _now(),
     }
     return (503 if problems else 200), body

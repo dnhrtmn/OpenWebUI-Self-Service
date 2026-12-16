@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.0-phase1.2 – 2026-12-16 (Konnektor-Hinweis im Chat)
+
+Fragt jemand im Chat nach einem Konnektor, der für die Person nicht freigeschaltet ist, sagt das Modell das jetzt und ein Button stellt den Antrag. Details: [docs/chat-hinweis.md](docs/chat-hinweis.md).
+
+- **Schnittstelle für den Chat:** neues Modul `src/wss/chat.py`. Die Event-Function legt auf jeder Replica `app.state.wss_chat` ab (API 1): Erkennung je Person, Auswahl für das Formular, Antrag aus dem Chat. Kein HTTP, kein Token. Health meldet `chat`.
+- **Erkennung:** am Modell hinterlegte Konnektoren ohne Zugriff (Open WebUI überspringt sie sonst stillschweigend), Name, ID, Suchbegriffe, Titel und Schlagworte sichtbarer Katalogeinträge als ganze Wörter, optional Wörter aus der Beschreibung. Nie verborgene oder deaktivierte Konnektoren, nie Zugangsdaten, URLs oder Gruppen.
+- **Neue Function** `functions/connector_hint_filter.py` (Filter): hängt bei einem Treffer einen Hinweis an die Systemnachricht und zeigt einen Toast. Fehler, Zeitüberschreitung oder fehlende Schnittstelle lassen die Anfrage unverändert.
+- **Neue Function** `functions/connector_request_action.py` (Action „Konnektor freischalten“): sucht beim Klick in Frage und Antwort, bietet Treffer an (sonst alle beantragbaren Konnektoren) und stellt den Antrag für sich oder eine eigene Gruppe. Formular über `request:elicitation`, Rückfall `form = simple`.
+- **Katalogangaben:** neue Felder `keywords` (Suchbegriffe für den Chat-Hinweis) und `chat_hint` (im Chat erkennen), im Reiter „Konnektoren“ pflegbar. Keine neue Tabelle oder Spalte, die Angaben liegen in `selfservice_connector_meta.data`.
+- **Antragsquelle** `chat` für Anträge aus dem Button. Portal-Links `#connectors` und `#mine`.
+- **Tests:** Smoke-Tests 384 (0.13) bzw. 385 (0.14), neu 53 zu Schnittstelle, Filter und Action.
+
 ## 2.0.0-phase1.1 – 2026-12-15 (Korrekturen aus dem Code-Review der Phase 1)
 
 Umgesetzt ist der Block „Vor dem Merge“ aus dem Code-Review vom 15.12.2026, dazu der schlanke Endpunkt für die Seitenleiste.

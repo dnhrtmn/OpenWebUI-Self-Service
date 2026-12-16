@@ -1,4 +1,4 @@
--- Workspace Self-Service 2.0.0-phase1.1: Tabellen und Indizes für PostgreSQL.
+-- Workspace Self-Service 2.0.0-phase1.2: Tabellen und Indizes für PostgreSQL.
 -- Erzeugt mit sql/generate_schema.py, nicht von Hand ändern.
 -- Idempotent: kann bei jedem Update erneut eingespielt werden.
 -- Bei gesetztem DATABASE_SCHEMA vorher: SET search_path TO <schema>;

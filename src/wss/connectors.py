@@ -188,7 +188,7 @@ async def _catalog(user, v: dict) -> list[dict]:
         config = _conn_config(raw)
         conn = {**raw, "config": config}
         meta = {"route": "", "owner": "", "data_class": "", "notes": "", "requestable": True, "hidden": False,
-                **metas.get(key, {})}
+                "keywords": "", "chat_hint": True, **metas.get(key, {})}
         enabled = bool(config.get("enable"))
         my_access = await _conn_access(user, conn, user_group_ids)
         if not is_admin and (not enabled or (meta["hidden"] and not my_access)):

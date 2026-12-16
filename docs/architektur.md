@@ -139,6 +139,8 @@ LiteLLM ist bewusst nicht angebunden. Ob ein Konnektor über LiteLLM läuft, tra
 
 **Restrisiko.** Open WebUI speichert die Verbindungsliste als Ganzes. Speichert eine Admin-Person in den Einstellungen im selben Moment eine ältere Ansicht der Liste, überschreibt sie die Freigabe. Das Fenster ist klein, weil die Function direkt vor dem Schreiben neu liest. Abhilfe ist erneutes Freigeben, der Audit-Log zeigt die Freigabe.
 
+**Im Chat (ab 2.0.0-phase1.2).** Ein Filter erkennt Konnektoren ohne Zugriff in der Nachricht oder im gewählten Modell und weist das Modell darauf hin, eine Action stellt den Antrag aus dem Chat. Beide sind eigene Functions und nutzen die Schnittstelle `app.state.wss_chat` dieser Event-Function. Details: [chat-hinweis.md](chat-hinweis.md).
+
 ## Zuständigkeiten (ab 0.8)
 
 Ohne weitere Angaben entscheiden die zentralen Approver (`approver_group_ids`) über Wissensdatenbanken und Freigaben und Admins über Konnektoren. Im Reiter „Betrieb“ lassen sich Zuständigkeiten festlegen, gespeichert in `selfservice_responsibility`:
@@ -251,7 +253,7 @@ Tabelle `kb_selfservice_request` in der Open-WebUI-Datenbank (Schema aus `DATABA
 | `justification` | Text | Begründung (max. 2000) |
 | `audience` | JSON | `[{"type": "group"\|"team", "id": "…"}]`, erhalten Lesezugriff |
 | `status` | Text, Index | `pending`, `approving`, `approved`, `rejected`, `failed`, `withdrawn` |
-| `source` | Text | `portal`, `native` (abgefangener nativer Dialog) oder ab 2.0 `catalog` |
+| `source` | Text | `portal`, `native` (abgefangener nativer Dialog), ab 2.0 `catalog`, ab 2.0.0-phase1.2 `chat` (Button „Konnektor freischalten“) |
 | `target_type` | Text | `model`, `skill` (Freigabe), `tool` bzw. `skill` (Einreichung), `connector` |
 | `target_id` | Text | ID des Modells/Skills (Freigabe), die beantragte Tool- oder Skill-ID bzw. der Katalog-Schlüssel des Konnektors |
 | `payload` | JSON | Tool: `{"content", "analysis"}`. Skill: `{"files", "analysis", "source_skill_id", "source_version_id"}`. Konnektor: `{"personal", "type"}` |
@@ -265,7 +267,7 @@ Tabelle `selfservice_connector_meta` (ab 0.6.0) für die Katalogangaben:
 | Spalte | Typ | Inhalt |
 |---|---|---|
 | `connector_key` | Text, PK | Katalog-Schlüssel, z. B. `mcp:crm` |
-| `data` | JSON | `route` (`direct`, `litellm`, `other`), `owner`, `data_class`, `notes`, `requestable`, `hidden` |
+| `data` | JSON | `route` (`direct`, `litellm`, `other`), `owner`, `data_class`, `notes`, `requestable`, `hidden`, ab 2.0.0-phase1.2 `keywords` und `chat_hint` (Chat-Hinweis) |
 | `updated_by`, `updated_at` | Text, BigInteger | letzte Änderung |
 
 Tabelle `selfservice_catalog` (ab 2.0): Katalog „Plugins“.

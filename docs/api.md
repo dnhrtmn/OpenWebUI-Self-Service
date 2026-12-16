@@ -152,7 +152,8 @@ Nur eigene Objekte (Owner) und nur Typen aus `share_types` (sonst `403`, bei Ski
 
 ```json
 {"key": "mcp:crm", "route": "litellm", "owner": "Team CRM", "data_class": "intern",
- "notes": "Nur Lesezugriff", "requestable": true, "hidden": false}
+ "notes": "Nur Lesezugriff", "requestable": true, "hidden": false,
+ "keywords": "Kundendaten, Angebote", "chat_hint": true}
 ```
 
 `route`: `direct`, `litellm`, `other` oder leer. Ersetzt alle Angaben des Konnektors. `404` für unbekannte Schlüssel.
@@ -272,7 +273,7 @@ Zugriffsanträge aus dem Katalog erscheinen in `GET /requests` mit `kind: "acces
 
 ## `GET /self-service/api/health`
 
-Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`. Ab 2.0 zusätzlich `sidebar` mit `enabled`, `installed` und `sha256` des Blocks in `loader.js` (je Replica), ohne Pfade. Details mit Fehlergrund und Static-Verzeichnis stehen im Admin-Status (`GET /self-service/api/admin/status`, Feld `sidebar`).
+Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`. Ab 2.0 zusätzlich `sidebar` mit `enabled`, `installed` und `sha256` des Blocks in `loader.js` (je Replica), ohne Pfade. Ab 2.0.0-phase1.2 `chat` mit `registered` (Schnittstelle `app.state.wss_chat` auf dieser Replica) und `api`. Details mit Fehlergrund und Static-Verzeichnis stehen im Admin-Status (`GET /self-service/api/admin/status`, Feld `sidebar`).
 
 ## `POST /self-service/api/requests/{id}/approve`
 

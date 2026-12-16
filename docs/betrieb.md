@@ -82,6 +82,15 @@ Katalog „Plugins“, Phase 1 des Plans für Version 2. Ohne weitere Einstellun
 
 Korrekturen aus dem Code-Review der Phase 1. Zwei neue Spalten im Katalog (`baseline`, `review_reason`): Mit `auto_migrate` an ergänzt die Function sie beim Start, sonst `sql/postgresql/schema.sql` erneut einspielen. Einträge aus 2.0.0-phase1 übernehmen ihren geprüften Stand beim nächsten Speichern oder in der stündlichen Wartung, sofern das Objekt noch vertrauenswürdig ist. Offene Gruppenanträge auf Einträge mit eingeschränkter Sichtbarkeit, deren Gruppe außerhalb liegt, lassen sich danach nur noch einschränken oder ablehnen.
 
+### Update auf 2.0.0-phase1.2 (Vorabversion)
+
+Konnektor-Hinweis im Chat ([chat-hinweis.md](chat-hinweis.md)). Keine neuen Tabellen, Spalten oder Valves der Event-Function.
+
+- Event-Function aktualisieren, **alle Replicas neu starten**. Health meldet danach `"chat": {"registered": true, "api": 1}`.
+- Zwei neue Functions einspielen: `functions/connector_hint_filter.py` (Filter, global) und `functions/connector_request_action.py` (Action, global oder je Modell). Ohne sie ändert sich im Chat nichts.
+- Im Reiter „Konnektoren“ für wichtige Konnektoren Suchbegriffe pflegen, allgemeine Namen auf „im Chat erkennen: aus“.
+- Rückbau: Filter und Action deaktivieren. Die Event-Function braucht dafür nichts.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:

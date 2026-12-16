@@ -16,6 +16,7 @@ from ..connectors import _catalog, _conn_key, _connections, _persistent_connecti
 from ..kinds.share import _release_id, _release_meta, _release_of
 from ..recert import _recert_scope
 from ..catalog import _cat_list, _is_provider, _provider_ctx, _visible
+from ..chat import _chat_reset
 from .schemas import ConnectorMetaBody
 from .common import _active_user
 
@@ -76,6 +77,7 @@ def _routes_portal(router, prefix: str) -> None:
             raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
         data = body.model_dump(exclude={"key"})
         await _save_conn_meta(body.key, data, user.id)
+        _chat_reset()  # Suchbegriffe und chat_hint wirken auf dieser Replica sofort, sonst nach CHAT_INDEX_TTL
         _audit("connector_meta", {"kind": "connector", "target_type": "connector", "target_id": body.key,
                                   "name": json.dumps(data, ensure_ascii=False)[:500]}, user)
         return {"ok": True}

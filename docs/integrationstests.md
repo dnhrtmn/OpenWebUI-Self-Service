@@ -58,3 +58,13 @@ tests/integration/podman_env.sh down
 2. Integrationstest laufen lassen. Ein Fehlschlag zeigt, welche interne Schnittstelle sich geändert hat.
 3. `podman_env.sh logs a` und `logs b` auf Tracebacks prüfen.
 4. Erst dann die [Upgrade-Checkliste](kompatibilitaet.md#upgrade-checkliste) abschließen.
+
+## Konnektor-Hinweis im Chat (2.0.0-phase1.2)
+
+Von Hand gegen Open WebUI 0.14.0 geprüft (eine Instanz, SQLite, Modell über einen nachgebauten OpenAI-Endpunkt, Browser per Playwright), 16.12.2026:
+
+- Filter global: Frage nach einem Konnektor ohne Zugriff → Hinweis in der Systemnachricht hinter dem Systemprompt des Modells, Toast im Browser. Frage ohne Bezug und Frage nach einem Konnektor mit Zugriff über eine Gruppe → unverändert. Modell mit hinterlegtem Konnektor → Hinweis mit Grund „Modell“.
+- Action global: Button unter der Antwort öffnet das Formular (`request:elicitation`) mit dem erkannten Konnektor, „Für mich“ und der eigenen Gruppe; Absenden legt einen Antrag `kind=connector`, `source=chat` an, Toast „Antrag eingereicht“, keine Fehler in der Browser-Konsole.
+- Health meldet `chat.registered = true`.
+
+Gegen 0.13.0 ist das nur über den Quellcode geprüft (`ElicitationDialog.svelte` mit `requestedSchema`, `input` mit Auswahl, `__request__` in Filtern und Actions); in `run_integration.py` ist der Chat-Hinweis noch nicht aufgenommen.

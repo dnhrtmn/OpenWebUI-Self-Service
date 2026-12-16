@@ -380,9 +380,11 @@ function metaForm(c){
   const notes=field('Hinweise f\u00fcr Nutzende',el('textarea'));notes.value=m.notes||'';
   const chk=function(text,v){const l=el('label');l.style.fontWeight='400';const i=el('input');i.type='checkbox';i.checked=v;l.appendChild(i);l.appendChild(document.createTextNode(' '+text));f.appendChild(l);return i;};
   const req=chk('Zugriffsantr\u00e4ge erlauben',m.requestable!==false),hid=chk('im Katalog verbergen (nur f\u00fcr Personen mit Zugriff sichtbar)',!!m.hidden);
+  const kw=field('Suchbegriffe f\u00fcr den Chat-Hinweis (kommagetrennt, z. B. Kundendaten, Angebote)',inp(m.keywords));
+  const ch=chk('im Chat erkennen (Hinweis, wenn jemand ohne Zugriff danach fragt)',m.chat_hint!==false);
   const b=el('button','Speichern');b.type='submit';const p=el('p');p.appendChild(b);f.appendChild(p);
   f.addEventListener('submit',async function(ev){ev.preventDefault();b.disabled=true;
-    try{await api('/connectors/meta',{method:'PUT',body:JSON.stringify({key:c.key,route:route.value,owner:owner.value,data_class:dc.value,notes:notes.value,requestable:req.checked,hidden:hid.checked})});
+    try{await api('/connectors/meta',{method:'PUT',body:JSON.stringify({key:c.key,route:route.value,owner:owner.value,data_class:dc.value,notes:notes.value,requestable:req.checked,hidden:hid.checked,keywords:kw.value,chat_hint:ch.checked})});
       msg('Katalogangaben gespeichert.');loadConnectors();}catch(e){msg(e.message,true);b.disabled=false;}});
   d.appendChild(f);return d;
 }
@@ -650,7 +652,7 @@ if(window.self!==window.top){
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
     const plugins=!!document.querySelector('#tabs button[data-tab="plugins"]');
-    show((location.hash==='#plugins'||!location.hash)&&plugins?'plugins':location.hash==='#catalog'&&me.catalog.provider?'catalog':location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
+    show((location.hash==='#plugins'||!location.hash)&&plugins?'plugins':location.hash==='#connectors'&&me.enabled.connector?'connectors':location.hash==='#mine'?'mine':location.hash==='#catalog'&&me.catalog.provider?'catalog':location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();
 })();

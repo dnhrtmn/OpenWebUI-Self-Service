@@ -61,6 +61,7 @@ Reihenfolge wie im Bundle (`MODULES` in `tools/build.py`):
 | `analysis/tool.py`, `analysis/skill.py`, `analysis/run.py` | statische Prüfung von Tools und Skills, Ausführung im Thread-Pool mit Zeitlimit |
 | `notify.py` | Open-WebUI-Inbox |
 | `submit.py` | Anträge anlegen: Limits, Konflikte, Benachrichtigung |
+| `chat.py` | Konnektor-Hinweis im Chat (ab 2.0.0-phase1.2): Erkennung, Auswahl, Antrag, Schnittstelle `app.state.wss_chat` für Filter und Action unter `functions/` |
 | `fingerprint.py` | Fingerabdruck für die Drift-Erkennung |
 | `kinds/knowledge.py`, `share.py`, `tool.py`, `skill.py`, `connector.py`, `access.py` | Fachlogik je Antragsart, aufgerufen über `HANDLERS` (`access`: Lesezugriff auf einen Katalogeintrag, ab 2.0) |
 | `approval.py` | Freigeben und Ablehnen, Prüfung zum Freigabezeitpunkt |

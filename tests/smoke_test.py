@@ -1512,6 +1512,263 @@ F.VALVES["enable_access"] = True
 settings()
 
 
+# ---------------------------------------------------------------------------
+# Konnektor-Hinweis im Chat (ab 2.0.0-phase1.2): Schnittstelle, Filter, Action
+# ---------------------------------------------------------------------------
+G.GROUPS["g-chat"] = ("Service", {"u-chat"})
+U.USERS["u-chat"] = SimpleNamespace(id="u-chat", name="Fritz Service", email="fritz@example.org", role="user")
+CFG.STORE["tool_server.connections"] += [
+    {"url": "https://mcp-tickets.intern", "type": "mcp", "auth_type": "oauth_2.1", "key": "GEHEIM-TICKETS",
+     "config": {"enable": True, "access_grants": []},
+     "info": {"id": "tickets", "name": "Ticketsystem", "description": "Vorgänge und Störungsmeldungen aus dem Service-Desk lesen"}},
+    {"url": "https://mcp-personal.intern", "type": "mcp", "auth_type": "none",
+     "config": {"enable": True, "access_grants": []},
+     "info": {"id": "personal", "name": "Personalakte", "description": "Personaldaten"}},
+    {"url": "https://mcp-archiv.intern", "type": "mcp", "auth_type": "none",
+     "config": {"enable": True, "access_grants": []},
+     "info": {"id": "archiv", "name": "Archiv", "description": "Altakten"}},
+]
+c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:personal", "hidden": True})
+c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:archiv", "requestable": False})
+mod._chat_reset()
+settings()
+bridge = getattr(app.state, "wss_chat", None)
+check("Chat: Schnittstelle auf app.state mit API-Version", bridge is not None and bridge.api == 1 and bridge.version == mod.VERSION)
+check("Chat: Health meldet die Schnittstelle", c.get(f"{P}/api/health").json()["chat"] == {"registered": True, "api": 1})
+
+
+def hints(user_id, text, model=None, **kw):
+    return run(bridge.connector_hints(user_id, text, model, **kw))
+
+
+h = hints("u-chat", "Schreib mir ein Gedicht über den Herbst")
+check("Chat: ohne Treffer keine Hinweise", h["enabled"] and h["hints"] == [], h)
+h = hints("u-chat", "Kannst du im Ticketsystem nachsehen, was offen ist?")
+t = h["hints"][0] if h["hints"] else {}
+check("Chat: Name erkannt, Stand beantragbar, Link aufs Portal",
+      t.get("key") == "mcp:tickets" and t["reason"] == "name" and t["state"] == "requestable"
+      and t["personal_login"] is True and h["portal"] == f"{P}#connectors", h)
+check("Chat: keine Geheimnisse, keine URL, keine Grants in der Antwort",
+      "GEHEIM" not in repr(h) and "mcp-tickets.intern" not in repr(h) and "access_grants" not in repr(h), h)
+h = hints("u-chat", "Zeig mir die offenen Vorgänge zu Störungsmeldungen von gestern")
+check("Chat: Beschreibung erkannt (zwei Wörter)", [x["reason"] for x in h["hints"]] == ["description"], h)
+check("Chat: Beschreibung mit min_description_hits=3 nicht erkannt",
+      hints("u-chat", "Zeig mir die offenen Vorgänge zu Störungsmeldungen", min_description_hits=3)["hints"] == [])
+check("Chat: Beschreibung abschaltbar",
+      hints("u-chat", "Zeig mir die offenen Vorgänge zu Störungsmeldungen", use_description=False)["hints"] == [])
+check("Chat: ein Wort aus der Beschreibung reicht nicht", hints("u-chat", "Gibt es neue Störungsmeldungen?")["hints"] == [])
+h = hints("u-chat", "Was steht in der Personalakte von Frau Meier?")
+check("Chat: verborgener Konnektor wird nie genannt", h["hints"] == [], h)
+check("Chat: deaktivierter Konnektor wird nie genannt", hints("u-chat", "Daten aus dem Altsystem")["hints"] == [])
+h = hints("u-chat", "Such im Archiv nach dem Vertrag")
+check("Chat: nicht beantragbar -> Stand blocked mit Grund",
+      [(x["key"], x["state"]) for x in h["hints"]] == [("mcp:archiv", "blocked")] and "keine Anträge" in h["hints"][0]["blocked_reason"], h)
+check("Chat: mit Zugriff kein Hinweis (CRM über Gruppe Vertrieb)", hints("u-1", "Zeig mir Kunden im CRM")["hints"] == [])
+check("Chat: Admins bekommen keine Hinweise", hints("u-adm", "Kannst du im Ticketsystem nachsehen?")["hints"] == [])
+model = {"id": "m-chat", "name": "Service-Assistent", "info": {"meta": {"toolIds": ["server:mcp:tickets"]}}}
+h = hints("u-chat", "Hallo", model)
+check("Chat: am Modell hinterlegter Konnektor ohne Zugriff erkannt",
+      [(x["key"], x["reason"], x["matched"]) for x in h["hints"]] == [("mcp:tickets", "model", "Service-Assistent")], h)
+check("Chat: Modellprüfung abschaltbar", hints("u-chat", "Hallo", model, check_model=False)["hints"] == [])
+check("Chat: unbekannte Person -> aus", hints("u-gibtsnicht", "Ticketsystem")["enabled"] is False)
+
+# Suchbegriffe der Admins und Katalog
+check("Chat: Suchbegriff vor dem Pflegen unbekannt", hints("u-chat", "Gibt es Neues in YouTrack?")["hints"] == [])
+r = c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:tickets", "keywords": "YouTrack, Helpdesk"})
+h = hints("u-chat", "Gibt es Neues in YouTrack?")
+check("Chat: Suchbegriff wirkt sofort nach dem Speichern",
+      r.status_code == 200 and [(x["reason"], x["matched"]) for x in h["hints"]] == [("name", "youtrack")], h)
+check("Chat: Suchbegriffe im Konnektor-Katalog",
+      catalog("u-adm")[0]["Ticketsystem"]["meta"]["keywords"] == "YouTrack, Helpdesk")
+e_tk = c.post(ADM, headers=H("u-adm"), json=entry_body(item_type="connector", object_id="mcp:tickets", title="Service-Desk",
+                                                        summary="Störungen", tags=["Leitstand"], provider_group_id="",
+                                                        visibility=["g-ai"])).json().get("id")
+mod._chat_reset()
+check("Chat: Schlagwort eines Eintrags, den die Person nicht sieht, wirkt nicht",
+      e_tk and hints("u-chat", "Was meldet der Leitstand?")["hints"] == [])
+h = hints("u-ai", "Was meldet der Leitstand?")
+check("Chat: Schlagwort eines sichtbaren Eintrags wirkt, Titel aus dem Katalog",
+      [(x["reason"], x["name"]) for x in h["hints"]] == [("catalog", "Service-Desk")], h)
+c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:tickets", "keywords": "YouTrack, Helpdesk",
+                                                            "chat_hint": False})
+check("Chat: chat_hint aus -> kein Hinweis", hints("u-chat", "Kannst du im Ticketsystem nachsehen?")["hints"] == [])
+c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:tickets", "keywords": "YouTrack, Helpdesk"})
+
+# Filter
+def load_plugin(name):
+    s = importlib.util.spec_from_file_location(name, ROOT / "functions" / f"{name}.py")
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+    return m
+
+
+fmod = load_plugin("connector_hint_filter")
+amod = load_plugin("connector_request_action")
+for name in ("connector_hint_filter", "connector_request_action"):
+    src = (ROOT / "functions" / f"{name}.py").read_text()
+    check(f"{name}: keine Zeichenfolgen, die Open WebUI beim Laden ersetzt",
+          not any(x in src for x in ("from utils", "from apps", "from main", "from config")))
+req = SimpleNamespace(app=app)
+EMITTED = []
+
+
+async def emit(e):
+    EMITTED.append(e)
+
+
+def inlet(text, user_id="u-chat", model=None, metadata=None, request=req, system="Du bist hilfreich."):
+    body = {"messages": ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": text}]}
+    return run(fmod.Filter().inlet(body, __user__={"id": user_id}, __request__=request, __model__=model,
+                                   __metadata__=metadata or {}, __event_emitter__=emit))
+
+
+EMITTED.clear()
+out = inlet("Kannst du im Ticketsystem nachsehen?")
+sys_msg = out["messages"][0]["content"]
+check("Filter: Hinweis an den Systemprompt angehängt, mit Stand, Button und Portal-Link",
+      sys_msg.startswith("Du bist hilfreich.") and "<self_service_hint>" in sys_msg and "Ticketsystem" in sys_msg
+      and "noch nicht beantragt" in sys_msg and "„Konnektor freischalten“" in sys_msg
+      and f"[Self-Service]({P}#connectors)" in sys_msg and len(out["messages"]) == 2, sys_msg)
+check("Filter: Toast bei Treffer", EMITTED and EMITTED[-1]["type"] == "notification" and "Ticketsystem" in EMITTED[-1]["data"]["content"], EMITTED)
+out = inlet("Kannst du im Ticketsystem nachsehen?", system=None)
+check("Filter: ohne Systemprompt eine Systemnachricht vorangestellt",
+      out["messages"][0]["role"] == "system" and "<self_service_hint>" in out["messages"][0]["content"], out)
+EMITTED.clear()
+out = inlet("Schreib ein Gedicht")
+check("Filter: ohne Treffer unverändert, kein Toast", out["messages"][0]["content"] == "Du bist hilfreich." and not EMITTED)
+out = inlet("Kannst du im Ticketsystem nachsehen?", metadata={"task": "title_generation"})
+check("Filter: Hintergrundaufgaben (Titel, Tags) unverändert", out["messages"][0]["content"] == "Du bist hilfreich.")
+out = inlet("Kannst du im Ticketsystem nachsehen?", request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())))
+check("Filter: ohne Self-Service unverändert", out["messages"][0]["content"] == "Du bist hilfreich.")
+
+
+class _Broken:
+    api = 1
+
+    async def connector_hints(self, *a, **k):
+        raise RuntimeError("DB weg")
+
+
+out = inlet("Kannst du im Ticketsystem nachsehen?",
+            request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(wss_chat=_Broken()))))
+check("Filter: Fehler der Schnittstelle blockiert den Chat nicht", out["messages"][0]["content"] == "Du bist hilfreich.")
+body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Ticketsystem prüfen"},
+                                                  {"type": "image_url", "image_url": {"url": "data:,"}}]}]}
+out = run(fmod.Filter().inlet(body, __user__={"id": "u-chat"}, __request__=req, __metadata__={}))
+check("Filter: Textteile mehrteiliger Nachrichten werden gelesen", "<self_service_hint>" in out["messages"][0]["content"])
+EMITTED.clear()
+body = {"messages": [{"role": "user", "content": "Hallo"}, {"role": "assistant", "content": "Hi"},
+                     {"role": "user", "content": "Und jetzt?"}]}
+out = run(fmod.Filter().inlet(body, __user__={"id": "u-chat"}, __request__=req, __model__=model, __metadata__={},
+                              __event_emitter__=emit))
+check("Filter: Modell-Hinweis im Prompt, Toast nur bei der ersten Nachricht",
+      "Service-Assistent" in out["messages"][0]["content"] and not EMITTED, EMITTED)
+
+# Action
+CALLS = []
+
+
+def caller(answer):
+    async def call(event):
+        CALLS.append(event)
+        return answer(event) if callable(answer) else answer
+    return call
+
+
+def click(text, answer, user_id="u-chat", valves=None, model=None, reply="Gern."):
+    act = amod.Action()
+    if valves:
+        act.valves = act.Valves(**valves)
+    # Button an der zweiten Antwort; die erste Frage (Personalakte, verborgen) darf nicht zählen
+    body = {"id": "a-2", "model": "m-chat", "chat_id": "c-1",
+            "messages": [{"id": "u-1m", "role": "user", "content": "Ticketsystem?"},
+                         {"id": "a-1", "role": "assistant", "content": "…"},
+                         {"id": "u-2m", "role": "user", "content": text}, {"id": "a-2", "role": "assistant", "content": reply},
+                         {"id": "u-3m", "role": "user", "content": "später"}]}
+    return run(act.action(body, __user__={"id": user_id}, __request__=req, __model__=model, __event_emitter__=emit,
+                          __event_call__=caller(answer)))
+
+
+CALLS.clear()
+EMITTED.clear()
+click("danke", {"action": "cancel"})
+check("Action: ohne Treffer Auswahl aller beantragbaren Konnektoren (ohne verborgene, gesperrte, nutzbare)",
+      CALLS and CALLS[0]["type"] == "request:elicitation"
+      and {o["const"] for o in CALLS[0]["data"]["requestedSchema"]["properties"]["connector"]["oneOf"]}
+      == {"mcp:crm", "mcp:docs", "mcp:git", "mcp:neu", "mcp:tickets"}
+      and not EMITTED, CALLS[:1])
+CALLS.clear()
+EMITTED.clear()
+before = len(mine("u-chat"))
+res = click("Ticketsystem", lambda e: {"action": "accept", "content": {"connector": "mcp:tickets", "scope": "me",
+                                                                       "justification": "Störungen auswerten"}})
+schema = CALLS[0]["data"]["requestedSchema"]
+reqs = mine("u-chat")
+new = next((x for x in reqs if x["target_id"] == "mcp:tickets"), {}) if len(reqs) == before + 1 else {}
+check("Action: Frage vor der Antwort erkannt, nur der passende Konnektor, Gruppen als Ziel",
+      [o["const"] for o in schema["properties"]["connector"]["oneOf"]] == ["mcp:tickets"]
+      and {o["const"] for o in schema["properties"]["scope"]["oneOf"]} == {"me", "group:g-chat"}
+      and schema["required"] == ["connector", "scope", "justification"], schema)
+check("Action: Antrag Art connector, Quelle chat, für sich",
+      new.get("kind") == "connector" and new.get("source") == "chat" and new.get("target_id") == "mcp:tickets"
+      and new.get("justification") == "Störungen auswerten" and new.get("audience") == [], new)
+check("Action: Erfolg als Toast und Status", any(e["type"] == "notification" and e["data"]["type"] == "success" for e in EMITTED)
+      and any(e["type"] == "status" for e in EMITTED), EMITTED)
+check("Action: Admins per Inbox benachrichtigt", "u-adm" in N.SENT[-1][0])
+h = hints("u-chat", "Kannst du im Ticketsystem nachsehen?")
+check("Chat: nach dem Antrag Stand 'pending'", h["hints"][0]["state"] == "pending", h)
+out = inlet("Kannst du im Ticketsystem nachsehen?")
+check("Filter: Antrag läuft im Hinweis", "Antrag wird gerade geprüft" in out["messages"][0]["content"])
+CALLS.clear()
+EMITTED.clear()
+click("Ticketsystem", {"action": "cancel"})
+opts = {o["const"] for o in CALLS[0]["data"]["requestedSchema"]["properties"]["connector"]["oneOf"]} if CALLS else set()
+check("Action: laufender Antrag wird nicht erneut angeboten, aber erwähnt",
+      "mcp:tickets" not in opts and "Bereits beantragt: Ticketsystem" in CALLS[0]["data"]["message"], CALLS[:1])
+CALLS.clear()
+click("Wie beantrage ich das?", {"action": "cancel"}, reply="Der Konnektor Git-Server ist für Sie nicht freigeschaltet.")
+check("Action: Konnektor aus der Antwort des Modells erkannt",
+      [o["const"] for o in CALLS[0]["data"]["requestedSchema"]["properties"]["connector"]["oneOf"]] == ["mcp:git"], CALLS[:1])
+n_before = len(mine("u-chat"))
+click("Git", {"action": "accept", "content": {"connector": "mcp:git", "scope": "group:g-fremd", "justification": "x"}})
+check("Action: fremde Gruppe im Formular -> kein Antrag", len(mine("u-chat")) == n_before)
+click("Git", {"action": "accept", "content": {"connector": "mcp:crm", "scope": "me", "justification": "x"}})
+check("Action: nicht angebotener Konnektor -> kein Antrag", len(mine("u-chat")) == n_before)
+click("Git", {"error": "Client session disconnected."})
+check("Action: getrennte Sitzung -> kein Antrag", len(mine("u-chat")) == n_before)
+CALLS.clear()
+EMITTED.clear()
+click("Git-Server bitte", lambda e: "Code-Review" if "Begründung" in e["data"].get("placeholder", "") else None,
+      valves={"form": "simple"})
+reqs = mine("u-chat")
+git_req = next((x for x in reqs if x["target_id"] == "mcp:git"), {})
+check("Action (simple): ein Treffer ohne Auswahl, Begründung per input, Antrag für sich",
+      [e["type"] for e in CALLS] == ["input"] and len(reqs) == n_before + 1 and git_req.get("justification") == "Code-Review"
+      and git_req.get("audience") == [], (CALLS, EMITTED, reqs))
+EMITTED.clear()
+res = run(bridge.request_connector("u-chat", "mcp:git", scope="me", justification="nochmal", request=req))
+check("Chat: doppelter Antrag -> Fehler aus den normalen Regeln", res["ok"] is False and "läuft bereits" in res["error"], res)
+check("Chat: Antrag ohne Begründung -> Fehler", run(bridge.request_connector("u-chat", "mcp:archiv", justification=" "))["ok"] is False)
+res = run(bridge.request_connector("u-chat", "mcp:archiv", justification="bitte"))
+check("Chat: nicht beantragbarer Konnektor -> Fehler", res["ok"] is False and res["status"] == 403, res)
+F.VALVES["enable_connector"] = False
+settings()
+check("Chat: enable_connector aus -> Schnittstelle meldet aus",
+      hints("u-chat", "Ticketsystem")["enabled"] is False
+      and run(bridge.request_connector("u-chat", "mcp:tickets", justification="x"))["ok"] is False)
+EMITTED.clear()
+click("Ticketsystem", {"action": "cancel"})
+check("Action: bei abgeschalteten Anträgen Hinweis statt Formular",
+      EMITTED and EMITTED[-1]["data"]["type"] == "warning", EMITTED)
+F.VALVES["enable_connector"] = True
+settings()
+EMITTED.clear()
+act = amod.Action()
+run(act.action({"id": "a", "messages": []}, __user__={"id": "u-chat"}, __request__=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())),
+               __event_emitter__=emit, __event_call__=caller(None)))
+check("Action: ohne Self-Service verständlicher Fehler", EMITTED and EMITTED[-1]["data"]["type"] == "error", EMITTED)
+
+
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten
 mod2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod2)

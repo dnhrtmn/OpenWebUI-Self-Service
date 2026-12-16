@@ -28,6 +28,9 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | Modul | Verwendet |
 |---|---|
 | `open_webui.env` | `DATABASE_SCHEMA` |
+| `app.state` (ab 2.0.0-phase1.2) | `wss_chat`: Schnittstelle für Filter und Action, erreichbar über `__request__.app.state` |
+| Filter-Inlet (ab 2.0.0-phase1.2) | `__user__`, `__request__`, `__model__` (`info.meta.toolIds`), `__metadata__` (`task`), `__event_emitter__` (`notification`) |
+| Action (ab 2.0.0-phase1.2) | `body.messages` bis zur Antwort, `body.id`, `__request__`, `__model__`, `__event_call__` mit `request:elicitation` (`mode`, `message`, `requestedSchema`, `server_name`, `timeout_ms`; Antwort `action`, `content`) bzw. `input` mit `input.type = select`, `__event_emitter__` (`notification`, `status`) |
 | `open_webui.config` (ab 2.0) | `STATIC_DIR`: Static-Verzeichnis, in dem `loader.js` liegt |
 | `AccessGrants` (ab 2.0) | `get_accessible_resource_ids(user_id, resource_type, ids, permission, user_group_ids)`: Stand je Katalogeintrag in einer Abfrage je Typ |
 | `Prompts`, `Tools`, `Knowledges`, `Models`, `Skills` (ab 2.0) | `get_prompt_by_id`, `get_prompts`, `get_tool_by_id`, `get_tools(defer_content=True)`, `get_knowledge_by_id`, `get_knowledge_bases`, `get_model_by_id`, `get_all_models`, `get_skill_by_id`, `get_skills`: Objekte zum Katalog. Ressourcentypen der Grants: `model`, `skill`, `prompt`, `knowledge`, `tool` |
@@ -67,5 +70,6 @@ Vor jedem Upgrade von Open WebUI:
 9. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
 10. **Seitenleiste (ab 2.0):** Lädt `index.html` weiterhin `/static/loader.js`, und kopiert `config.py` die Datei beim Start neu? Gibt es in der Seitenleiste noch `#sidebar`, den Link `a[href="/workspace"]` (sonst `/notes`, `#sidebar-search-button`, `#sidebar-new-chat-button`) und den Schalter `button[aria-label^="Open Sidebar"]`? Der Integrationstest mit `--browser` prüft das eingeklappt und ausgeklappt.
 11. **Katalog (ab 2.0):** Heißen die Ressourcentypen in `access_grant` weiterhin `model`, `skill`, `prompt`, `knowledge`, `tool`? Gibt es `get_accessible_resource_ids` noch mit derselben Signatur? Reicht ein Lese-Grant weiterhin, damit Modell, Skill, Prompt-Vorlage, Wissensdatenbank und Tool im Chat erscheinen?
-12. **Integrationstest:** `tests/integration/run_integration.py` gegen die neue Version in der Testumgebung, siehe [integrationstests.md](integrationstests.md).
-13. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
+12. **Chat-Hinweis (ab 2.0.0-phase1.2):** Bekommen Filter weiterhin `__request__`, `__model__` und `__metadata__.task`, Actions weiterhin `__request__` und `__event_call__`? Zeigt `Chat.svelte` das Ereignis `request:elicitation` weiterhin mit `ElicitationDialog` an, liest es `requestedSchema` (camelCase) mit `oneOf`, und liefert es `{action, content}` zurück? Sonst Action-Valve `form = simple`. Wird der Systemprompt des Modells weiterhin vor eine vorhandene Systemnachricht gesetzt (`add_or_update_system_message`), statt sie zu ersetzen?
+13. **Integrationstest:** `tests/integration/run_integration.py` gegen die neue Version in der Testumgebung, siehe [integrationstests.md](integrationstests.md).
+14. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.

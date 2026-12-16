@@ -13,7 +13,7 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 2.0.0-phase1.1 (Vorabversion): Katalog „Plugins“ mit Eintrag in der Seitenleiste, Phase 1 des Plans für Version 2 mit den Korrekturen aus dem Code-Review. Stabil freigegeben ist 1.0.0 ([docs/sicherheit.md](docs/sicherheit.md)). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 100 von 100 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Smoke-Tests gegen nachgebaute Schnittstellen (331 bzw. 332 Checks je Profil) und CI bei jedem Push.
+> **Status:** Version 2.0.0-phase1.2 (Vorabversion): Katalog „Plugins“ mit Eintrag in der Seitenleiste, Phase 1 des Plans für Version 2 mit den Korrekturen aus dem Code-Review, dazu der Konnektor-Hinweis im Chat ([docs/chat-hinweis.md](docs/chat-hinweis.md)). Stabil freigegeben ist 1.0.0 ([docs/sicherheit.md](docs/sicherheit.md)). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 100 von 100 Prüfungen bestanden ([docs/integrationstests.md](docs/integrationstests.md)). Smoke-Tests gegen nachgebaute Schnittstellen (384 bzw. 385 Checks je Profil) und CI bei jedem Push.
 
 ## Warum so und nicht nativ?
 
@@ -36,6 +36,7 @@ Details: [docs/architektur.md](docs/architektur.md).
 - **Konnektoren:** Katalog aller Tool-Server aus `tool_server.connections` mit Anmeldeart, Zugriff, eigenem Status und den Modellen, in denen sie hinterlegt sind. Zugangsdaten und URLs sehen nur Admins (URL) bzw. niemand (Schlüssel, Header). Admins ergänzen Katalogangaben (Anbindung, Verantwortlich, Datenklasse, Hinweise), schalten Anträge pro Konnektor ab oder verbergen ihn. Zugriff beantragen für sich oder eigene Gruppen.
 - **Härtung (ab 0.7):** Guard fail-closed mit Health-Endpunkt für Readiness, Prüfung zum Freigabezeitpunkt, Approver dürfen Zielgruppen nur einschränken, atomare Anträge, Grants einzeln, Recovery unterbrochener Freigaben, Drift-Erkennung für geteilte Modelle und Konnektor-Grants, Compliance-Check der Open-WebUI-Rechte, Skill-Dateiregeln, SHA-256 im Audit-Log, Rate-Limit, CSP. Admin-Reiter „Betrieb“. Details: [docs/sicherheit.md](docs/sicherheit.md).
 - **Phase 2 (ab 0.8):** versionierte Modellfreigaben (geprüfte Kopie mit Diff, Original bleibt privat, Historie in Open WebUI), Zuständigkeiten je Zielgruppe und Konnektor, Rezertifizierung von Konnektor-Zugriffen, Aufbewahrungsfristen, SQL-Skript statt DDL zur Laufzeit, Integrationstests.
+- **Konnektor-Hinweis im Chat (ab 2.0.0-phase1.2):** Filter und Action als eigene Functions. Fragt jemand nach einem Konnektor ohne Zugriff, nennt das Modell ihn und verweist auf den Antrag; der Button „Konnektor freischalten“ stellt ihn direkt aus dem Chat. Details: [docs/chat-hinweis.md](docs/chat-hinweis.md).
 - **Für alle Arten:** Vier-Augen-Prinzip, Inbox-Benachrichtigungen, Audit-Log als JSON auf stdout, atomare Statuswechsel über mehrere Replicas, erneute Freigabe nach Fehlern
 
 ## Kompatibilität
@@ -101,6 +102,8 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 
 ```
 functions/workspace_self_service.py   Event-Function zum Einspielen (gebaut, eine Datei inkl. Portalseite)
+functions/connector_hint_filter.py    Filter „Konnektor-Hinweis“ (ab 2.0.0-phase1.2, nicht gebaut)
+functions/connector_request_action.py Action „Konnektor freischalten“ (ab 2.0.0-phase1.2, nicht gebaut)
 src/wss/                              Quellcode der Function in Modulen (ab 0.9)
 ui/                                   Portalseite: index.html, style.css, app.js
 tools/build.py                        baut die Function aus src/ und ui/, prüft Regeln, ordnet Traceback-Zeilen zu
@@ -115,6 +118,7 @@ docs/api.md                           Endpunkte des Portals und des Guards
 docs/kompatibilitaet.md               Unterschiede 0.13 / 0.14, genutzte Schnittstellen, Upgrade-Checkliste
 docs/sicherheit.md                    Härtung: Review-Befunde, Guard, Health, Drift, Recovery, Compliance-Check
 docs/integrationstests.md             Tests gegen echte Instanzen, Podman-Testumgebung
+docs/chat-hinweis.md                  Konnektor-Hinweis im Chat: Filter, Action, Erkennung, Grenzen
 sql/postgresql/schema.sql             Tabellen und Indizes als SQL (für auto_migrate aus)
 tests/integration/                    Integrationstest und Testumgebungen (Podman, lokal)
 tests/smoke_test.py                   Smoke-Test gegen nachgebaute Schnittstellen (Profile 0.13 und 0.14)
