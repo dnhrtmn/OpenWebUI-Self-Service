@@ -8,7 +8,7 @@ const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Ski
 const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
-let me=null,items=[],current='mine',conns=[];
+let me=null,items=[],current='mine',conns=[],focusConn='';
 async function api(path,opts){
   opts=opts||{};
   const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
@@ -319,9 +319,11 @@ function renderConnectors(){
     return [c.name,c.description,c.key].concat(c.models.map(function(m){return m.name;})).join(' ').toLowerCase().indexOf(q)>=0;});
   box.appendChild(el('p',list.length+' von '+conns.length+' Konnektoren','muted small'));
   list.forEach(function(c){box.appendChild(connectorCard(c));});
+  if(focusConn){const k=focusConn;focusConn='';const card=[...box.querySelectorAll('[data-key]')].find(function(n){return n.dataset.key===k;});
+    if(card){const d=card.querySelector('details.req');if(d)d.open=true;card.scrollIntoView({block:'start'});}}
 }
 function connectorCard(c){
-  const card=el('div',null,'card');const head=el('div');
+  const card=el('div',null,'card');card.dataset.key=c.key;const head=el('div');
   head.appendChild(el('span',CTYPE[c.type]||c.type,'badge'));head.appendChild(el('strong',c.name));
   if(!c.enabled)head.appendChild(el('span','deaktiviert','chip muted'));
   else if(c.my_access)head.appendChild(el('span','nutzbar','chip ok'));
@@ -652,7 +654,10 @@ if(window.self!==window.top){
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
     const plugins=!!document.querySelector('#tabs button[data-tab="plugins"]');
-    show((location.hash==='#plugins'||!location.hash)&&plugins?'plugins':location.hash==='#connectors'&&me.enabled.connector?'connectors':location.hash==='#mine'?'mine':location.hash==='#catalog'&&me.catalog.provider?'catalog':location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
+    // #connectors/<Schlüssel> (Karte im Chat, ab 2.0.0-phase1.2): Konnektor suchen und Antrag aufklappen
+    const hp=location.hash.split('/'),h=hp[0];
+    if(h==='#connectors'&&hp.length>1){try{focusConn=decodeURIComponent(hp.slice(1).join('/'));}catch(e){focusConn='';}document.getElementById('cn-q').value=focusConn;}
+    show((h==='#plugins'||!h)&&plugins?'plugins':h==='#connectors'&&me.enabled.connector?'connectors':h==='#mine'?'mine':h==='#catalog'&&me.catalog.provider?'catalog':h==='#review'&&reviewer()?'review':h==='#status'&&me.is_admin?'status':h==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();
 })();

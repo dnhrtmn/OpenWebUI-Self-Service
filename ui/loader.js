@@ -1,4 +1,5 @@
-// Eintrag in der Seitenleiste von Open WebUI für das Self-Service-Portal (OpenWebUI-Self-Service, ab 2.0).
+// Eintrag in der Seitenleiste von Open WebUI für das Self-Service-Portal (OpenWebUI-Self-Service, ab 2.0),
+// ab 2.0.0-phase1.2 auch Ziel für Links aus Karten im Chat (Valve chat_links).
 // Die Function hängt diesen Block an /static/loader.js an und entfernt ihn beim Deaktivieren.
 // Sichtbar nur, wenn /api/sidebar des Portals antwortet und der Eintrag eingeschaltet ist.
 (() => {
@@ -125,8 +126,9 @@
     overlay = null;
     document.removeEventListener("keydown", onKey, true);
   }
-  function open() {
-    if (!state.embed) { location.href = CFG.prefix + "#plugins"; return; }
+  function open(hash) {
+    hash = hash || "#plugins";
+    if (!state.embed) { location.href = CFG.prefix + hash; return; }
     if (overlay) return;
     overlay = document.createElement("div");
     overlay.setAttribute("data-wss-overlay", "1");
@@ -136,7 +138,7 @@
     box.style.cssText = "position:relative;width:min(1200px,100%);height:100%;border-radius:14px;overflow:hidden;" +
       "box-shadow:0 20px 60px rgba(0,0,0,.35);background:Canvas";
     const frame = document.createElement("iframe");
-    frame.src = CFG.prefix + "?embed=1#plugins";
+    frame.src = CFG.prefix + "?embed=1" + hash;
     frame.title = CFG.label;
     frame.style.cssText = "width:100%;height:100%;border:0;display:block";
     const x = document.createElement("button");
@@ -158,6 +160,22 @@
   // Esc im Portal (iframe) schließt das Overlay
   window.addEventListener("message", e => {
     if (e.origin === location.origin && e.data && e.data.type === "wss-close") close();
+  });
+  // Karten im Chat (Filter „Konnektor-Hinweis“, ab 2.0.0-phase1.2) laufen in einem abgeschotteten iframe
+  // (srcdoc, Herkunft "null"). Ein Link daraus öffnete das Portal in einem ebenso abgeschotteten Tab ohne
+  // Anmeldung. Deshalb bittet die Karte per Nachricht um das Overlay. Angenommen nur von iframes in einer
+  // Chat-Antwort und nur für feste Ziele im Portal; die Antwort auf "wss-ping" verrät nur das Farbschema.
+  const CARD_TARGET = /^#(connectors|mine)(\/[A-Za-z0-9:._~%-]{1,200})?$/;
+  window.addEventListener("message", e => {
+    const d = e.data;
+    if (!d || typeof d !== "object" || (d.type !== "wss-ping" && d.type !== "wss-open")) return;
+    const frame = [...document.querySelectorAll('[id$="-embeds-container"] iframe')].find(f => f.contentWindow === e.source);
+    if (!frame) return;
+    if (d.type === "wss-ping") {
+      e.source.postMessage({ type: "wss-pong", dark: document.documentElement.classList.contains("dark") }, "*");
+    } else if (typeof d.hash === "string" && CARD_TARGET.test(d.hash)) {
+      open(d.hash);
+    }
   });
   // Ein Klick öffnet das Overlay, mit Strg oder Mittelklick bleibt der Link ein normaler Link.
   const hitOf = e => e.target && e.target.closest && e.target.closest("[" + ATTR + "]");

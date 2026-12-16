@@ -273,7 +273,7 @@ Zugriffsanträge aus dem Katalog erscheinen in `GET /requests` mit `kind: "acces
 
 ## `GET /self-service/api/health`
 
-Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`. Ab 2.0 zusätzlich `sidebar` mit `enabled`, `installed` und `sha256` des Blocks in `loader.js` (je Replica), ohne Pfade. Ab 2.0.0-phase1.2 `chat` mit `registered` (Schnittstelle `app.state.wss_chat` auf dieser Replica) und `api`. Details mit Fehlergrund und Static-Verzeichnis stehen im Admin-Status (`GET /self-service/api/admin/status`, Feld `sidebar`).
+Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`. Ab 2.0 zusätzlich `sidebar` mit `enabled`, `installed` und `sha256` des Blocks in `loader.js` (je Replica), ohne Pfade. Ab 2.0.0-phase1.2 `chat` mit `registered` (Schnittstelle `app.state.wss_chat` auf dieser Replica) und `api`. `sidebar` meldet ab dann zusätzlich `entry` (Eintrag in der Seitenleiste an) und `chat_links` (Skript für Links aus Karten im Chat); `enabled` heißt: Block in `loader.js` gewünscht. Details mit Fehlergrund und Static-Verzeichnis stehen im Admin-Status (`GET /self-service/api/admin/status`, Feld `sidebar`).
 
 ## `POST /self-service/api/requests/{id}/approve`
 

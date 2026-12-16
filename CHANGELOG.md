@@ -2,15 +2,16 @@
 
 ## 2.0.0-phase1.2 – 2026-12-16 (Konnektor-Hinweis im Chat)
 
-Fragt jemand im Chat nach einem Konnektor, der für die Person nicht freigeschaltet ist, sagt das Modell das jetzt und ein Button stellt den Antrag. Details: [docs/chat-hinweis.md](docs/chat-hinweis.md).
+Fragt jemand im Chat nach einem Konnektor, der für die Person nicht freigeschaltet ist, sagt das Modell das jetzt und an der Antwort hängt eine Karte mit Link zum Antrag. Details: [docs/chat-hinweis.md](docs/chat-hinweis.md).
 
 - **Schnittstelle für den Chat:** neues Modul `src/wss/chat.py`. Die Event-Function legt auf jeder Replica `app.state.wss_chat` ab (API 1): Erkennung je Person, Auswahl für das Formular, Antrag aus dem Chat. Kein HTTP, kein Token. Health meldet `chat`.
 - **Erkennung:** am Modell hinterlegte Konnektoren ohne Zugriff (Open WebUI überspringt sie sonst stillschweigend), Name, ID, Suchbegriffe, Titel und Schlagworte sichtbarer Katalogeinträge als ganze Wörter, optional Wörter aus der Beschreibung. Nie verborgene oder deaktivierte Konnektoren, nie Zugangsdaten, URLs oder Gruppen.
-- **Neue Function** `functions/connector_hint_filter.py` (Filter): hängt bei einem Treffer einen Hinweis an die Systemnachricht und zeigt einen Toast. Fehler, Zeitüberschreitung oder fehlende Schnittstelle lassen die Anfrage unverändert.
-- **Neue Function** `functions/connector_request_action.py` (Action „Konnektor freischalten“): sucht beim Klick in Frage und Antwort, bietet Treffer an (sonst alle beantragbaren Konnektoren) und stellt den Antrag für sich oder eine eigene Gruppe. Formular über `request:elicitation`, Rückfall `form = simple`.
+- **Neue Function** `functions/connector_hint_filter.py` (Filter): hängt bei einem Treffer einen Hinweis an die Systemnachricht und eine Karte an genau diese Antwort (Ereignis `embeds`, mit der Nachricht gespeichert). „Zugriff beantragen“ in der Karte öffnet das Portal-Overlay mit aufgeklapptem Antrag. Toast optional. Fehler, Zeitüberschreitung oder fehlende Schnittstelle lassen die Anfrage unverändert.
+- **Valve `chat_links`** der Event-Function: schreibt das Skript in `static/loader.js` auch ohne Eintrag in der Seitenleiste. Es nimmt Nachrichten der Karte an (nur aus Chat-Antworten, nur Ziele `#connectors[/Schlüssel]` und `#mine`) und öffnet das Overlay; nötig, weil Links aus der abgeschotteten Karte in einem Tab ohne Anmeldung landen. Health `sidebar` meldet `entry` und `chat_links`.
+- **Optionale Function** `functions/connector_request_action.py` (Action „Konnektor freischalten“, mit der Karte nicht nötig): sucht beim Klick in Frage und Antwort, bietet Treffer an (sonst alle beantragbaren Konnektoren) und stellt den Antrag für sich oder eine eigene Gruppe. Formular über `request:elicitation`, Rückfall `form = simple`.
 - **Katalogangaben:** neue Felder `keywords` (Suchbegriffe für den Chat-Hinweis) und `chat_hint` (im Chat erkennen), im Reiter „Konnektoren“ pflegbar. Keine neue Tabelle oder Spalte, die Angaben liegen in `selfservice_connector_meta.data`.
-- **Antragsquelle** `chat` für Anträge aus dem Button. Portal-Links `#connectors` und `#mine`.
-- **Tests:** Smoke-Tests 384 (0.13) bzw. 385 (0.14), neu 53 zu Schnittstelle, Filter und Action.
+- **Antragsquelle** `chat` für Anträge aus dem Button. Portal-Links `#connectors`, `#connectors/<Schlüssel>` (Antrag aufgeklappt) und `#mine`.
+- **Tests:** Smoke-Tests 392 (0.13) bzw. 393 (0.14), neu 61 zu Schnittstelle, Filter, Karte, Skript und Action. Von Hand in Open WebUI 0.14.0 im Browser geprüft (Karte, Overlay, Rückfall ohne Skript, Action).
 
 ## 2.0.0-phase1.1 – 2026-12-15 (Korrekturen aus dem Code-Review der Phase 1)
 

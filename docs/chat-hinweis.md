@@ -1,6 +1,6 @@
 # Konnektor-Hinweis im Chat (ab 2.0.0-phase1.2)
 
-Fragt jemand im Chat nach einem Konnektor, den es gibt, der für die Person aber nicht freigeschaltet ist, sagt das Modell das jetzt offen und verweist auf den Antrag. Ein Button unter der Antwort stellt den Antrag direkt aus dem Chat. Vorbild ist der Verbindungsvorschlag in Claude.
+Fragt jemand im Chat nach einem Konnektor, den es gibt, der für die Person aber nicht freigeschaltet ist, sagt das Modell das jetzt offen und verweist auf den Antrag. An genau diese Antwort hängt eine Karte mit dem Konnektor und dem Link „Zugriff beantragen“, der den Antrag im Self-Service öffnet. Vorbild ist der Verbindungsvorschlag in Claude.
 
 Bisher überspringt Open WebUI einen Konnektor ohne Zugriff stillschweigend, auch wenn er im gewählten Modell hinterlegt ist. Das Modell antwortet dann, als gäbe es ihn nicht, oder erfindet etwas.
 
@@ -9,8 +9,9 @@ Bisher überspringt Open WebUI einen Konnektor ohne Zugriff stillschweigend, auc
 | Baustein | Datei | Art | Aufgabe |
 |---|---|---|---|
 | Self-Service | `functions/workspace_self_service.py` | Event | Erkennung, Rechte, Anträge. Stellt die Schnittstelle `app.state.wss_chat` bereit (Modul `src/wss/chat.py`). |
-| Konnektor-Hinweis | `functions/connector_hint_filter.py` | Filter (Inlet) | Hängt bei einem Treffer einen Hinweis an die Systemnachricht und zeigt einen Toast. |
-| Konnektor freischalten | `functions/connector_request_action.py` | Action | Button unter der Antwort: Formular mit Konnektor, Zielgruppe und Begründung, stellt den Antrag. |
+| Konnektor-Hinweis | `functions/connector_hint_filter.py` | Filter (Inlet) | Hängt bei einem Treffer einen Hinweis an die Systemnachricht und eine Karte an die Antwort (optional Toast). |
+| Skript in der Seite | Block in `static/loader.js` | von der Event-Function geschrieben (Valve `chat_links` oder `sidebar_enabled`) | Öffnet auf Klick in der Karte das Portal als Overlay. |
+| Konnektor freischalten | `functions/connector_request_action.py` | Action, **optional** | Button unter jeder Antwort: Formular mit Konnektor, Zielgruppe und Begründung, stellt den Antrag direkt. Mit der Karte nicht nötig. |
 
 Filter und Action sind dünn und werden nicht gebaut. Sie rufen die Event-Function im selben Prozess auf, ohne HTTP und ohne Token. Fehlt die Schnittstelle (Self-Service aus, ältere Version), lässt der Filter jede Anfrage unverändert durch und die Action meldet „Self-Service nicht erreichbar“.
 
@@ -20,21 +21,22 @@ sequenceDiagram
     participant F as Filter (Inlet)
     participant B as app.state.wss_chat
     participant M as Modell
-    participant A as Action (Button)
-    participant DB as kb_selfservice_request
+    participant K as Karte (iframe)
+    participant L as loader.js (Seite)
+    participant P as Portal (Overlay)
 
     N->>F: „Kannst du im Ticketsystem nachsehen?“
     F->>B: connector_hints(user, Text, Modell)
     B-->>F: Ticketsystem, kein Zugriff, beantragbar
+    F->>K: Ereignis embeds an diese Antwort
     F->>M: Systemnachricht + <self_service_hint>
-    M-->>N: „Das Ticketsystem ist für Sie nicht freigeschaltet …“ + Toast
-    N->>A: Klick „Konnektor freischalten“
-    A->>B: connector_form(user, Frage + Antwort, Modell)
-    A->>N: Formular (Konnektor, für wen, Begründung)
-    N->>A: Absenden
-    A->>B: request_connector(…)
-    B->>DB: Antrag kind=connector, source=chat
-    B-->>N: Toast „Antrag eingereicht“, Inbox an die Prüfenden
+    M-->>N: „Das Ticketsystem ist für Sie nicht freigeschaltet …“
+    K->>L: wss-ping
+    L-->>K: wss-pong (Farbschema)
+    N->>K: Klick „Zugriff beantragen“
+    K->>L: wss-open #connectors/mcp:tickets
+    L->>P: Overlay, Antrag zu diesem Konnektor aufgeklappt
+    N->>P: Begründung, „Antrag stellen“ (source portal)
 ```
 
 ## Erkennung
@@ -76,9 +78,17 @@ So gehst du damit vor:
 
 Enthalten sind nur Name, Beschreibung, eigener Stand und die „Hinweise für Nutzende“ aus den Katalogangaben. Nie URLs, Zugangsdaten oder Gruppen. Der Block wird bei jeder Anfrage neu berechnet und nicht im Chat gespeichert. Hintergrundaufgaben (Titel, Tags, Folgefragen) bekommen ihn nicht.
 
-## Der Button
+## Die Karte
 
-Open WebUI zeigt eine Action unter **jeder** Antwort der Modelle, denen sie zugeordnet ist (oder aller, wenn sie global ist). Ein Button nur unter passenden Antworten ist nicht möglich (`utils/models.py`, 0.13 und 0.14). Deshalb sucht der Button beim Klick selbst:
+Der Filter hängt die Karte mit dem Ereignis `embeds` an die Antwort, zu der die Nachricht gehört. Open WebUI speichert sie mit der Nachricht, sie bleibt nach dem Neuladen und erscheint **über** dem Antworttext (Position gibt Open WebUI vor). Karten gibt es nur bei Treffern in der aktuellen Nachricht; für Konnektoren, die nur im Modell hinterlegt sind, nur bei der ersten Nachricht eines Chats. Je Konnektor zeigt sie Name, Beschreibung und Stand: „Zugriff beantragen“, „Antrag läuft“ mit Link auf „Meine Anträge“ oder „Nicht beantragbar“ mit Grund.
+
+**Warum ein Skript in der Seite?** Open WebUI rendert die Karte in einem abgeschotteten iframe (`sandbox` ohne `allow-same-origin` und ohne `allow-popups-to-escape-sandbox`). Ein normaler Link daraus öffnet einen Tab, der ebenfalls abgeschottet ist: Dort kann das Portal die Anmeldung nicht lesen und bleibt leer. Deshalb schickt die Karte beim Klick eine Nachricht (`wss-open` mit festem Ziel wie `#connectors/mcp:tickets`) an das Skript, das die Event-Function in `static/loader.js` schreibt. Das Skript öffnet das Portal als Overlay mit aufgeklapptem Antrag, genau wie der Eintrag in der Seitenleiste. Es nimmt nur Nachrichten von iframes in einer Chat-Antwort an und nur Ziele `#connectors[/Schlüssel]` und `#mine`. Auf `wss-ping` antwortet es mit dem Farbschema (hell/dunkel), damit die Karte zu Open WebUI passt.
+
+Das Skript schreibt die Event-Function, wenn `chat_links` **oder** `sidebar_enabled` an ist. `chat_links` allein schreibt den Block, ohne den Eintrag in der Seitenleiste zu zeigen. Ohne Skript zeigt die Karte beim Klick den Hinweis, den Link mit Strg- bzw. ⌘-Klick zu öffnen (vom Nutzer geöffnete Tabs sind nicht abgeschottet).
+
+## Der Button (optional)
+
+Mit der Karte ist der Button nicht nötig. Er stellt den Antrag ohne Umweg über das Portal und bleibt als Option für ausgewählte Modelle. Open WebUI zeigt eine Action unter **jeder** Antwort der Modelle, denen sie zugeordnet ist (oder aller, wenn sie global ist). Ein Button nur unter passenden Antworten ist nicht möglich (`utils/models.py`, 0.13 und 0.14). Deshalb sucht der Button beim Klick selbst:
 
 1. Er liest die letzte Nachricht der Person vor der Antwort **und die Antwort selbst**. Mit dem Filter nennt das Modell den fehlenden Konnektor in seiner Antwort, das trägt auch nach „Wie beantrage ich das?“.
 2. Gibt es Treffer, bietet das Formular nur diese an. Sonst alle Konnektoren, die die Person beantragen kann (aktiv, nicht verborgen, beantragbar, ohne Zugriff, ohne laufenden Antrag). Der Button ist damit auch ein allgemeiner Weg zum Konnektor-Antrag.
@@ -91,10 +101,11 @@ Der Antrag läuft wie im Reiter „Konnektoren“: Art `connector`, Quelle `chat
 ## Einrichtung
 
 1. Self-Service auf 2.0.0-phase1.2 aktualisieren, alle Replicas neu starten. Health `GET /self-service/api/health` muss `"chat": {"registered": true, "api": 1}` melden.
-2. `functions/connector_hint_filter.py` als Function einfügen, aktivieren und **global** schalten (sonst je Modell unter „Filter“ zuordnen).
-3. `functions/connector_request_action.py` als Function einfügen, aktivieren und global schalten oder den Modellen zuordnen, in denen Konnektoren eine Rolle spielen.
-4. Für die wichtigsten Konnektoren Suchbegriffe pflegen, sehr allgemeine Namen auf „im Chat erkennen: aus“ setzen.
-5. Abnahme: Testperson ohne Zugriff fragt nach einem Konnektor → Antwort nennt ihn, Toast erscheint, Button öffnet das Formular, Antrag erscheint unter „Zu prüfen“.
+2. In den Valves der Event-Function `chat_links` einschalten (oder `sidebar_enabled`). Health meldet danach `sidebar.installed: true`, `sidebar.chat_links: true`. Das Static-Verzeichnis muss beschreibbar sein, wie für die Seitenleiste.
+3. `functions/connector_hint_filter.py` als Function einfügen, aktivieren und **global** schalten (sonst je Modell unter „Filter“ zuordnen).
+4. Optional `functions/connector_request_action.py` für ausgewählte Modelle; im Filter dann `action_label` setzen, damit das Modell den Button nennt.
+5. Für die wichtigsten Konnektoren Suchbegriffe pflegen, sehr allgemeine Namen auf „im Chat erkennen: aus“ setzen.
+6. Abnahme: Testperson ohne Zugriff fragt nach einem Konnektor → Antwort nennt ihn, Karte hängt an der Antwort, „Zugriff beantragen“ öffnet das Overlay mit aufgeklapptem Antrag, Antrag erscheint unter „Zu prüfen“. Browser-Konsole ohne Fehler.
 
 ### Valves Filter
 
@@ -105,9 +116,10 @@ Der Antrag läuft wie im Reiter „Konnektoren“: Art `connector`, Quelle `chat
 | `min_description_hits` | 2 | verschiedene Beschreibungswörter für einen Treffer |
 | `max_hints` | 3 | höchstens so viele Konnektoren je Nachricht |
 | `include_blocked` | an | auch Konnektoren ohne Antragsmöglichkeit nennen |
-| `notify` | an | Toast bei Treffer in der Nachricht; Modell-Treffer nur bei der ersten Nachricht eines Chats |
-| `action_label` | „Konnektor freischalten“ | Name des Buttons im Hinweis; leer = nur Portal |
-| `portal_base_url` | leer | absolute Adresse für den Link, sonst relativ |
+| `card` | an | Karte an der Antwort (Treffer in der Nachricht; Modell-Treffer nur bei der ersten Nachricht eines Chats) |
+| `notify` | aus | zusätzlich ein Toast, gleiche Regeln |
+| `action_label` | leer | nur mit der Action: Name des Buttons, den der Hinweis nennt |
+| `portal_base_url` | leer | absolute Adresse für Links, sonst relativ |
 | `timeout_seconds` | 2 | danach ohne Hinweis weiter |
 
 ### Valves Action
@@ -132,11 +144,13 @@ Der Antrag läuft wie im Reiter „Konnektoren“: Art `connector`, Quelle `chat
 
 ## Grenzen und Hindernisse
 
-- **Button unter jeder Antwort.** Open WebUI blendet Actions nicht abhängig vom Inhalt ein. Abhilfe: Der Button sucht selbst und taugt ohne Treffer als allgemeiner Antragsweg. Wer das nicht möchte, ordnet die Action nur ausgewählten Modellen zu.
-- **Formular über ein MCP-Ereignis.** `request:elicitation` ist für MCP-Server gedacht, nicht als dokumentierte Plugin-Schnittstelle. Ändert Open WebUI Name oder Format, bleibt der Dialog leer oder erscheint nicht; dann `form = simple`. Steht in der Upgrade-Checkliste ([kompatibilitaet.md](kompatibilitaet.md)).
+- **Karte im abgeschotteten iframe.** Die Karte kommt nicht an die Anmeldung und kann den Antrag nicht selbst stellen. Der Link braucht das Skript in `static/loader.js` (Valve `chat_links`), sonst nur Strg-Klick. Das Skript hängt am Static-Verzeichnis von Open WebUI und an dessen Seitenaufbau (`[id$="-embeds-container"]`); beides steht in der Upgrade-Checkliste. Ein Antrag direkt in der Karte ginge nur mit einem kurzlebigen, signierten Schlüssel im Chatverlauf und ist bewusst nicht umgesetzt.
+- **Karte über dem Text, Farbschema.** Open WebUI setzt Einbettungen über den Antworttext. Ohne Skript richtet sich hell/dunkel nach dem Betriebssystem. In geteilten Chats (nur lesen) zeigt Open WebUI keine Einbettungen.
+- **Button unter jeder Antwort (nur mit der Action).** Open WebUI blendet Actions nicht abhängig vom Inhalt ein. Deshalb ist die Karte der Standard; die Action sucht beim Klick selbst und taugt ohne Treffer als allgemeiner Antragsweg.
+- **Formular über ein MCP-Ereignis (nur Action).** `request:elicitation` ist für MCP-Server gedacht, nicht als dokumentierte Plugin-Schnittstelle. Ändert Open WebUI Name oder Format, bleibt der Dialog leer oder erscheint nicht; dann `form = simple`. Steht in der Upgrade-Checkliste ([kompatibilitaet.md](kompatibilitaet.md)).
 - **Konnektoren über LiteLLM.** Der Self-Service sieht nur Verbindungen aus `tool_server.connections`. MCP-Server, die nur über LiteLLM angebunden sind, kennt er nicht; für sie gibt es weder Katalog noch Hinweis noch Antrag. Ihr Zugriff hängt an LiteLLM-Teams und -Keys.
 - **Erkennung ist Wortvergleich.** Synonyme, Tippfehler und Umschreibungen ohne Suchbegriff findet sie nicht, und allgemeine Namen lösen zu oft aus. Gegenmittel sind gepflegte Suchbegriffe und `chat_hint = false`. Eine semantische Erkennung (z. B. über das vorhandene Embedding-Modell) wäre eine Erweiterung, kostet aber je Nachricht einen Aufruf.
-- **Das Modell muss mitspielen.** Der Hinweis ist eine Anweisung im Systemprompt. Kleine Modelle ignorieren sie gelegentlich oder erwähnen Konnektoren, wo es nicht passt. Der Toast und der Button funktionieren unabhängig davon.
+- **Das Modell muss mitspielen.** Der Hinweis ist eine Anweisung im Systemprompt. Kleine Modelle ignorieren sie gelegentlich oder erwähnen Konnektoren, wo es nicht passt. Die Karte erscheint unabhängig davon.
 - **Sichtbarkeit.** Der Hinweis verrät, dass es einen Konnektor gibt, wie es der Reiter „Konnektoren“ heute schon tut. Was niemand ohne Zugriff kennen soll, bitte verbergen.
 - **Replicas und Code-Updates.** Jede Replica registriert die Schnittstelle beim Start. Nach einem Code-Update der Event-Function alle Replicas neu starten, sonst arbeiten Filter und Action dort mit dem alten Stand (wie Routen und Guard).
 - **Deutsch.** Füllwörter, Hinweis und Toasts sind deutsch. Englische Fragen werden über Namen und Suchbegriffe erkannt, über Beschreibungen nur eingeschränkt.

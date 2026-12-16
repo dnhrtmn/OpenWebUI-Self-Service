@@ -84,12 +84,13 @@ Korrekturen aus dem Code-Review der Phase 1. Zwei neue Spalten im Katalog (`base
 
 ### Update auf 2.0.0-phase1.2 (Vorabversion)
 
-Konnektor-Hinweis im Chat ([chat-hinweis.md](chat-hinweis.md)). Keine neuen Tabellen, Spalten oder Valves der Event-Function.
+Konnektor-Hinweis im Chat ([chat-hinweis.md](chat-hinweis.md)). Keine neuen Tabellen oder Spalten, ein neues Valve der Event-Function (`chat_links`, Standard aus).
 
 - Event-Function aktualisieren, **alle Replicas neu starten**. Health meldet danach `"chat": {"registered": true, "api": 1}`.
-- Zwei neue Functions einspielen: `functions/connector_hint_filter.py` (Filter, global) und `functions/connector_request_action.py` (Action, global oder je Modell). Ohne sie ändert sich im Chat nichts.
+- Valve `chat_links` einschalten: schreibt das Skript in `static/loader.js` (wie die Seitenleiste, ohne deren Eintrag), damit „Zugriff beantragen“ in der Karte das Portal öffnet.
+- Neue Function einspielen: `functions/connector_hint_filter.py` (Filter, global). Optional `functions/connector_request_action.py` (Action) für ausgewählte Modelle. Ohne Filter ändert sich im Chat nichts.
 - Im Reiter „Konnektoren“ für wichtige Konnektoren Suchbegriffe pflegen, allgemeine Namen auf „im Chat erkennen: aus“.
-- Rückbau: Filter und Action deaktivieren. Die Event-Function braucht dafür nichts.
+- Rückbau: Filter (und Action) deaktivieren, `chat_links` aus. Vorhandene Karten in alten Chats bleiben sichtbar, ihr Link zeigt dann den Strg-Klick-Hinweis.
 
 ## Migrationen ohne DDL zur Laufzeit
 

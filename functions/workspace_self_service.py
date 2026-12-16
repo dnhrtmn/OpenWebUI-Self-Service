@@ -613,10 +613,12 @@ def _write_atomic(path: Path, text: str) -> None:
 
 def _sidebar_sync(v: dict, active: bool) -> dict:
     """Block schreiben oder entfernen, je nach Valves und Aktiv-Status. Ergebnis steht in _STATE["sidebar"]."""
-    want = bool(active and v.get("portal_enabled", True) and v.get("sidebar_enabled"))
+    # Block für den Eintrag in der Seitenleiste oder (ab 2.0.0-phase1.2) für Links aus Karten im Chat.
+    # Ob der Eintrag erscheint, entscheidet /api/sidebar (sidebar_enabled), nicht der Block.
+    want = bool(active and v.get("portal_enabled", True) and (v.get("sidebar_enabled") or v.get("chat_links")))
     static = _static_dir()
     status = {"enabled": want, "installed": False, "static_dir": str(static) if static else None, "error": None,
-              "sha256": None}
+              "sha256": None, "entry": bool(v.get("sidebar_enabled")), "chat_links": bool(v.get("chat_links"))}
     try:
         loader = static / "loader.js" if static is not None and static.is_dir() else None
         if loader is None:
@@ -3746,7 +3748,8 @@ async def _health() -> tuple[int, dict]:
         "policy_checked_at": policy["checked_at"] if policy else None,
         "maintenance_at": (_STATE["maintenance"] or {}).get("at"),
         "sidebar": {"enabled": bool(sidebar.get("enabled")), "installed": bool(sidebar.get("installed")),
-                    "sha256": sidebar.get("sha256")},
+                    "sha256": sidebar.get("sha256"), "entry": bool(sidebar.get("entry")),
+                    "chat_links": bool(sidebar.get("chat_links"))},
         "chat": {"registered": bool(_STATE["chat"]), "api": CHAT_API},  # ab 2.0.0-phase1.2
         "ts": _now(),
     }
@@ -4938,6 +4941,7 @@ class Event:
         portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
         sidebar_enabled: bool = Field(default=False, description="Ab 2.0 (Spike): Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
         sidebar_label: str = Field(default="Plugins", description="Beschriftung des Eintrags in der Seitenleiste, höchstens 40 Zeichen.")
+        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
         enable_access: bool = Field(default=True, description="Ab 2.0: Katalog (Reiter „Plugins“) mit Zugriffsanträgen auf geprüfte Modelle, Skills, Prompts, Wissensdatenbanken, Tools und Konnektoren.")
         catalog_provider_group_ids: str = Field(default="", description="Ab 2.0: Kommagetrennte Gruppen-IDs der Anbieter (anfangs das AI-Team). Mitglieder nehmen Objekte in den Katalog auf, pflegen die Einträge ihrer Gruppe und entscheiden Zugriffsanträge darauf.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
@@ -5196,7 +5200,7 @@ const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Ski
 const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
-let me=null,items=[],current='mine',conns=[];
+let me=null,items=[],current='mine',conns=[],focusConn='';
 async function api(path,opts){
   opts=opts||{};
   const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
@@ -5507,9 +5511,11 @@ function renderConnectors(){
     return [c.name,c.description,c.key].concat(c.models.map(function(m){return m.name;})).join(' ').toLowerCase().indexOf(q)>=0;});
   box.appendChild(el('p',list.length+' von '+conns.length+' Konnektoren','muted small'));
   list.forEach(function(c){box.appendChild(connectorCard(c));});
+  if(focusConn){const k=focusConn;focusConn='';const card=[...box.querySelectorAll('[data-key]')].find(function(n){return n.dataset.key===k;});
+    if(card){const d=card.querySelector('details.req');if(d)d.open=true;card.scrollIntoView({block:'start'});}}
 }
 function connectorCard(c){
-  const card=el('div',null,'card');const head=el('div');
+  const card=el('div',null,'card');card.dataset.key=c.key;const head=el('div');
   head.appendChild(el('span',CTYPE[c.type]||c.type,'badge'));head.appendChild(el('strong',c.name));
   if(!c.enabled)head.appendChild(el('span','deaktiviert','chip muted'));
   else if(c.my_access)head.appendChild(el('span','nutzbar','chip ok'));
@@ -5840,7 +5846,10 @@ if(window.self!==window.top){
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
     const plugins=!!document.querySelector('#tabs button[data-tab="plugins"]');
-    show((location.hash==='#plugins'||!location.hash)&&plugins?'plugins':location.hash==='#connectors'&&me.enabled.connector?'connectors':location.hash==='#mine'?'mine':location.hash==='#catalog'&&me.catalog.provider?'catalog':location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
+    // #connectors/<Schlüssel> (Karte im Chat, ab 2.0.0-phase1.2): Konnektor suchen und Antrag aufklappen
+    const hp=location.hash.split('/'),h=hp[0];
+    if(h==='#connectors'&&hp.length>1){try{focusConn=decodeURIComponent(hp.slice(1).join('/'));}catch(e){focusConn='';}document.getElementById('cn-q').value=focusConn;}
+    show((h==='#plugins'||!h)&&plugins?'plugins':h==='#connectors'&&me.enabled.connector?'connectors':h==='#mine'?'mine':h==='#catalog'&&me.catalog.provider?'catalog':h==='#review'&&reviewer()?'review':h==='#status'&&me.is_admin?'status':h==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();
 })();
@@ -5851,7 +5860,8 @@ if(window.self!==window.top){
 # ===========================================================================
 # Eintrag in der Seitenleiste aus ui/loader.js, src/wss/sidebar.py schreibt ihn in static/loader.js.
 # ===========================================================================
-_LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Service-Portal (OpenWebUI-Self-Service, ab 2.0).
+_LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Service-Portal (OpenWebUI-Self-Service, ab 2.0),
+// ab 2.0.0-phase1.2 auch Ziel für Links aus Karten im Chat (Valve chat_links).
 // Die Function hängt diesen Block an /static/loader.js an und entfernt ihn beim Deaktivieren.
 // Sichtbar nur, wenn /api/sidebar des Portals antwortet und der Eintrag eingeschaltet ist.
 (() => {
@@ -5978,8 +5988,9 @@ _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Serv
     overlay = null;
     document.removeEventListener("keydown", onKey, true);
   }
-  function open() {
-    if (!state.embed) { location.href = CFG.prefix + "#plugins"; return; }
+  function open(hash) {
+    hash = hash || "#plugins";
+    if (!state.embed) { location.href = CFG.prefix + hash; return; }
     if (overlay) return;
     overlay = document.createElement("div");
     overlay.setAttribute("data-wss-overlay", "1");
@@ -5989,7 +6000,7 @@ _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Serv
     box.style.cssText = "position:relative;width:min(1200px,100%);height:100%;border-radius:14px;overflow:hidden;" +
       "box-shadow:0 20px 60px rgba(0,0,0,.35);background:Canvas";
     const frame = document.createElement("iframe");
-    frame.src = CFG.prefix + "?embed=1#plugins";
+    frame.src = CFG.prefix + "?embed=1" + hash;
     frame.title = CFG.label;
     frame.style.cssText = "width:100%;height:100%;border:0;display:block";
     const x = document.createElement("button");
@@ -6011,6 +6022,22 @@ _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Serv
   // Esc im Portal (iframe) schließt das Overlay
   window.addEventListener("message", e => {
     if (e.origin === location.origin && e.data && e.data.type === "wss-close") close();
+  });
+  // Karten im Chat (Filter „Konnektor-Hinweis“, ab 2.0.0-phase1.2) laufen in einem abgeschotteten iframe
+  // (srcdoc, Herkunft "null"). Ein Link daraus öffnete das Portal in einem ebenso abgeschotteten Tab ohne
+  // Anmeldung. Deshalb bittet die Karte per Nachricht um das Overlay. Angenommen nur von iframes in einer
+  // Chat-Antwort und nur für feste Ziele im Portal; die Antwort auf "wss-ping" verrät nur das Farbschema.
+  const CARD_TARGET = /^#(connectors|mine)(\\/[A-Za-z0-9:._~%-]{1,200})?$/;
+  window.addEventListener("message", e => {
+    const d = e.data;
+    if (!d || typeof d !== "object" || (d.type !== "wss-ping" && d.type !== "wss-open")) return;
+    const frame = [...document.querySelectorAll('[id$="-embeds-container"] iframe')].find(f => f.contentWindow === e.source);
+    if (!frame) return;
+    if (d.type === "wss-ping") {
+      e.source.postMessage({ type: "wss-pong", dark: document.documentElement.classList.contains("dark") }, "*");
+    } else if (typeof d.hash === "string" && CARD_TARGET.test(d.hash)) {
+      open(d.hash);
+    }
   });
   // Ein Klick öffnet das Overlay, mit Strg oder Mittelklick bleibt der Link ein normaler Link.
   const hitOf = e => e.target && e.target.closest && e.target.closest("[" + ATTR + "]");

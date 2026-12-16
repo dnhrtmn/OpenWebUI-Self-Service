@@ -1616,20 +1616,47 @@ async def emit(e):
     EMITTED.append(e)
 
 
-def inlet(text, user_id="u-chat", model=None, metadata=None, request=req, system="Du bist hilfreich."):
+def inlet(text, user_id="u-chat", model=None, metadata=None, request=req, system="Du bist hilfreich.", valves=None):
     body = {"messages": ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": text}]}
-    return run(fmod.Filter().inlet(body, __user__={"id": user_id}, __request__=request, __model__=model,
-                                   __metadata__=metadata or {}, __event_emitter__=emit))
+    flt = fmod.Filter()
+    if valves:
+        flt.valves = flt.Valves(**valves)
+    return run(flt.inlet(body, __user__={"id": user_id}, __request__=request, __model__=model,
+                         __metadata__=metadata or {}, __event_emitter__=emit))
+
+
+def embeds():
+    return [x for e in EMITTED if e["type"] == "embeds" for x in e["data"]["embeds"]]
 
 
 EMITTED.clear()
 out = inlet("Kannst du im Ticketsystem nachsehen?")
 sys_msg = out["messages"][0]["content"]
-check("Filter: Hinweis an den Systemprompt angehängt, mit Stand, Button und Portal-Link",
+check("Filter: Hinweis an den Systemprompt angehängt, mit Stand, Karte und Portal-Link, ohne Button",
       sys_msg.startswith("Du bist hilfreich.") and "<self_service_hint>" in sys_msg and "Ticketsystem" in sys_msg
-      and "noch nicht beantragt" in sys_msg and "„Konnektor freischalten“" in sys_msg
+      and "noch nicht beantragt" in sys_msg and "über die Karte" in sys_msg and "Button" not in sys_msg
       and f"[Self-Service]({P}#connectors)" in sys_msg and len(out["messages"]) == 2, sys_msg)
-check("Filter: Toast bei Treffer", EMITTED and EMITTED[-1]["type"] == "notification" and "Ticketsystem" in EMITTED[-1]["data"]["content"], EMITTED)
+card = embeds()[0] if embeds() else ""
+check("Filter: Karte an der Antwort mit Ziel im Portal, kein Toast per Standard",
+      len(embeds()) == 1 and "Ticketsystem" in card and 'data-hash="#connectors/mcp:tickets"' in card
+      and f'href="{P}#connectors/mcp:tickets"' in card and "Zugriff beantragen" in card and "wss-ping" in card
+      and "wss-open" in card and not any(e["type"] == "notification" for e in EMITTED), EMITTED)
+check("Filter: Karte ohne Geheimnisse, ohne URL der Verbindung",
+      "GEHEIM" not in card and "mcp-tickets.intern" not in card)
+EMITTED.clear()
+out = inlet("Kannst du im Ticketsystem nachsehen?", valves={"card": False, "notify": True,
+                                                              "action_label": "Konnektor freischalten"})
+check("Filter: card aus, notify an, Button genannt -> Toast statt Karte",
+      not embeds() and any(e["type"] == "notification" and "Ticketsystem" in e["data"]["content"] for e in EMITTED)
+      and "„Konnektor freischalten“" in out["messages"][0]["content"] and "über die Karte" not in out["messages"][0]["content"],
+      EMITTED)
+evil = fmod._card([{"key": 'x"><script>alert(1)</script>', "name": "<img src=x onerror=alert(1)>", "state": "requestable",
+                    "description": "</script><b>"}], "/self-service")
+check("Filter: Karte escaped Namen, Beschreibung und Ziel",
+      "<img" not in evil and "alert(1)</script>" not in evil and "&lt;img" in evil and evil.count("<script>") == 1, evil)
+check("Filter: Karte für Antrag läuft -> Ziel „Meine Anträge“, nicht beantragbar -> ohne Link",
+      'data-hash="#mine"' in fmod._card([{"key": "k", "name": "A", "state": "pending"}], "/p")
+      and 'data-hash="' not in fmod._card([{"key": "k", "name": "A", "state": "blocked", "blocked_reason": "nein"}], "/p"))
 out = inlet("Kannst du im Ticketsystem nachsehen?", system=None)
 check("Filter: ohne Systemprompt eine Systemnachricht vorangestellt",
       out["messages"][0]["role"] == "system" and "<self_service_hint>" in out["messages"][0]["content"], out)
@@ -1661,8 +1688,29 @@ body = {"messages": [{"role": "user", "content": "Hallo"}, {"role": "assistant",
                      {"role": "user", "content": "Und jetzt?"}]}
 out = run(fmod.Filter().inlet(body, __user__={"id": "u-chat"}, __request__=req, __model__=model, __metadata__={},
                               __event_emitter__=emit))
-check("Filter: Modell-Hinweis im Prompt, Toast nur bei der ersten Nachricht",
+check("Filter: Modell-Hinweis im Prompt, Karte nur bei der ersten Nachricht",
       "Service-Assistent" in out["messages"][0]["content"] and not EMITTED, EMITTED)
+EMITTED.clear()
+inlet("Hallo", model=model)
+check("Filter: Modell-Hinweis bei der ersten Nachricht mit Karte", len(embeds()) == 1 and "Ticketsystem" in embeds()[0], EMITTED)
+
+# Links aus der Karte: Skript in static/loader.js auch ohne Eintrag in der Seitenleiste (Valve chat_links)
+OWC.STATIC_DIR = static
+loader.write_text(ORIGINAL, encoding="utf-8")
+F.VALVES.update(sidebar_enabled=False, chat_links=True)
+sc = mod._sidebar_sync(settings(), True)
+txt = loader.read_text()
+hb = c.get(f"{P}/api/health").json()
+check("Chat-Links: Block ohne Eintrag geschrieben, Eintrag bleibt aus",
+      sc["installed"] and txt.count(mod.SIDEBAR_BEGIN) == 1 and "wss-open" in txt and "CARD_TARGET" in txt
+      and c.get(f"{P}/api/sidebar", headers=H("u-1")).json()["enabled"] is False
+      and hb["sidebar"]["entry"] is False and hb["sidebar"]["chat_links"] is True, (sc, hb.get("sidebar")))
+if node:
+    nr = subprocess.run([node, "--check", str(loader)], capture_output=True, text=True)
+    check("Chat-Links: loader.js ist gültiges JavaScript", nr.returncode == 0, nr.stderr)
+F.VALVES["chat_links"] = False
+mod._sidebar_sync(settings(), True)
+check("Chat-Links: aus -> Block entfernt, Original exakt zurück", loader.read_text() == ORIGINAL)
 
 # Action
 CALLS = []

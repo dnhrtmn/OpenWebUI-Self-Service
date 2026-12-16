@@ -54,7 +54,8 @@ async def _health() -> tuple[int, dict]:
         "policy_checked_at": policy["checked_at"] if policy else None,
         "maintenance_at": (_STATE["maintenance"] or {}).get("at"),
         "sidebar": {"enabled": bool(sidebar.get("enabled")), "installed": bool(sidebar.get("installed")),
-                    "sha256": sidebar.get("sha256")},
+                    "sha256": sidebar.get("sha256"), "entry": bool(sidebar.get("entry")),
+                    "chat_links": bool(sidebar.get("chat_links"))},
         "chat": {"registered": bool(_STATE["chat"]), "api": CHAT_API},  # ab 2.0.0-phase1.2
         "ts": _now(),
     }

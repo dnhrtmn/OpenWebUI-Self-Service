@@ -66,10 +66,12 @@ def _write_atomic(path: Path, text: str) -> None:
 
 def _sidebar_sync(v: dict, active: bool) -> dict:
     """Block schreiben oder entfernen, je nach Valves und Aktiv-Status. Ergebnis steht in _STATE["sidebar"]."""
-    want = bool(active and v.get("portal_enabled", True) and v.get("sidebar_enabled"))
+    # Block für den Eintrag in der Seitenleiste oder (ab 2.0.0-phase1.2) für Links aus Karten im Chat.
+    # Ob der Eintrag erscheint, entscheidet /api/sidebar (sidebar_enabled), nicht der Block.
+    want = bool(active and v.get("portal_enabled", True) and (v.get("sidebar_enabled") or v.get("chat_links")))
     static = _static_dir()
     status = {"enabled": want, "installed": False, "static_dir": str(static) if static else None, "error": None,
-              "sha256": None}
+              "sha256": None, "entry": bool(v.get("sidebar_enabled")), "chat_links": bool(v.get("chat_links"))}
     try:
         loader = static / "loader.js" if static is not None and static.is_dir() else None
         if loader is None:
