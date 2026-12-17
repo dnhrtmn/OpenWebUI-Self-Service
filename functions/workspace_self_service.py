@@ -1,9 +1,9 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 2.1.0-preview
+version: 2.1.0
 required_open_webui_version: 0.13.0
-description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste. Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
+description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste und Karten im Chat (mit Filter und Tool). Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
 # ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "2.1.0-preview"
+VERSION = "2.1.0"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")

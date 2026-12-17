@@ -6,8 +6,8 @@
 
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
-| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.0.0-phase1.1 mit Browser-Test, 15.12.2026); 64 von 64 mit 1.0.0 |
-| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.0.0-phase1.1 mit Browser-Test, 15.12.2026); 64 von 64 mit 1.0.0 |
+| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
+| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 
 In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
 

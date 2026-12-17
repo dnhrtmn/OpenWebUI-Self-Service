@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0 – 2026-12-17 (Version 2 wird Standard)
+
+Erste Version 2 auf `main`, inhaltlich gleich 2.1.0-preview. Der Eintrag fasst die Vorabversionen seit 1.0.0 zusammen, Einzelheiten stehen darunter. Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210).
+
+- **Katalog „Plugins“** (2.0.0-phase1, 2.0.0-phase1.1): geprüfte Modelle, Skills, Prompt-Vorlagen, Wissensdatenbanken, Tools und Konnektoren, Hinzufügen als Antrag (Art `access`), Anbietergruppen, Sichtbarkeit als Grenze, „neu prüfen“ bei Änderungen am Objekt.
+- **Seitenleiste** (2.0.0-spike): optionaler Eintrag „Plugins“, öffnet das Portal als Overlay.
+- **Konnektor-Hinweis im Chat** (2.0.0-phase1.2): Filter `functions/connector_hint_filter.py`, Karte an der Antwort mit Weg zum Antrag, optionale Action.
+- **Plugin Discovery im Chat** (2.1.0-preview): Tool `workspace_tools/plugin_discovery.py`, Karten für Katalog, eigene Konnektoren und eigene Anträge.
+- **Ohne neue Einstellungen** ändert sich für Nutzer:innen nichts Sichtbares: Der Reiter „Plugins“ erscheint mit dem ersten veröffentlichten Eintrag, Seitenleiste und Links aus dem Chat erst mit ihren Valves, die Funktionen im Chat erst mit Filter und Tool.
+- **Datenbank:** neue Tabelle `selfservice_catalog` und Unique-Index `uq_wss_open_access`. Mit `auto_migrate` an legt die Function beides beim Start an, sonst `sql/postgresql/schema.sql` einspielen.
+- **Tests:** Smoke-Tests 422 (0.13) bzw. 423 (0.14). Integrationstests mit 2.1.0 gegen Open WebUI 0.13.0 und 0.14.0 (zwei Replicas, PostgreSQL, Redis, Browser) je 100 von 100, die Schnittstelle für den Chat ist auf beiden Replicas registriert.
+- **Offen:** Chat-Hinweis und Discovery sind noch nicht in den Integrationstests und noch nicht mit echten Modellen (vLLM-Tool-Parser) geprüft. Aus dem Code-Review der Phase 1 stehen S06 und S08 bis S12 für Phase 2 aus.
+
 ## 2.1.0-preview – 2026-12-17 (Plugin Discovery im Chat)
 
 Der Self-Service kommt in den Chat: eigene Konnektoren, passende Katalogeinträge und eigene Anträge als Karte mit Weg ins Portal. Details: [docs/discovery.md](docs/discovery.md).

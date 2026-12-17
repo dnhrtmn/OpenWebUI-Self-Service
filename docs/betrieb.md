@@ -102,6 +102,19 @@ Plugin Discovery im Chat ([discovery.md](discovery.md)). Keine neuen Tabellen, S
 - Modelle mit nativem Function Calling; `chat_links` an.
 - Rückbau: Tool deaktivieren und `discovery_tool_id` leeren.
 
+### Update auf 2.1.0
+
+Version 2 wird Standard. Wer schon 2.1.0-preview betreibt, aktualisiert nur die Event-Function und startet alle Replicas neu.
+
+Von 1.0.0 aus:
+
+1. **Datenbank:** Mit `auto_migrate` an legt die Function Tabelle `selfservice_catalog` und Index `uq_wss_open_access` beim Start an. Mit `auto_migrate` aus vorher `sql/postgresql/schema.sql` aus 2.1.0 einspielen, sonst meldet Health `schema_missing`.
+2. **Event-Function** aktualisieren und **alle Replicas neu starten** (rollend reicht): Die Schnittstelle für den Chat legt jede Replica beim Start an. Health meldet danach `"version": "2.1.0"` und `"chat": {"registered": true, "api": 2}`.
+3. **Neue Valves**, alle optional: `catalog_provider_group_ids` (Anbietergruppe, z. B. das AI-Team), `enable_access` (Standard an), `sidebar_enabled` und `sidebar_label` (Standard aus), `chat_links` (Standard aus, einschalten, sobald Karten im Chat genutzt werden). Details: [Katalog](#katalog-plugins-ab-20), [Seitenleiste](#seitenleiste-plugins-ab-20).
+4. **Chat** (optional): Filter `functions/connector_hint_filter.py` und Tool `workspace_tools/plugin_discovery.py` einspielen, siehe [chat-hinweis.md](chat-hinweis.md) und [discovery.md](discovery.md#einrichtung).
+5. Offene Zugriffsanträge zählen gegen `max_open_requests_per_user` (Standard 3). Für den Pilot ggf. erhöhen.
+6. Die Header der Portalseite ändern sich von selbst (`frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`, `font-src 'self'`). Setzt ein Proxy davor eigene Header, siehe [Seitenleiste](#seitenleiste-plugins-ab-20) unter „Einbetten verboten“.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:

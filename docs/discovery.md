@@ -1,4 +1,4 @@
-# Plugin Discovery im Chat (2.1.0-preview)
+# Plugin Discovery im Chat (ab 2.1.0)
 
 Der Self-Service kommt in den Chat: Wer fragt „Welche Konnektoren kann ich nutzen?“, „Welche KI-Anwendungen gibt es für den Einkauf?“ oder „Wie ist der Stand meiner Anträge?“, bekommt eine Karte mit dem eigenen Stand und dem Weg ins Portal. Wer einen Skill oder ein Modell beim Namen nennt, das er noch nicht nutzt, bekommt den Eintrag als Karte vorgeschlagen. Baut auf dem Konnektor-Hinweis auf ([chat-hinweis.md](chat-hinweis.md)).
 
@@ -40,7 +40,7 @@ Ziele sind nur Portal-Anker: `#plugins/<Eintrag>` (Details mit Formular „Hinzu
 
 ## Einrichtung
 
-1. Self-Service auf 2.1.0-preview aktualisieren, alle Replicas neu starten. Health: `"chat": {"registered": true, "api": 2}`.
+1. Self-Service auf 2.1.0 aktualisieren, alle Replicas neu starten. Health: `"chat": {"registered": true, "api": 2}`.
 2. Valve `chat_links` an (oder `sidebar_enabled`), sonst öffnen Klicks in Karten das Portal nicht.
 3. `workspace_tools/plugin_discovery.py` unter Arbeitsbereich → Tools einspielen, ID `wss_plugin_discovery`, Lesezugriff für alle.
 4. Filter `functions/connector_hint_filter.py` (1.2.0) aktualisieren, global. Valve `discovery_tool_id = wss_plugin_discovery` schaltet das Tool in jedem Chat zu (siehe Hindernisse), sonst das Tool den Modellen zuordnen.
