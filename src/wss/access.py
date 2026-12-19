@@ -54,14 +54,22 @@ async def _member_ids(user) -> set[str]:
 
 async def _decide_ctx(user, v: dict) -> dict:
     """Was eine Person entscheiden darf, einmal je Aufruf berechnet."""
+    member = await _member_ids(user)
     return {"admin": user.role == "admin", "central": await _is_approver(user, v),
-            "member": await _member_ids(user), "resp": await _responsibilities()}
+            "member": member, "resp": await _responsibilities(),
+            "providers": set(_csv(v.get("catalog_provider_group_ids", ""))) & member}
 
 
 def _can_decide_ctx(ctx: dict, rec: dict, v: dict) -> bool:
     kind = rec["kind"]
     if kind in ADMIN_KINDS:
         return ctx["admin"]
+    if kind == "access":
+        # Katalog (ab 2.0): die Anbietergruppe des Eintrags, nur solange sie in catalog_provider_group_ids
+        # steht (S05); ohne gültige Zuordnung die zentrale Freigabe. Die Aufrufer setzen vorher die aktuelle
+        # Gruppe des Eintrags ein (catalog._with_current_provider, S02).
+        pg = (rec.get("payload") or {}).get("provider_group_id")
+        return ctx["admin"] or (pg in ctx["providers"] if pg else ctx["central"])
     resp = ctx["resp"]
     if kind == "connector":
         owners = resp.get(("connector", rec.get("target_id")))
@@ -91,6 +99,11 @@ async def _reviewers_for(rec: dict, v: dict) -> set[str]:
     kind, resp = rec["kind"], await _responsibilities()
     if kind in ADMIN_KINDS:
         return await _admin_user_ids()
+    if kind == "access":
+        pg = (rec.get("payload") or {}).get("provider_group_id")
+        if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))):
+            return await _group_member_ids(pg) or await _admin_user_ids()
+        return await _approver_user_ids(v) or await _admin_user_ids()
     if kind == "connector":
         owners = resp.get(("connector", rec.get("target_id")))
         if owners:

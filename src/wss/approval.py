@@ -12,7 +12,7 @@ from open_webui.models.users import Users
 from .core import ADMIN_KINDS, CONFIRM_KINDS, OPEN_STATES, VERIFIED_ROLES, log, _now
 from .db import _get, _transition
 from .settings import _kind_enabled
-from .access import _audience_names, _clean_audience, _decide_ctx, _grant_tuples, _share_types, _user_audiences
+from .access import _audience_names, _clean_audience, _decide_ctx, _grant_tuples, _member_ids, _share_types, _user_audiences
 from .security import _audit, _sha256_of
 from .analysis.skill import _analyze_skill
 from .analysis.run import _run_analysis
@@ -22,6 +22,8 @@ from .kinds.share import _do_share, _release_of, _snapshot_sha
 from .kinds.tool import _do_tool
 from .kinds.skill import _do_skill
 from .kinds.connector import _connector_status, _do_connector
+from .kinds.access import _do_access
+from .catalog import _cat_get, _check_entry, _object, _outside_visibility, _provider_of, _visible
 
 
 async def _fail(req_id: str, claimed: dict, approver, detail: str, status_code: int = 500):
@@ -51,7 +53,7 @@ async def _cross_departments(rec: dict, final: list, resp: dict, names: dict) ->
 
 
 HANDLERS = {"knowledge": _do_knowledge, "share": _do_share, "tool": _do_tool, "skill": _do_skill,
-            "connector": _do_connector}
+            "connector": _do_connector, "access": _do_access}
 
 
 async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> list:
@@ -123,8 +125,12 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
         _, reason = await _connector_status(rec["target_id"])
         if reason:
             raise HTTPException(status_code=409, detail=reason)
+        if payload.get("catalog_id"):  # aus dem Katalog beantragt (S04): Katalogbedingungen gelten weiter
+            await _precheck_catalog(rec, requester, final, payload, v, item_type="connector", object_id=rec["target_id"])
         if not payload.get("personal") and not [a for a in final if a["type"] == "group"]:
             raise HTTPException(status_code=400, detail="Mindestens eine Gruppe nötig.")
+    if kind == "access":
+        await _precheck_access(approver, rec, requester, final, payload, v)
     if kind in ADMIN_KINDS:
         if payload.get("sha256") and payload["sha256"] != _sha256_of(kind, payload):
             raise HTTPException(status_code=409, detail="Inhalt wurde nach dem Einreichen verändert. Bitte ablehnen.")
@@ -133,6 +139,45 @@ async def _precheck(approver, rec: dict, audience: Optional[list], v: dict) -> l
             if not check["ok"]:
                 raise HTTPException(status_code=409, detail=f"Skill entspricht nicht mehr den Regeln: {check['error']}")
     return final
+
+
+async def _precheck_catalog(rec: dict, requester, final: list, payload: dict, v: dict, *, item_type: str,
+                            object_id: str) -> dict:
+    """Katalog (ab 2.0), für access und für Konnektor-Anträge aus dem Katalog: Eintrag veröffentlicht,
+    unverändert zugeordnet, im geprüften Stand (S03), für die Person sichtbar, Zielgruppen innerhalb der
+    Sichtbarkeit (S01). Liefert den Eintrag."""
+    entry = await _cat_get(payload.get("catalog_id"))
+    if entry is None or entry["status"] != "published":
+        raise HTTPException(status_code=409, detail="Der Katalogeintrag ist nicht mehr veröffentlicht. Bitte ablehnen.")
+    if entry["item_type"] != item_type or entry["object_id"] != object_id:
+        raise HTTPException(status_code=409, detail="Der Katalogeintrag verweist inzwischen auf ein anderes Objekt. Bitte ablehnen.")
+    obj = await _object(entry["item_type"], entry["object_id"])
+    if obj is None:
+        raise HTTPException(status_code=409, detail="Das Objekt zum Katalogeintrag existiert nicht mehr. Bitte ablehnen.")
+    reason = await _check_entry(entry, v, obj)
+    if reason:
+        raise HTTPException(status_code=409, detail=f"Der Katalogeintrag muss neu geprüft werden: {reason}")
+    if not _visible(entry, await _member_ids(requester)):
+        raise HTTPException(status_code=409, detail="Der Eintrag ist für die antragstellende Person nicht mehr sichtbar. Bitte ablehnen.")
+    outside = _outside_visibility(entry, final)
+    if outside:
+        names = await _audience_names()
+        raise HTTPException(status_code=409, detail="Diese Zielgruppen dürfen den Eintrag nicht sehen: "
+                            + ", ".join(names.get((a["type"], a["id"]), a["id"]) for a in outside) + ". Abwählen oder ablehnen.")
+    return entry
+
+
+async def _precheck_access(approver, rec: dict, requester, final: list, payload: dict, v: dict) -> None:
+    """Katalog (ab 2.0): Katalogbedingungen, dazu die Zuständigkeit der aktuellen Anbietergruppe (S02, S05)."""
+    entry = await _precheck_catalog(rec, requester, final, payload, v, item_type=rec.get("target_type"),
+                                    object_id=payload.get("object_id"))
+    pg = _provider_of(entry, v)
+    if approver.role != "admin":
+        ctx = await _decide_ctx(approver, v)
+        if not (pg in ctx["providers"] if pg else ctx["central"]):
+            raise HTTPException(status_code=403, detail="Über diesen Eintrag entscheidet seine Anbietergruppe.")
+    if not payload.get("personal") and not final:
+        raise HTTPException(status_code=400, detail="Mindestens eine Gruppe oder ein Team nötig.")
 
 
 async def _approve(request: Request, approver, rec: dict, comment: str, audience: Optional[list], v: dict,

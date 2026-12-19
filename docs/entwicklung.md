@@ -16,6 +16,7 @@ src/wss/__init__.py      Kopf der Function: Frontmatter (title, version, …) un
 src/wss/**/*.py          Python-Module, siehe unten
 ui/index.html            Rahmen der Portalseite
 ui/style.css, ui/app.js  Styles und Skript, werden inline eingesetzt (CSP-Nonce, air-gapped)
+ui/loader.js             Eintrag in der Seitenleiste (ab 2.0), wird zur Konstante _LOADER_JS
 tools/build.py           Build, Prüfregeln, Zuordnung von Bundle-Zeilen
 tools/compare_ast.py     Vergleich zweier Fassungen auf Syntaxbaum-Ebene (für Reviews)
 functions/…service.py    gebaut, eingecheckt, wird eingespielt
@@ -38,7 +39,7 @@ tools/check.sh                              # Build-Regeln, Build-Tests, SQL-Sch
 
 `.github/workflows/ci.yml` führt bei jedem Push und Pull Request dieselben Schritte aus: Build und Build-Regeln, dann je Profil SQL-Schema und Smoke-Test. Für eine interne CI (GitLab, Jenkins) genügt ein Job, der `tools/check.sh` aufruft. Die Integrationstests unter `tests/integration/` brauchen echte Instanzen und laufen bei Releases und Open-WebUI-Upgrades, nicht bei jedem Commit.
 
-`python tools/build.py --check` ist rot, wenn das Bundle nicht zu den Quellen passt oder eine Regel verletzt ist. Ist `node` installiert, prüft er zusätzlich die Syntax von `ui/app.js`. Das Build-Skript braucht nur Python 3.11 oder neuer, keine Pakete.
+`python tools/build.py --check` ist rot, wenn das Bundle nicht zu den Quellen passt oder eine Regel verletzt ist. Ist `node` installiert, prüft er zusätzlich die Syntax von `ui/app.js` und `ui/loader.js`. Das Build-Skript braucht nur Python 3.11 oder neuer, keine Pakete.
 
 Das Bundle wird eingecheckt. Admins brauchen dadurch keinen Build-Schritt, und `code_sha256` im Health-Endpunkt lässt sich direkt mit `sha256sum functions/workspace_self_service.py` vergleichen.
 
@@ -51,20 +52,24 @@ Reihenfolge wie im Bundle (`MODULES` in `tools/build.py`):
 | `core.py` | Konstanten, Labels, Zustand je Replica (`_STATE`, `_RATE`), optionaler Import von `Teams` |
 | `db.py` | Tabellen, Migration, atomare Zustandswechsel (`_insert_checked`, `_transition`) |
 | `settings.py` | Valves lesen, Routen-Präfix prüfen, Antragsarten an oder aus |
+| `sidebar.py` | Block in `static/loader.js` schreiben und entfernen (Seitenleiste „Plugins“, ab 2.0) |
 | `access.py` | Rollen, Zuständigkeiten, Zielgruppen, Hilfen für `access_grants` |
 | `security.py` | Bearer-Pflicht, Audit-Log, Inhalts-Hashes, Rate-Limit |
 | `items.py` | eigene Modelle und Skills der Antragsteller:innen |
 | `connectors.py` | Konnektoren aus `tool_server.connections`, Katalog ohne Geheimnisse |
+| `catalog.py` | Katalog „Plugins“ (ab 2.0): Einträge, Sichtbarkeit, Pflegerechte, aufnehmbare Objekte, Stand je Person |
 | `analysis/tool.py`, `analysis/skill.py`, `analysis/run.py` | statische Prüfung von Tools und Skills, Ausführung im Thread-Pool mit Zeitlimit |
 | `notify.py` | Open-WebUI-Inbox |
 | `submit.py` | Anträge anlegen: Limits, Konflikte, Benachrichtigung |
+| `rich_ui.py` | Karten im Chat (ab 2.1.0): eine Gestaltung, escaped, feste Ziele |
+| `chat.py` | Self-Service im Chat: Erkennung, Discovery, Konnektoren, Anträge, Schnittstelle `app.state.wss_chat` für Filter, Tool und Action |
 | `fingerprint.py` | Fingerabdruck für die Drift-Erkennung |
-| `kinds/knowledge.py`, `share.py`, `tool.py`, `skill.py`, `connector.py` | Fachlogik je Antragsart, aufgerufen über `HANDLERS` |
+| `kinds/knowledge.py`, `share.py`, `tool.py`, `skill.py`, `connector.py`, `access.py` | Fachlogik je Antragsart, aufgerufen über `HANDLERS` (`access`: Lesezugriff auf einen Katalogeintrag, ab 2.0) |
 | `approval.py` | Freigeben und Ablehnen, Prüfung zum Freigabezeitpunkt |
 | `recert.py` | Rezertifizierung von Konnektor-Zugriffen |
 | `ops/recovery.py`, `drift.py`, `policy.py`, `retention.py`, `maintenance.py`, `health.py` | Betrieb |
 | `web/schemas.py`, `web/common.py` | Request-Bodies, gemeinsame Hilfen der Routen |
-| `web/page.py`, `api_portal.py`, `api_requests.py`, `api_admin.py`, `api_recert.py`, `guard.py` | Routengruppen (`_routes_*`) |
+| `web/page.py`, `api_portal.py`, `api_requests.py`, `api_admin.py`, `api_recert.py`, `api_catalog.py`, `guard.py` | Routengruppen (`_routes_*`) |
 | `web/mount.py` | Routen einhängen (Prune-Muster), Selbsttest des Guards |
 | `event.py` | Event-Function, Valves, Reaktion auf Events |
 

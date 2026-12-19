@@ -6,8 +6,8 @@
 
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
-| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 64 von 64 Prüfungen bestanden (Function 1.0.0, 13.12.2026); 58 von 58 mit 0.8.0 und 0.9.0 |
-| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 64 von 64 Prüfungen bestanden (Function 1.0.0, 13.12.2026); 58 von 58 mit 0.8.0 und 0.9.0 |
+| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
+| 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 
 In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
 
@@ -18,6 +18,8 @@ In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehler
 - **Guard:** nativer Dialog auf B wird zum Antrag, Freigabe auf A, Owner und Lesezugriff der Wissensdatenbank, Approver legen nativ an.
 - **Gleichzeitigkeit:** 8 parallele Anträge über A und B gegen das Limit (Advisory Lock), gleiche Tool-ID von zwei Personen gleichzeitig (Unique-Index).
 - **Echte Core-Handler:** Skill über `create_new_skill` mit Bestätigungspflicht. Tool ab 1.0: Annahme legt nichts an (bis 0.9 `create_new_tools`).
+- **Ab 2.0 (Spike):** Block in `/static/loader.js` auf beiden Replicas, Health je Replica, `/api/me` mit `plugins`, Header für das Overlay. Mit `--browser /pfad/zu/chrome` (Playwright) zusätzlich im echten Browser: Eintrag „Plugins“ in der Seitenleiste, Klick öffnet das Overlay mit dem Portal, Esc schließt es, auf A und B. Lokal bekommt jede Replica ein eigenes `STATIC_DIR` wie in Containern.
+- **Katalog (ab 2.0):** Anbietergruppe mit eigener Person, Admin legt Modell, Prompt-Vorlage und Wissensdatenbank über die echte API an. Kandidaten nur geprüfter Modelle, Einträge für alle vier Inhaltstypen über A und B, Sichtbarkeit je Gruppe, Stand „hinzugefügt“ bei vorhandenem Konnektor-Zugriff, Details ohne Systemprompt. Antrag auf B, Freigabe durch die Anbieterin auf A (zentrale Approver `403`), danach echte Grants: Modell lesbar, Prompt-Vorlage für die Gruppe lesbar und für andere nicht, Wissensdatenbank lesbar, Konnektor über die Art `connector` mit Grant in der Verbindung. Eintrag zwischenzeitlich Entwurf: Freigabe `409`. Regressionen aus dem Code-Review: Gruppe außerhalb der Sichtbarkeit `400` (S01), Antrag wandert mit dem Wechsel der Anbietergruppe über beide Replicas (S02), über die API geänderte Prompt-Vorlage markiert den Eintrag, Speichern nur mit erneuter Prüfung (S03), Konnektor-Antrag aus dem Katalog nach Löschen des Eintrags `409` (S04), `/api/sidebar` auf beiden Replicas. Läuft gegen eine Datenbank mit Katalog aus 2.0.0-phase1, ergänzt die Function die neuen Spalten. Mit `--browser`: Kacheln, Details mit Beschreibung, Hinzufügen über die Oberfläche, Reiter „Katalog pflegen“ mit Formular.
 - **Ab 1.0:** vier Konnektor-Freigaben gleichzeitig auf beiden Replicas ohne verlorenen Grant, zwei Entzüge gleichzeitig, abgebrochener Entzug wird von der Wartung fortgesetzt, vorab angelegte Modellkopie wird abgewiesen (S29), Prüfliste aus PostgreSQL ohne Code.
 - **Modelle:** eigenes Modell anlegen, teilen, Kopie mit Versionen 1 und 2, Diff mit echten `ModelMeta`/`ModelParams`, Historien-Eintrag in Open WebUI, Änderung am Original wirkt nicht.
 - **Konnektoren:** echte Verbindung, Katalog ohne Schlüssel, Antrag, Freigabe, Prüfung mit `has_connection_access`.
@@ -56,3 +58,14 @@ tests/integration/podman_env.sh down
 2. Integrationstest laufen lassen. Ein Fehlschlag zeigt, welche interne Schnittstelle sich geändert hat.
 3. `podman_env.sh logs a` und `logs b` auf Tracebacks prüfen.
 4. Erst dann die [Upgrade-Checkliste](kompatibilitaet.md#upgrade-checkliste) abschließen.
+
+## Konnektor-Hinweis im Chat (2.0.0-phase1.2)
+
+Von Hand gegen Open WebUI 0.14.0 geprüft (eine Instanz, SQLite, Modell über einen nachgebauten OpenAI-Endpunkt, Browser per Playwright), 16.12.2026:
+
+- Filter global: Frage nach einem Konnektor ohne Zugriff → Hinweis in der Systemnachricht hinter dem Systemprompt des Modells, Toast im Browser. Frage ohne Bezug und Frage nach einem Konnektor mit Zugriff über eine Gruppe → unverändert. Modell mit hinterlegtem Konnektor → Hinweis mit Grund „Modell“.
+- Action global: Button unter der Antwort öffnet das Formular (`request:elicitation`) mit dem erkannten Konnektor, „Für mich“ und der eigenen Gruppe; Absenden legt einen Antrag `kind=connector`, `source=chat` an, Toast „Antrag eingereicht“, keine Fehler in der Browser-Konsole.
+- Health meldet `chat.registered = true`.
+- Karte (Filter 1.1.0): hängt nur an der Antwort mit Treffer, nicht an anderen; bleibt nach dem Neuladen. Mit `chat_links` öffnet „Zugriff beantragen“ das Overlay `?embed=1#connectors/mcp:monitoring` mit gefiltertem Konnektor und aufgeklapptem Antrag, kein neuer Tab. Ohne `chat_links` erscheint in der Karte der Strg-Klick-Hinweis. Gegengeprüft: Ein normaler Link aus dem abgeschotteten iframe öffnet einen Tab mit Herkunft `null`, in dem `localStorage` gesperrt ist (Grund für das Skript).
+
+Gegen 0.13.0 ist das nur über den Quellcode geprüft (`ElicitationDialog.svelte` mit `requestedSchema`, `input` mit Auswahl, `__request__` in Filtern und Actions); in `run_integration.py` ist der Chat-Hinweis noch nicht aufgenommen.

@@ -21,7 +21,7 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "1.0.0"
+VERSION = "2.1.0"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
@@ -31,16 +31,25 @@ PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "g
 RECOVERY_AFTER = 600  # Sekunden in "approving", danach gilt eine Freigabe als unterbrochen
 MAINT_INTERVAL = 600  # Abgleich hängender Freigaben
 MAINT_HOURLY = 3600  # Drift-Erkennung und Compliance-Check
+SIDEBAR_INTERVAL = 60  # Sekunden: Block in static/loader.js je Replica prüfen
 MAINT_START_DELAY = 30
 MAINTENANCE_ENABLED = True  # Tests schalten den Hintergrund-Task ab
 ANALYZE_TIMEOUT = 10
 PREFIX_RE = re.compile(r"^/[a-z0-9][a-z0-9-]{0,39}$")
 VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
-KINDS = ("knowledge", "share", "tool", "skill", "connector")
+KINDS = ("knowledge", "share", "tool", "skill", "connector", "access")
 ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
 CONFIRM_KINDS = ("skill",)  # Freigabe macht den Inhalt sofort wirksam -> ausdrückliche Bestätigung (S02)
 KIND_LABEL = {"knowledge": "Wissensdatenbank", "share": "Freigabe", "tool": "Tool", "skill": "Skill",
-              "connector": "Konnektor-Zugriff"}
+              "connector": "Konnektor-Zugriff", "access": "Zugriff aus dem Katalog"}
+# Katalog (ab 2.0): Inhaltstypen, ihre Bezeichnung und was Hinzufügen bewirkt
+ITEM_TYPES = ("model", "skill", "prompt", "knowledge", "tool", "connector")
+ITEM_LABEL = {"model": "Modell", "skill": "Skill", "prompt": "Prompt-Vorlage", "knowledge": "Wissensdatenbank",
+              "tool": "Tool", "connector": "Konnektor"}
+ITEM_EFFECT = {"model": "erscheint in der Modellauswahl", "skill": "wird im Chat angeboten",
+               "prompt": "steht im Chat als /-Befehl bereit", "knowledge": "ist im Chat mit # nutzbar",
+               "tool": "ist im Chat über + nutzbar", "connector": "ist im Chat als Tool-Server nutzbar"}
+CATALOG_STATES = ("draft", "published", "deprecated")
 AUTH_LABEL = {
     "none": "keine",
     "bearer": "API-Key (gemeinsam)",
@@ -56,7 +65,7 @@ TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 _STATE: dict = {"function_id": None, "mounted": False, "prefix": None, "cache": {}, "table_ready": False,
                 "valves_error": None, "prefix_error": None, "core_handler": None, "code_sha256": None,
                 "names": {}, "policy": None, "unique_indexes": None, "schema_error": None, "resp": {},
-                "maintenance": None}
+                "maintenance": None, "sidebar": None, "chat": None, "chat_index": None}
 _RATE: dict = {}  # Rate-Limit ohne Redis: {(bucket, user, minute): count} je Replica
 _FALLBACK_ID = re.sub(r"^function_(.+?)(_[0-9a-f]{32})?$", r"\1", __name__)
 

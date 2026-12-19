@@ -21,6 +21,8 @@ from ..fingerprint import _item_hash
 from ..kinds.share import _release_meta, _release_of
 from ..kinds.skill import _skill_matches
 from ..kinds.connector import _connector_status, _connector_wanted
+from ..kinds.access import _access_wanted
+from ..catalog import _object
 
 
 async def _find_knowledge(rec: dict) -> Optional[str]:
@@ -71,6 +73,15 @@ async def _probe(rec: dict) -> Optional[dict]:
 
         s_ = await Skills.get_skill_by_id(rec["target_id"])
         return {} if s_ is not None and _skill_matches(s_, p.get("files") or []) else None
+    if kind == "access":
+        obj = await _object(rec["target_type"], p.get("object_id"))
+        if obj is None:
+            return None
+        have = {(t, i) for t, i, _ in _grant_tuples(getattr(obj, "access_grants", None))}
+        wanted = _access_wanted(rec, rec.get("audience") or [])
+        if wanted and all((g["principal_type"], g["principal_id"]) in have for g in wanted):
+            return {"payload": {**p, "granted": wanted}}
+        return None
     if kind == "connector":
         conn, _ = await _connector_status(rec["target_id"])
         if conn is None:

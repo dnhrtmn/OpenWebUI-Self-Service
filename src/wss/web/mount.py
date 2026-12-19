@@ -12,6 +12,7 @@ from .api_portal import _routes_portal
 from .api_requests import _routes_requests
 from .api_admin import _routes_admin
 from .api_recert import _routes_recert
+from .api_catalog import _routes_catalog
 from .guard import _routes_guard
 
 
@@ -26,6 +27,7 @@ def _mount(app, prefix: str) -> None:
     _routes_requests(router, prefix)
     _routes_admin(router, prefix)
     _routes_recert(router, prefix)
+    _routes_catalog(router, prefix)
     _routes_guard(router, prefix)
 
     before = len(app.router.routes)

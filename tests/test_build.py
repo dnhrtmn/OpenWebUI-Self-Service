@@ -110,6 +110,10 @@ expect_error("Zweites <script> in der Seite fällt auf (CSP-Nonce)",
              lambda t: edit(t / "ui/index.html", "</title>", "</title><script>x()</script>"),
              r"genau ein <style> und ein <script>")
 
+expect_error("ui/loader.js ohne Platzhalter für die Konfiguration fällt auf",
+             lambda t: edit(t / "ui/loader.js", "const CFG = __WSS_CONFIG__;", "const CFG = {};"),
+             r"__WSS_CONFIG__ muss genau einmal vorkommen")
+
 # Regel 7: Zeichenfolgen, die Open WebUI beim Laden ersetzt
 expect_error("'from config' im Code fällt auf",
              lambda t: edit(t / "src/wss/notify.py", '"""Benachrichtigungen', '# Werte from config\n"""Benachrichtigungen'),

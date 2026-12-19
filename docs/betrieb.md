@@ -68,6 +68,53 @@ Stabilisierung nach der Aufwand-Nutzen-Bewertung des Security-Reviews. Keine neu
 - **Modellkopien:** Erreicht eine Kopie mehrere Fachbereiche, geben neue Versionen nur noch die zentralen Approver frei. Eine vorhandene Kopie `<ID>-freigabe` muss `publisher_user_id` oder einer Person gehören, die eine Freigabe dieser Kopie entschieden hat, sonst `409`.
 - Rolling Restart wie immer. Wer eine interne CI nutzt: `tools/check.sh` dort aufrufen.
 
+### Update auf 2.0.0-phase1 (Vorabversion)
+
+Katalog „Plugins“, Phase 1 des Plans für Version 2. Ohne weitere Einstellung ändert sich für Nutzer:innen nichts Sichtbares: Der Reiter „Plugins“ erscheint erst, wenn ein Eintrag veröffentlicht ist oder die Seitenleiste eingeschaltet wird.
+
+- **Neue Tabelle** `selfservice_catalog` und neuer Unique-Index `uq_wss_open_access` auf `kb_selfservice_request`. Mit `auto_migrate` an legt die Function beides beim Start an. Mit `auto_migrate` aus zuerst `sql/postgresql/schema.sql` einspielen (idempotent), sonst meldet Health `schema_missing`.
+- **Neue Valves:** `enable_access` (Standard an) und `catalog_provider_group_ids` (leer). Für den Pilot die ID der Gruppe des AI-Teams eintragen.
+- **Header der Portalseite:** `font-src 'self'` für die Schrift von Open WebUI (ab 2.0.0-spike schon `frame-ancestors 'self'`).
+- Offene Zugriffsanträge zählen wie alle Anträge gegen `max_open_requests_per_user`. Wer viele Einträge auf einmal hinzufügen lassen will, stößt bei Standard 3 schnell an die Grenze; für den Pilot ggf. erhöhen.
+- Rolling Restart wie immer.
+
+### Update auf 2.0.0-phase1.1 (Vorabversion)
+
+Korrekturen aus dem Code-Review der Phase 1. Zwei neue Spalten im Katalog (`baseline`, `review_reason`): Mit `auto_migrate` an ergänzt die Function sie beim Start, sonst `sql/postgresql/schema.sql` erneut einspielen. Einträge aus 2.0.0-phase1 übernehmen ihren geprüften Stand beim nächsten Speichern oder in der stündlichen Wartung, sofern das Objekt noch vertrauenswürdig ist. Offene Gruppenanträge auf Einträge mit eingeschränkter Sichtbarkeit, deren Gruppe außerhalb liegt, lassen sich danach nur noch einschränken oder ablehnen.
+
+### Update auf 2.0.0-phase1.2 (Vorabversion)
+
+Konnektor-Hinweis im Chat ([chat-hinweis.md](chat-hinweis.md)). Keine neuen Tabellen oder Spalten, ein neues Valve der Event-Function (`chat_links`, Standard aus).
+
+- Event-Function aktualisieren, **alle Replicas neu starten**. Health meldet danach `"chat": {"registered": true, "api": 1}`.
+- Valve `chat_links` einschalten: schreibt das Skript in `static/loader.js` (wie die Seitenleiste, ohne deren Eintrag), damit „Zugriff beantragen“ in der Karte das Portal öffnet.
+- Neue Function einspielen: `functions/connector_hint_filter.py` (Filter, global). Optional `functions/connector_request_action.py` (Action) für ausgewählte Modelle. Ohne Filter ändert sich im Chat nichts.
+- Im Reiter „Konnektoren“ für wichtige Konnektoren Suchbegriffe pflegen, allgemeine Namen auf „im Chat erkennen: aus“.
+- Rückbau: Filter (und Action) deaktivieren, `chat_links` aus. Vorhandene Karten in alten Chats bleiben sichtbar, ihr Link zeigt dann den Strg-Klick-Hinweis.
+
+### Update auf 2.1.0-preview (Vorabversion)
+
+Plugin Discovery im Chat ([discovery.md](discovery.md)). Keine neuen Tabellen, Spalten oder Valves der Event-Function.
+
+- Event-Function aktualisieren, alle Replicas neu starten. Health: `"chat": {"api": 2}`.
+- Tool `workspace_tools/plugin_discovery.py` als `wss_plugin_discovery` einspielen, Lesezugriff für alle.
+- Filter auf 1.2.0 aktualisieren (er braucht API 2; mit älterer Event-Function bleibt er still). Valve `discovery_tool_id = wss_plugin_discovery`.
+- Modelle mit nativem Function Calling; `chat_links` an.
+- Rückbau: Tool deaktivieren und `discovery_tool_id` leeren.
+
+### Update auf 2.1.0
+
+Version 2 wird Standard. Wer schon 2.1.0-preview betreibt, aktualisiert nur die Event-Function und startet alle Replicas neu.
+
+Von 1.0.0 aus:
+
+1. **Datenbank:** Mit `auto_migrate` an legt die Function Tabelle `selfservice_catalog` und Index `uq_wss_open_access` beim Start an. Mit `auto_migrate` aus vorher `sql/postgresql/schema.sql` aus 2.1.0 einspielen, sonst meldet Health `schema_missing`.
+2. **Event-Function** aktualisieren und **alle Replicas neu starten** (rollend reicht): Die Schnittstelle für den Chat legt jede Replica beim Start an. Health meldet danach `"version": "2.1.0"` und `"chat": {"registered": true, "api": 2}`.
+3. **Neue Valves**, alle optional: `catalog_provider_group_ids` (Anbietergruppe, z. B. das AI-Team), `enable_access` (Standard an), `sidebar_enabled` und `sidebar_label` (Standard aus), `chat_links` (Standard aus, einschalten, sobald Karten im Chat genutzt werden). Details: [Katalog](#katalog-plugins-ab-20), [Seitenleiste](#seitenleiste-plugins-ab-20).
+4. **Chat** (optional): Filter `functions/connector_hint_filter.py` und Tool `workspace_tools/plugin_discovery.py` einspielen, siehe [chat-hinweis.md](chat-hinweis.md) und [discovery.md](discovery.md#einrichtung).
+5. Offene Zugriffsanträge zählen gegen `max_open_requests_per_user` (Standard 3). Für den Pilot ggf. erhöhen.
+6. Die Header der Portalseite ändern sich von selbst (`frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`, `font-src 'self'`). Setzt ein Proxy davor eigene Header, siehe [Seitenleiste](#seitenleiste-plugins-ab-20) unter „Einbetten verboten“.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:
@@ -80,11 +127,36 @@ Bei jedem Update der Function das Skript aus der neuen Version erneut einspielen
 
 ## Wartung
 
-Jede Replica führt die Wartung selbst aus (alle 10 Minuten Abgleich, stündlich der Rest). Sofort ausführen: Reiter „Betrieb“ → „Wartung jetzt ausführen“ oder `POST /self-service/api/admin/maintenance`. Die Antwort zählt, was passiert ist:
+Jede Replica führt die Wartung selbst aus (jede Minute die Seitenleiste, alle 10 Minuten Abgleich, stündlich der Rest). Sofort ausführen: Reiter „Betrieb“ → „Wartung jetzt ausführen“ oder `POST /self-service/api/admin/maintenance`. Die Antwort zählt, was passiert ist:
 
 ```json
 {"reconciled": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0, "purged": 12}
 ```
+
+## Katalog „Plugins“ (ab 2.0)
+
+Der Katalog zeigt geprüfte Objekte, die es in Open WebUI schon gibt: Modelle, Skills, Prompt-Vorlagen, Wissensdatenbanken, Tools und Konnektoren. Hinzufügen ist in Phase 1 immer ein Antrag; nach der Freigabe hat die Person (oder die gewählte Gruppe) Lesezugriff auf das Objekt. Kopiert oder installiert wird nichts.
+
+- **Wer pflegt:** Admins alle Einträge, Mitglieder der Anbietergruppen (`catalog_provider_group_ids`) die Einträge ihrer Gruppe. Reiter „Katalog pflegen“: Art und Objekt wählen, Titel, Kurzbeschreibung, Beschreibung, Kategorie, Schlagworte, Anbietergruppe, Sichtbarkeit (alle oder bestimmte Gruppen), Version, Status.
+- **Was aufgenommen werden kann:** Modelle, Skills und Tools im Besitz von Admins oder des Veröffentlichungskontos (`publisher_user_id`); eigene Modelle laufen vorher über „Modell freigeben“, Skills über „Skill einreichen“. Prompt-Vorlagen von Admins oder eigene. Wissensdatenbanken nehmen ihre Owner oder Admins auf. Konnektoren Admins oder die Datenverantwortlichen (Zuständigkeit je Konnektor), nur wenn Anträge für den Konnektor erlaubt und er nicht verborgen ist.
+- **Wer entscheidet:** die aktuelle Anbietergruppe des Eintrags, dazu Admins. Gilt auch für Anträge, die vor einem Wechsel der Gruppe gestellt wurden; die neue Gruppe bekommt dann eine Nachricht. Einträge ohne Anbietergruppe (nur Admins können das so anlegen) oder mit einer Gruppe, die nicht mehr in `catalog_provider_group_ids` steht, entscheiden die zentralen Approver. Konnektoren entscheiden weiter die Zuständigen wie im Reiter „Konnektoren“.
+- **Sichtbarkeit ist eine Grenze:** Nutzer:innen sehen veröffentlichte Einträge für alle oder für eine ihrer Gruppen. Für Gruppen beantragen lässt sich ein Eintrag nur für Gruppen aus seiner Sichtbarkeit, für Teams nur, wenn er für alle sichtbar ist. Entwürfe und abgekündigte Einträge sehen nur Anbieter und Admins. Wird ein Eintrag nach dem Antrag abgekündigt, zurückgezogen, eingeschränkt oder für die Person unsichtbar, lässt sich der Antrag nur noch ablehnen (bzw. die betroffene Zielgruppe abwählen).
+- **Geprüfter Stand („neu prüfen“):** Beim Anlegen speichert der Eintrag Owner und Fingerabdruck des Objekts. Ändert sich ein Modell, Skill, Tool oder eine Prompt-Vorlage danach, wechselt ein Modell, Skill oder Tool zu einem anderen Owner als Admins oder dem Veröffentlichungskonto, wechselt der Owner einer Prompt-Vorlage oder Wissensdatenbank, wird ein Konnektor deaktiviert oder für Anträge gesperrt, dann markiert die Function den Eintrag (beim Ansehen, Hinzufügen, Freigeben oder stündlich), blendet ihn aus und benachrichtigt die Anbietergruppe. Wieder sichtbar wird er, wenn jemand, der das Objekt aufnehmen darf, es prüft und mit dem Haken „Objekt erneut geprüft“ speichert. Erteilte Zugriffe bleiben in dieser Zeit bestehen.
+- **Löschen** entfernt nur den Eintrag. Erteilte Zugriffe bleiben, sie stehen weiter in den Rechten des Objekts.
+- **Ausschalten:** `enable_access` aus blendet Reiter und API aus (`403`), bestehende Zugriffe bleiben.
+- **Prüfen, wer Zugriff hat:** wie bisher in den Zugriffsrechten des Objekts in Open WebUI; jeder Zugriff aus dem Katalog ist zusätzlich ein Antrag mit Status `approved` (Quelle `catalog`) im Audit-Log.
+
+## Seitenleiste „Plugins“ (ab 2.0)
+
+Mit dem Valve `sidebar_enabled` erscheint in der Seitenleiste von Open WebUI ein Eintrag (Beschriftung: `sidebar_label`, Standard „Plugins“). Er öffnet das Portal als Overlay über dem Chat, mit Esc, Klick daneben oder × geht es wieder zu. Standard ist aus; für den Pilot einschalten. Der Eintrag öffnet den Reiter „Plugins“ (Katalog).
+
+- **Nachfragen:** Das Skript fragt `/self-service/api/sidebar` je Anmeldung und danach alle fünf Minuten. Nach einem vorübergehenden Fehler (Netz, Neustart, 5xx) bleibt der bisherige Stand stehen und es fragt nach 10 Sekunden erneut.
+- **So funktioniert es:** Open WebUI lädt auf jeder Seite `/static/loader.js` und kopiert die Datei bei jedem Start neu ins Static-Verzeichnis. Die Function hängt dort einen markierten Block an (`/* openwebui-self-service:begin */` … `:end */`), der Rest der Datei bleibt unverändert. Geschrieben wird atomar über eine Nachbardatei.
+- **Wer den Eintrag sieht:** alle Angemeldeten, für die `/self-service/api/sidebar` antwortet. Portal aus, Function inaktiv oder `sidebar_enabled` aus blenden den Eintrag aus, auch wenn der Block noch in der Datei steht.
+- **Mehrere Replicas:** Jede Replica hat ihr eigenes Static-Verzeichnis. Die Function schreibt beim Start, bei Änderungen an der Function und jede Minute im Wartungs-Task. Ein Valve-Wechsel erreicht die anderen Replicas deshalb nach spätestens einer Minute. Gemessen auf zwei Replicas: Nach dem Deaktivieren war der Eintrag auf der auslösenden Replica sofort weg, auf der anderen nach unter 75 Sekunden.
+- **Einbetten verboten:** Setzt der Betrieb `XFRAME_OPTIONS=DENY` oder eine CSP mit `frame-ancestors 'none'` für Open WebUI, öffnet der Eintrag das Portal als eigene Seite statt als Overlay.
+- **Voraussetzung:** ein beschreibbares Static-Verzeichnis (`STATIC_DIR`, im Image standardmäßig `/app/backend/open_webui/static`). Prüfung: siehe Plan „Version 2: Integrierter Marktplatz“. Ist es schreibgeschützt, läuft das Portal weiter, Health meldet die Warnung `sidebar_not_installed` und der Admin-Status unter `sidebar.error` den Grund.
+- **Abschalten:** Valve aus oder Function deaktivieren entfernt den Block. Nach einem Neustart von Open WebUI ist `loader.js` ohnehin wieder im Auslieferungszustand.
 
 ## Upgrades von Open WebUI
 

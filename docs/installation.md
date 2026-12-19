@@ -219,3 +219,12 @@ Danach den Healthcheck einrichten (Quadlet und Load Balancer), siehe [sicherheit
 | 34 | Zielgruppe einem Fachbereich zuordnen, Antrag mit dieser Zielgruppe stellen | Inbox an den Fachbereich; zentrale Approver erhalten `403`, Fachbereich gibt frei |
 | 35 | Konnektor Datenverantwortlichen zuordnen, Zugriff beantragen und freigeben, dann im Reiter „Rezertifizierung“ entziehen | Grant verschwindet aus der Verbindung, Antragsteller:in erhält Inbox |
 | 36 | Integrationstest gegen die Testumgebung ([integrationstests.md](integrationstests.md)) | alle Prüfungen bestanden |
+
+### 6. Version 2 einrichten (optional)
+
+Ab 2.0 kommen der Katalog „Plugins“, ein Eintrag in der Seitenleiste und Hinweise im Chat dazu. Alles ist optional; ohne die Einstellungen unten sehen Nutzer:innen davon nichts.
+
+- **Katalog „Plugins“:** Valve `catalog_provider_group_ids` auf die Gruppe des AI-Teams setzen, Einträge im Reiter „Katalog pflegen“ anlegen ([betrieb.md](betrieb.md#katalog-plugins-ab-20)).
+- **Seitenleiste:** Valve `sidebar_enabled` an. Braucht ein beschreibbares `STATIC_DIR` ([betrieb.md](betrieb.md#seitenleiste-plugins-ab-20)).
+- **Konnektor-Hinweis im Chat:** Filter `functions/connector_hint_filter.py` einspielen, Valve `chat_links` an ([chat-hinweis.md](chat-hinweis.md)).
+- **Plugin Discovery im Chat:** Tool `workspace_tools/plugin_discovery.py` einspielen ([discovery.md](discovery.md#einrichtung)).

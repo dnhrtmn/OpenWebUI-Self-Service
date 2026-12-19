@@ -15,16 +15,18 @@ from ..ops.health import _health
 
 
 def _page_headers(nonce: str) -> dict:
-    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce, keine Einbettung in fremde Frames.
+    # Strikte CSP (S14): nur eigene Skripte/Styles mit Nonce. Einbetten nur von derselben Herkunft
+    # (ab 2.0: Overlay aus der Seitenleiste), fremde Seiten können das Portal nicht einrahmen.
+    # Schriften lädt die Seite von Open WebUI (/assets/fonts), daher font-src 'self'.
     return {
         "Cache-Control": "no-store",
         "Content-Security-Policy": (
             f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
-            "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            "img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
         ),
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
-        "X-Frame-Options": "DENY",
+        "X-Frame-Options": "SAMEORIGIN",
     }
 
 

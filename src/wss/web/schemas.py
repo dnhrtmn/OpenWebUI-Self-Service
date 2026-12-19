@@ -11,7 +11,7 @@ class AudienceRef(BaseModel):
 
 
 class RequestBody(BaseModel):
-    kind: Literal["knowledge", "share", "tool", "skill", "connector"] = "knowledge"
+    kind: Literal["knowledge", "share", "tool", "skill", "connector"] = "knowledge"  # access: /catalog/{id}/install
     name: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=2000)
     justification: str = Field(default="", max_length=2000)
@@ -33,6 +33,9 @@ class ConnectorMetaBody(BaseModel):
     notes: str = Field(default="", max_length=2000)
     requestable: bool = True
     hidden: bool = False
+    # ab 2.0.0-phase1.2: Chat-Hinweis. Suchbegriffe kommagetrennt, chat_hint = im Chat erkennen
+    keywords: str = Field(default="", max_length=500)
+    chat_hint: bool = True
 
 
 class ResponsibilityBody(BaseModel):
@@ -54,3 +57,25 @@ class AnalyzeBody(BaseModel):
 class SkillAnalyzeBody(BaseModel):
     content: Optional[str] = None
     source_skill_id: Optional[str] = None
+
+
+class CatalogEntryBody(BaseModel):
+    """Katalogeintrag anlegen oder ändern (ab 2.0). item_type und object_id ändern sich nach dem Anlegen nicht."""
+    item_type: Literal["model", "skill", "prompt", "knowledge", "tool", "connector"] = "model"
+    object_id: str = Field(default="", max_length=300)
+    title: str = Field(default="", max_length=120)
+    summary: str = Field(default="", max_length=300)
+    description: str = Field(default="", max_length=8000)
+    category: str = Field(default="", max_length=60)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    provider_group_id: str = Field(default="", max_length=300)
+    visibility: list[str] = Field(default_factory=lambda: ["*"], max_length=200)  # ["*"] = alle
+    version: str = Field(default="", max_length=30)
+    status: Literal["draft", "published", "deprecated"] = "draft"
+    reconfirm: bool = False  # Objekt im aktuellen Stand erneut geprüft (S03): setzt den geprüften Stand neu
+
+
+class InstallBody(BaseModel):
+    """Hinzufügen aus dem Katalog: ohne Zielgruppe für sich, sonst für eigene Gruppen und Teams."""
+    justification: str = Field(default="", max_length=2000)
+    audience: list[AudienceRef] = Field(default_factory=list)

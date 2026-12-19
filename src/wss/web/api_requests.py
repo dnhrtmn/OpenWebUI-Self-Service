@@ -8,17 +8,17 @@ from ..core import ADMIN_KINDS, LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
 from ..db import T, _count, _get, _list_light, _transition
 from ..settings import _kind_enabled, _settings
 from ..access import (
-    _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types, _user_audiences,
+    _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types,
 )
 from ..security import _audit, _rate_limit, _require_bearer
 from ..items import _get_item
-from ..connectors import _catalog
 from ..analysis.tool import _analyze_tool
 from ..analysis.skill import _analyze_skill
 from ..analysis.run import _run_analysis
-from ..submit import _create_request
+from ..submit import _create_request, _submit_connector
 from ..kinds.share import _changes, _release_id, _release_meta, _release_of, _snapshot, _snapshot_sha
 from ..approval import _approve, _reject
+from ..catalog import _with_current_provider
 from .schemas import AnalyzeBody, DecisionBody, RequestBody, SkillAnalyzeBody
 from .common import _active_user, _check_skill_id, _check_tool_id, _public, _skill_files_for, _users_map
 
@@ -33,14 +33,16 @@ def _routes_requests(router, prefix: str) -> None:
         if scope == "pending":
             # Erst die Rolle, dann die Datenbank (S34): Wer nichts entscheidet, löst keine Abfrage aus.
             ctx = await _decide_ctx(user, v)
-            if not (ctx["central"] or ctx["admin"] or any(gid in ctx["member"] for gid in ctx["resp"].values())):
+            if not (ctx["central"] or ctx["admin"] or ctx["providers"]
+                    or any(gid in ctx["member"] for gid in ctx["resp"].values())):
                 raise HTTPException(status_code=403)
             # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche) in Python; offene Anträge
             # sind wenige Hundert und werden ohne Code, Dateien und Snapshots geladen.
             where = [T.c.status.in_(OPEN_STATES)]
             if not ctx["admin"]:
                 where.append(or_(T.c.kind.is_(None), T.c.kind.notin_(ADMIN_KINDS)))
-            mine_ok = [r for r in await _list_light(*where, limit=2000) if _can_decide_ctx(ctx, r, v)]
+            rows_open = await _with_current_provider(await _list_light(*where, limit=2000), v)  # Katalog: S02
+            mine_ok = [r for r in rows_open if _can_decide_ctx(ctx, r, v)]
             total = len(mine_ok)
             rows = mine_ok[(page - 1) * per_page: page * per_page]
         else:
@@ -56,6 +58,7 @@ def _routes_requests(router, prefix: str) -> None:
     async def request_detail(req_id: str, user=Depends(_active_user)):
         v, _ = await _settings()
         rec = await _get(req_id)
+        rec = (await _with_current_provider([rec], v))[0] if rec else None
         if rec is None or (rec["user_id"] != user.id and not await _can_decide(user, rec, v)):
             raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
         names = await _audience_names()
@@ -137,26 +140,8 @@ def _routes_requests(router, prefix: str) -> None:
                 **common)
 
         elif body.kind == "connector":
-            entry = next((c for c in await _catalog(user, v) if c["key"] == body.connector_key), None)
-            if entry is None:
-                raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
-            if entry["my_access"] and not body.audience:
-                raise HTTPException(status_code=409, detail="Sie haben bereits Zugriff auf diesen Konnektor.")
-            if not entry["requestable"]:
-                raise HTTPException(status_code=403, detail=entry.get("not_requestable_reason") or "Für diesen Konnektor sind keine Anträge möglich.")
-            if any(a.type != "group" for a in body.audience):
-                raise HTTPException(status_code=400, detail="Konnektoren lassen sich nur für Personen und Gruppen freigeben, nicht für Teams.")
-            personal = not body.audience
-            if not personal:  # vor dem Anlegen prüfen: nur eigene Gruppen
-                own = {a["id"] for a in await _user_audiences(user) if a["type"] == "group"}
-                if not any(a.id in own for a in body.audience):
-                    raise HTTPException(status_code=400, detail="Nur eigene Gruppen können gewählt werden.")
-            rec = await _create_request(
-                user, kind="connector", name=entry["name"], target_type="connector", target_id=entry["key"],
-                payload={"personal": personal, "type": entry["type"]},
-                conflicts=[((T.c.kind == "connector", T.c.target_id == entry["key"], T.c.user_id == user.id,
-                             T.c.status.in_(LIMIT_STATES)), "Für diesen Konnektor läuft bereits ein Antrag von Ihnen.")],
-                **common)
+            rec = await _submit_connector(user, body.connector_key or "", body.audience, description=body.description,
+                                          justification=body.justification, source="portal", v=v)
 
         elif body.kind == "skill":
             from open_webui.models.skills import Skills
@@ -200,6 +185,7 @@ def _routes_requests(router, prefix: str) -> None:
         rec = await _get(req_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Antrag nicht gefunden.")
+        rec = (await _with_current_provider([rec], v))[0]  # Katalog: aktuelle Anbietergruppe entscheidet (S02)
         if not await _can_decide(user, rec, v):
             raise HTTPException(status_code=403, detail="Keine Berechtigung für diese Antragsart.")
         return rec

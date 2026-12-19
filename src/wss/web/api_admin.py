@@ -32,6 +32,7 @@ def _routes_admin(router, prefix: str) -> None:
                 "policy": _STATE["policy"],
                 "approving": await _count(T.c.status == "approving"),
                 "schema_error": _STATE["schema_error"], "maintenance": _STATE["maintenance"],
+                "sidebar": _STATE["sidebar"],
                 "share_mode": v.get("share_mode"), "retention_days": v.get("retention_days"),
                 "share_drift_action": v.get("share_drift_action")}
 

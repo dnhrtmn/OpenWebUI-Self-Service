@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 from sqlalchemy import (
-    JSON, BigInteger, Column, Index, MetaData, Table, Text, and_, func, insert, select, text, update,
+    JSON, BigInteger, Column, Index, MetaData, Table, Text, UniqueConstraint, and_, func, insert, select, text, update,
 )
 from sqlalchemy.exc import IntegrityError
 
@@ -55,6 +55,10 @@ UNIQUE_INDEXES = [
     Index("uq_wss_open_connector", T.c.kind, T.c.target_id, T.c.user_id, unique=True,
           postgresql_where=and_(_OPEN, T.c.kind == "connector"),
           sqlite_where=and_(_OPEN, T.c.kind == "connector")),
+    # ab 2.0: ein offener Zugriffsantrag je Person und Katalogeintrag
+    Index("uq_wss_open_access", T.c.kind, T.c.target_id, T.c.user_id, unique=True,
+          postgresql_where=and_(_OPEN, T.c.kind == "access"),
+          sqlite_where=and_(_OPEN, T.c.kind == "access")),
 ]
 
 # Ab 0.7: kleiner Schlüssel-Wert-Speicher für replica-übergreifende Entscheidungen
@@ -91,6 +95,38 @@ T_CONN = Table(
 )
 
 
+# Ab 2.0: Katalog des Marktplatzes. Ein Eintrag verweist auf ein geprüftes Objekt in Open WebUI,
+# Zugriffe selbst stehen weiter in dessen access_grants (bzw. in tool_server.connections).
+T_CAT = Table(
+    "selfservice_catalog",
+    _META,
+    Column("id", Text, primary_key=True),
+    Column("item_type", Text, nullable=False),  # model|skill|prompt|knowledge|tool|connector
+    Column("object_id", Text, nullable=False),  # ID in Open WebUI, bei Konnektoren der Katalogschlüssel
+    Column("title", Text, nullable=False),
+    Column("summary", Text, nullable=False, default=""),  # ein Satz für Liste und Suche
+    Column("description", Text, nullable=False, default=""),  # Markdown, nur in den Details
+    Column("category", Text, nullable=False, default=""),
+    Column("tags", JSON, nullable=True),
+    Column("provider_group_id", Text, nullable=True),  # pflegt den Eintrag und entscheidet Anträge
+    Column("visibility", JSON, nullable=False),  # ["*"] = alle, sonst Gruppen-IDs
+    Column("open_for", JSON, nullable=True),  # Phase 2: Gruppen, die ohne Antrag hinzufügen dürfen
+    Column("version", Text, nullable=False, default=""),
+    Column("status", Text, nullable=False),  # draft|published|deprecated
+    Column("created_by", Text, nullable=True),
+    Column("updated_by", Text, nullable=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("updated_at", BigInteger, nullable=False),
+    # nach 2.0.0-phase1: geprüfter Stand des Objekts (Owner, Fingerabdruck) und Grund für „neu prüfen“
+    Column("baseline", JSON, nullable=True),
+    Column("review_reason", Text, nullable=True),
+    UniqueConstraint("item_type", "object_id", name="uq_wss_catalog_object"),
+)
+_ADDED_CATALOG_COLUMNS = {"baseline": "JSON", "review_reason": "TEXT"}
+# Spalten, die nach dem ersten Anlegen einer Tabelle dazukamen (create_all ergänzt sie nicht)
+_ADDED = ((T, _ADDED_COLUMNS), (T_CAT, _ADDED_CATALOG_COLUMNS))
+
+
 async def _ensure_table(auto_migrate: bool = True) -> None:
     if _STATE["table_ready"]:
         return
@@ -103,8 +139,9 @@ async def _ensure_table(auto_migrate: bool = True) -> None:
         tables = set(insp.get_table_names(schema=DATABASE_SCHEMA))
         missing = [t.name for t in _META.sorted_tables if t.name not in tables]
         if not missing:
-            cols = {c["name"] for c in insp.get_columns(T.name, schema=DATABASE_SCHEMA)}
-            missing = [f"{T.name}.{c}" for c in _ADDED_COLUMNS if c not in cols]
+            for table, added in _ADDED:
+                cols = {c["name"] for c in insp.get_columns(table.name, schema=DATABASE_SCHEMA)}
+                missing += [f"{table.name}.{c}" for c in added if c not in cols]
         idx = {i["name"] for i in insp.get_indexes(T.name, schema=DATABASE_SCHEMA)} if T.name in tables else set()
         _STATE["unique_indexes"] = all(i.name in idx for i in UNIQUE_INDEXES)
         _STATE["schema_error"] = f"fehlt: {', '.join(missing)}" if missing else None
@@ -117,22 +154,23 @@ async def _ensure_table(auto_migrate: bool = True) -> None:
             _META.create_all(engine, checkfirst=True)
         except Exception as e:  # zwei Replicas starten gleichzeitig
             log.info("self-service: create_all übersprungen: %s", e)
-        # Migration 0.3 -> 0.4: fehlende Spalten ergänzen (create_all ändert keine bestehende Tabelle)
-        try:
-            existing = {c["name"] for c in inspect(engine).get_columns(T.name, schema=DATABASE_SCHEMA)}
-        except Exception as e:
-            log.warning("self-service: Spalten nicht lesbar: %s", e)
-            return
-        qname = f'"{DATABASE_SCHEMA}"."{T.name}"' if DATABASE_SCHEMA else f'"{T.name}"'
-        for col, ddl in _ADDED_COLUMNS.items():
-            if col in existing:
-                continue
+        # Fehlende Spalten ergänzen (create_all ändert keine bestehende Tabelle): Anträge seit 0.4, Katalog seit 2.0
+        for table, added in _ADDED:
             try:
-                with engine.begin() as conn:
-                    conn.execute(text(f'ALTER TABLE {qname} ADD COLUMN "{col}" {ddl}'))
-                log.info("self-service: Spalte %s ergänzt", col)
-            except Exception as e:  # parallel von anderer Replica angelegt
-                log.info("self-service: Spalte %s nicht ergänzt: %s", col, e)
+                existing = {c["name"] for c in inspect(engine).get_columns(table.name, schema=DATABASE_SCHEMA)}
+            except Exception as e:
+                log.warning("self-service: Spalten nicht lesbar: %s", e)
+                return
+            qname = f'"{DATABASE_SCHEMA}"."{table.name}"' if DATABASE_SCHEMA else f'"{table.name}"'
+            for col, ddl in added.items():
+                if col in existing:
+                    continue
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text(f'ALTER TABLE {qname} ADD COLUMN "{col}" {ddl}'))
+                    log.info("self-service: Spalte %s.%s ergänzt", table.name, col)
+                except Exception as e:  # parallel von anderer Replica angelegt
+                    log.info("self-service: Spalte %s nicht ergänzt: %s", col, e)
         # Ab 0.7: partielle Unique-Indizes (bestehende Duplikate verhindern das Anlegen -> Warnung)
         try:
             have = {i["name"] for i in inspect(engine).get_indexes(T.name, schema=DATABASE_SCHEMA)}
@@ -175,7 +213,8 @@ async def _list(*where, limit: int = 200, offset: int = 0) -> list[dict]:
 
 # Kleine Payload-Felder, die Listen brauchen. Code, Dateien und Snapshots bleiben in der Datenbank (S34).
 LIST_PAYLOAD_KEYS = ("analysis", "sha256", "drift", "mode", "published_id", "version", "purged_at", "recert",
-                     "missing", "source_skill_id", "personal", "type", "interrupted")
+                     "missing", "source_skill_id", "personal", "type", "interrupted",
+                     "catalog_id", "object_id", "provider_group_id")  # ab 2.0: Zuständigkeit für Katalog-Anträge
 
 
 async def _list_light(*where, limit: int = 200, offset: int = 0) -> list[dict]:

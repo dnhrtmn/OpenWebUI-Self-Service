@@ -6,6 +6,7 @@ from fastapi import Depends, HTTPException, Request
 
 from ..core import CONFIRM_KINDS, KINDS
 from ..settings import _kind_enabled, _settings
+from ..sidebar import _sidebar_label
 from ..access import (
     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
 )
@@ -14,6 +15,8 @@ from ..items import _owned_items
 from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
 from ..kinds.share import _release_id, _release_meta, _release_of
 from ..recert import _recert_scope
+from ..catalog import _cat_list, _is_provider, _provider_ctx, _visible
+from ..chat import _chat_reset
 from .schemas import ConnectorMetaBody
 from .common import _active_user
 
@@ -25,8 +28,14 @@ def _routes_portal(router, prefix: str) -> None:
         v, _ = await _settings()
         ctx = await _decide_ctx(user, v)
         dept = any(st == "group" and gid in ctx["member"] for (st, _sid), gid in ctx["resp"].items())
+        catalog = {"enabled": _kind_enabled("access", v), "provider": False, "visible": 0}
+        if catalog["enabled"]:  # Reiter „Plugins“: für Anbieter immer, sonst sobald etwas sichtbar ist
+            pctx = await _provider_ctx(user, v)
+            catalog["provider"] = _is_provider(pctx)
+            catalog["visible"] = sum(1 for e in await _cat_list() if _visible(e, pctx["member"]))
         return {
-            "is_approver": ctx["central"] or dept,
+            "is_approver": ctx["central"] or dept or bool(ctx["providers"]),
+            "catalog": catalog,
             "recert": user.role == "admin" or bool(await _recert_scope(user)),
             "share_mode": v.get("share_mode", "copy"),
             "is_admin_reviewer": _is_admin_reviewer(user),
@@ -39,7 +48,16 @@ def _routes_portal(router, prefix: str) -> None:
             "connector_reviewers": v.get("connector_reviewers", "admins"),
             "is_admin": user.role == "admin",
             "confirm_kinds": list(CONFIRM_KINDS),
+            "plugins": bool(v.get("sidebar_enabled")),
+            "plugins_label": _sidebar_label(v),
         }
+
+    @router.get(f"{prefix}/api/sidebar", include_in_schema=False)
+    async def sidebar(user=Depends(_active_user)):
+        # Schlank für loader.js (P01): nur ob der Eintrag erscheint und wie er heißt. Das Skript fragt
+        # alle fünf Minuten nach, /api/me wäre dafür zu teuer (Gruppen, Zuständigkeiten, Katalog).
+        v, _ = await _settings()
+        return {"enabled": bool(v.get("sidebar_enabled")), "label": _sidebar_label(v)}
 
     # ---- Konnektor-Katalog ----
     @router.get(f"{prefix}/api/connectors", include_in_schema=False)
@@ -59,6 +77,7 @@ def _routes_portal(router, prefix: str) -> None:
             raise HTTPException(status_code=404, detail="Konnektor nicht gefunden.")
         data = body.model_dump(exclude={"key"})
         await _save_conn_meta(body.key, data, user.id)
+        _chat_reset()  # Suchbegriffe und chat_hint wirken auf dieser Replica sofort, sonst nach CHAT_INDEX_TTL
         _audit("connector_meta", {"kind": "connector", "target_type": "connector", "target_id": body.key,
                                   "name": json.dumps(data, ensure_ascii=False)[:500]}, user)
         return {"ok": True}

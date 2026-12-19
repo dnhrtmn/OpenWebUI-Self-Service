@@ -4,11 +4,11 @@ const token=localStorage.getItem('token');
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
 const HEALTH={valves_invalid:'Valves ung\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\u00fcr Wissensdatenbanken nicht gefunden, Guard m\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
-const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff'};
+const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff',access:'Katalog'};
 const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
-let me=null,items=[],current='mine',conns=[];
+let me=null,items=[],current='mine',conns=[],focusConn='',focusEntry='';
 async function api(path,opts){
   opts=opts||{};
   const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
@@ -21,10 +21,12 @@ function fmt(ts){return ts?new Date(ts*1000).toLocaleString('de-DE'):'';}
 function msg(text,err){const m=document.getElementById('msg');m.textContent=text||'';m.className=err?'err':'ok';}
 function audText(list){return (list||[]).map(function(a){return a.name+(a.type==='team'?' (Team)':'');}).join(', ');}
 function statusNode(it){return el('span',it.kind==='tool'&&it.status==='approved'?'angenommen':(STATUS[it.status]||it.status),'st-'+it.status);}
-function kindText(it){return it.kind==='share'?('Freigabe '+(TARGET[it.target_type]||'')):KIND[it.kind]||it.kind;}
+function kindText(it){return it.kind==='share'?('Freigabe '+(TARGET[it.target_type]||'')):it.kind==='access'?('Katalog \u00b7 '+(it.item_label||'')):KIND[it.kind]||it.kind;}
 
 function tabs(){
   const t=[];
+  // Katalog (ab 2.0): f\u00fcr Anbieter immer, sonst sobald etwas sichtbar ist oder die Seitenleiste darauf zeigt
+  if(me.catalog.enabled&&(me.plugins||me.catalog.provider||me.catalog.visible>0)){t.push(['plugins',me.plugins_label]);document.getElementById('pl-title').textContent=me.plugins_label;}
   if(me.enabled.knowledge)t.push(['knowledge','Wissensdatenbank']);
   if(me.enabled.share&&me.share_types.length)t.push(['share',(me.share_types.indexOf('skill')>=0?'Modell/Skill':'Modell')+' freigeben']);
   if(me.enabled.tool)t.push(['tool','Tool einreichen']);
@@ -32,6 +34,7 @@ function tabs(){
   if(me.enabled.connector)t.push(['connectors','Konnektoren']);
   t.push(['mine','Meine Antr\u00e4ge']);
   if(reviewer())t.push(['review','Zu pr\u00fcfen']);
+  if(me.catalog.enabled&&me.catalog.provider)t.push(['catalog','Katalog pflegen']);
   if(me.recert)t.push(['recert','Rezertifizierung']);
   if(me.is_admin)t.push(['status','Betrieb']);
   const nav=document.getElementById('tabs');nav.textContent='';
@@ -42,6 +45,7 @@ function show(name){
   document.querySelectorAll('section[data-tab]').forEach(function(s){s.hidden=s.dataset.tab!==name;});
   document.querySelectorAll('#tabs button').forEach(function(b){b.className=b.dataset.tab===name?'on':'';});
   if(name==='mine')loadMine(1);if(name==='review')loadPending(1);if(name==='status'){loadStatus();loadResp();}if(name==='recert')loadRecert();if(name==='share'||name==='skill')loadItems();if(name==='connectors')loadConnectors();
+  if(name==='plugins'){closeEntry();loadCatalog(1);if(focusEntry){const id=focusEntry;focusEntry='';openEntry(id);}}if(name==='catalog')loadCatAdmin();
 }
 function audiencePickers(){
   document.querySelectorAll('[data-aud]').forEach(function(g){
@@ -97,7 +101,7 @@ async function loadMine(page){
     ['Art',kindText],
     ['Name',function(it){return it.name;}],
     ['Status',statusNode],
-    ['Gruppen/Teams',function(it){return it.kind==='connector'&&it.personal?'nur ich':(audText(it.audience)||'\u2013');}],
+    ['Gruppen/Teams',function(it){return (it.kind==='connector'||it.kind==='access')&&it.personal?'nur ich':(audText(it.audience)||'\u2013');}],
     ['Eingereicht',function(it){return fmt(it.created_at);}],
     ['Kommentar',function(it){
       if(it.status==='revoked'&&it.drift)return 'Objekt nach der Freigabe ge\u00e4ndert, Freigabe entzogen. Bitte neu beantragen.';
@@ -109,7 +113,7 @@ async function loadMine(page){
       if(it.status==='approved'&&it.kind==='knowledge'&&it.knowledge_id){const a=el('a','\u00f6ffnen');a.href='/workspace/knowledge/'+encodeURIComponent(it.knowledge_id);return a;}
       if(it.status==='approved'&&it.kind==='share'&&it.published_id)return el('span','ver\u00f6ffentlicht als Version '+(it.version||1),'muted');
       if(it.status==='approved'&&it.kind==='tool')return el('span','Umsetzung durch das AI-Team','muted');
-      if(it.status==='approved'&&(it.kind==='skill'||it.kind==='connector'))return el('span','im Chat verf\u00fcgbar','muted');
+      if(it.status==='approved'&&(it.kind==='skill'||it.kind==='connector'||it.kind==='access'))return el('span','im Chat verf\u00fcgbar','muted');
       if(it.status==='pending'||it.status==='failed'){const b=el('button','zur\u00fcckziehen','sec');b.onclick=async function(){try{await api('/requests/'+it.id+'/withdraw',{method:'POST'});loadMine(1);}catch(e){msg(e.message,true);}};return b;}
       return '';}]
   ]);
@@ -137,6 +141,10 @@ async function loadPending(page){
       c.appendChild(el('div','Zugriff f\u00fcr: '+(it.personal?'Antragsteller:in pers\u00f6nlich':audText(it.audience)),'small'));
       if(cc&&cc.meta.data_class)c.appendChild(el('div','Datenklasse: '+cc.meta.data_class,'small'));
       c.appendChild(el('div','Freigeben erg\u00e4nzt die Zugriffsrechte dieser Verbindung (Admin-Einstellungen \u2192 Verbindungen). Es werden keine Zugangsdaten weitergegeben.','warn small'));}
+    if(it.kind==='access'){
+      c.appendChild(el('div','Katalogeintrag: '+(it.item_label||'')+' \u00b7 Objekt-ID '+it.object_id+(it.version?' \u00b7 Version '+it.version:''),'small'));
+      c.appendChild(el('div','Zugriff f\u00fcr: '+(it.personal?'Antragsteller:in pers\u00f6nlich':audText(it.audience)),'small'));
+      c.appendChild(el('div','Freigeben gibt Lesezugriff auf das Objekt. Kopiert oder installiert wird nichts.','muted small'));}
     const aud=audiencePick(it);if(aud)c.appendChild(aud.node);
     if(it.kind==='share'&&it.mode==='copy'){const rb=el('button','\u00c4nderungen gegen\u00fcber der ver\u00f6ffentlichten Fassung','sec');const rh=el('div');
       rb.onclick=async function(){rb.disabled=true;try{const full=await api('/requests/'+encodeURIComponent(it.id));rh.textContent='';rh.appendChild(releaseNode(full));rb.remove();}catch(e){msg(e.message,true);rb.disabled=false;}};
@@ -211,7 +219,7 @@ async function loadRecert(){
 }
 function audiencePick(it){
   // Zielgruppen nur einschr\u00e4nken (Haken entfernen); erweitern geht nur f\u00fcr Admins \u00fcber die API.
-  if(it.kind==='connector'&&it.personal)return null;
+  if((it.kind==='connector'||it.kind==='access')&&it.personal)return null;
   const list=it.audience||[];
   const node=el('div',null,'small');node.appendChild(el('div',list.length?'Zielgruppen (Haken entfernen, um einzuschr\u00e4nken):':'Zielgruppen: keine','muted'));
   const box=el('div',null,'groups');const boxes=[];
@@ -311,9 +319,12 @@ function renderConnectors(){
     return [c.name,c.description,c.key].concat(c.models.map(function(m){return m.name;})).join(' ').toLowerCase().indexOf(q)>=0;});
   box.appendChild(el('p',list.length+' von '+conns.length+' Konnektoren','muted small'));
   list.forEach(function(c){box.appendChild(connectorCard(c));});
+  if(focusConn){const k=focusConn;focusConn='';const card=[...box.querySelectorAll('[data-key]')].find(function(n){return n.dataset.key===k;});
+    if(card){const d=card.querySelector('details.req');if(d)d.open=true;card.scrollIntoView({block:'start'});
+      const c=conns.find(function(x){return x.key===k;});if(c)document.getElementById('cn-q').value=c.name;}}
 }
 function connectorCard(c){
-  const card=el('div',null,'card');const head=el('div');
+  const card=el('div',null,'card');card.dataset.key=c.key;const head=el('div');
   head.appendChild(el('span',CTYPE[c.type]||c.type,'badge'));head.appendChild(el('strong',c.name));
   if(!c.enabled)head.appendChild(el('span','deaktiviert','chip muted'));
   else if(c.my_access)head.appendChild(el('span','nutzbar','chip ok'));
@@ -372,9 +383,11 @@ function metaForm(c){
   const notes=field('Hinweise f\u00fcr Nutzende',el('textarea'));notes.value=m.notes||'';
   const chk=function(text,v){const l=el('label');l.style.fontWeight='400';const i=el('input');i.type='checkbox';i.checked=v;l.appendChild(i);l.appendChild(document.createTextNode(' '+text));f.appendChild(l);return i;};
   const req=chk('Zugriffsantr\u00e4ge erlauben',m.requestable!==false),hid=chk('im Katalog verbergen (nur f\u00fcr Personen mit Zugriff sichtbar)',!!m.hidden);
+  const kw=field('Suchbegriffe f\u00fcr den Chat-Hinweis (kommagetrennt, z. B. Kundendaten, Angebote)',inp(m.keywords));
+  const ch=chk('im Chat erkennen (Hinweis, wenn jemand ohne Zugriff danach fragt)',m.chat_hint!==false);
   const b=el('button','Speichern');b.type='submit';const p=el('p');p.appendChild(b);f.appendChild(p);
   f.addEventListener('submit',async function(ev){ev.preventDefault();b.disabled=true;
-    try{await api('/connectors/meta',{method:'PUT',body:JSON.stringify({key:c.key,route:route.value,owner:owner.value,data_class:dc.value,notes:notes.value,requestable:req.checked,hidden:hid.checked})});
+    try{await api('/connectors/meta',{method:'PUT',body:JSON.stringify({key:c.key,route:route.value,owner:owner.value,data_class:dc.value,notes:notes.value,requestable:req.checked,hidden:hid.checked,keywords:kw.value,chat_hint:ch.checked})});
       msg('Katalogangaben gespeichert.');loadConnectors();}catch(e){msg(e.message,true);b.disabled=false;}});
   d.appendChild(f);return d;
 }
@@ -399,11 +412,255 @@ document.getElementById('sk-check').addEventListener('click',async function(){
   try{const a=await api('/skills/analyze',{method:'POST',body:JSON.stringify(skillBody())});box.textContent='';box.appendChild(analysisNode(a));}
   catch(e){box.textContent=e.message;box.className='err small';}});
 function val(id){return document.getElementById(id).value;}
+// ---- Katalog „Plugins“ (ab 2.0): Suche, Details, Hinzufügen; Pflege für Anbieter und Admins ----
+const STATE_LABEL={available:'verfügbar',added:'hinzugefügt',requested:'beantragt'};
+const CSTATUS={draft:'Entwurf',published:'veröffentlicht',deprecated:'abgekündigt'};
+let catTimer=null,catAdmin=null,catEdit=null;
+function fillSelect(id,opts,allLabel){
+  const s=document.getElementById(id),cur=s.value;s.textContent='';
+  if(allLabel!=null){const o0=el('option',allLabel);o0.value='';s.appendChild(o0);}
+  opts.forEach(function(x){const o=el('option',x[1]);o.value=x[0];s.appendChild(o);});
+  s.value=cur;if(s.value!==cur&&s.options.length)s.selectedIndex=0;
+}
+function stateChip(st){return el('span',STATE_LABEL[st]||'',st==='added'?'chip ok':st==='requested'?'chip warn':'chip muted');}
+function inline(node,text){
+  text.split(/(\*\*[^*]+\*\*)/).forEach(function(part){
+    if(/^\*\*[^*]+\*\*$/.test(part))node.appendChild(el('strong',part.slice(2,-2)));else if(part)node.appendChild(document.createTextNode(part));});
+  return node;
+}
+function mdNode(text){
+  // Kleine, sichere Teilmenge von Markdown: Absätze, Listen, Überschriften, **fett**. Nur Textknoten.
+  const w=el('div',null,'md');let list=null,para=null;
+  (text||'').split('\n').forEach(function(line){
+    const t=line.trim();
+    if(!t){list=para=null;return;}
+    const li=/^[-*]\s+(.*)$/.exec(t);
+    if(li){para=null;if(!list){list=el('ul');w.appendChild(list);}list.appendChild(inline(el('li'),li[1]));return;}
+    list=null;
+    const h=/^#{1,6}\s+(.*)$/.exec(t);
+    if(h){para=null;w.appendChild(inline(el('h3'),h[1]));return;}
+    if(para){para.appendChild(document.createTextNode(' '));inline(para,t);return;}
+    para=inline(el('p'),t);w.appendChild(para);
+  });
+  return w;
+}
+function tile(it){
+  const b=el('button',null,'tile');b.type='button';
+  const top=el('div',null,'tile-top');top.appendChild(el('span',it.type_label,'badge'));top.appendChild(stateChip(it.state));b.appendChild(top);
+  b.appendChild(el('strong',it.title));
+  if(it.summary)b.appendChild(el('span',it.summary,'muted sum'));
+  const foot=[it.category,it.provider?'Anbieter: '+it.provider:''].filter(Boolean).join(' · ');
+  if(foot)b.appendChild(el('span',foot,'muted small'));
+  b.onclick=function(){openEntry(it.id);};return b;
+}
+async function loadCatalog(page){
+  const q=document.getElementById('pl-q').value.trim(),t=document.getElementById('pl-type').value,cat=document.getElementById('pl-cat').value;
+  const list=document.getElementById('pl-list');
+  try{
+    const d=await api('/catalog?q='+encodeURIComponent(q)+'&type='+encodeURIComponent(t)+'&category='+encodeURIComponent(cat)+'&page='+page+'&per_page=48');
+    fillSelect('pl-type',d.types.map(function(x){return [x.id,x.label+' ('+x.count+')'];}),'Alle Arten');
+    fillSelect('pl-cat',d.categories.map(function(x){return [x,x];}),'Alle Kategorien');
+    if(page===1){list.textContent='';list.className='tiles';}else{const old=list.querySelector('.more');if(old)old.remove();}
+    if(!d.items.length&&page===1){list.appendChild(el('p',q||t||cat?'Keine Treffer.':'Noch keine Einträge im Katalog.','muted'));return;}
+    d.items.forEach(function(it){list.appendChild(tile(it));});
+    if(d.total>d.page*d.per_page){const b=el('button','Weitere laden ('+(d.total-d.page*d.per_page)+')','sec more');b.type='button';b.onclick=function(){loadCatalog(d.page+1);};list.appendChild(b);}
+  }catch(e){list.textContent=e.message;list.className='err';}
+}
+function closeEntry(){document.getElementById('pl-detail').hidden=true;document.getElementById('pl-browse').hidden=false;}
+function objectKv(dl,d){
+  const o=d.object||{};
+  if(!o.exists){kv(dl,'Objekt',el('span','existiert nicht mehr','err'));return;}
+  if(d.item_type==='model'){kv(dl,'Basismodell',o.base_model_id);kv(dl,'Konnektoren',(o.connectors||[]).join(', ')||'keine');kv(dl,'Wissensdatenbanken',(o.knowledge||[]).join(', ')||'keine');}
+  if(d.item_type==='prompt')kv(dl,'Befehl im Chat',o.command);
+  if(d.item_type==='connector'){
+    kv(dl,'Typ',CTYPE[o.type]||o.type);
+    kv(dl,'Anmeldung',(o.auth_label||'')+(o.personal_login?' – beim ersten Aufruf melden Sie sich selbst beim Dienst an':''));
+    const m=o.meta||{};kv(dl,'Anbindung',m.route_label);kv(dl,'Verantwortlich',m.owner);kv(dl,'Datenklasse',m.data_class);kv(dl,'Hinweise',m.notes);}
+  if(o.description&&!d.description)kv(dl,'Beschreibung',o.description);
+}
+function installNode(d){
+  const w=el('div',null,'card');
+  if(!d.install.possible){w.appendChild(el('p',d.install.reason||'Hinzufügen ist nicht möglich.','muted'));return w;}
+  if(d.state==='requested'){w.appendChild(el('p','Ihr Antrag läuft. Sie werden über die Entscheidung informiert, den Stand sehen Sie unter „Meine Anträge“.','muted'));return w;}
+  const forMe=d.state!=='added';
+  const auds=d.install.audiences||[];  // nur Zielgruppen, die den Eintrag sehen dürfen (vom Server, S01)
+  w.appendChild(el('strong',forMe?'Hinzufügen':'Für Gruppen beantragen'));
+  const teams=!(d.install.groups_only||d.install.groups_limited);
+  if(!forMe)w.appendChild(el('p','Sie haben bereits Zugriff. Zusätzlich können Sie ihn für eigene Gruppen'+(teams?' oder Teams':'')+' beantragen.','muted small'));
+  if(d.install.groups_limited&&auds.length)w.appendChild(el('p','Der Eintrag ist nur für bestimmte Gruppen sichtbar. Beantragen lässt er sich nur für diese.','muted small'));
+  if(!forMe&&!auds.length){w.appendChild(el('p','Sie sind in keiner Gruppe.','muted small'));return w;}
+  const opts=el('div',null,'groups'),gbox=el('div',null,'groups');gbox.hidden=forMe;
+  const radio=function(val,label,checked){const l=el('label');const i=el('input');i.type='radio';i.name='pl-for';i.value=val;i.checked=checked;
+    i.onchange=function(){gbox.hidden=val==='me';};l.appendChild(i);l.appendChild(document.createTextNode(' '+label));opts.appendChild(l);};
+  if(forMe){radio('me','nur für mich',true);if(auds.length)radio('groups','für Gruppen'+(teams?' / Teams':''),false);w.appendChild(opts);}
+  auds.forEach(function(a){const l=el('label');const i=el('input');i.type='checkbox';i.value=a.type+':'+a.id;l.appendChild(i);
+    l.appendChild(document.createTextNode(a.name+(a.type==='team'?' (Team)':'')));gbox.appendChild(l);});
+  w.appendChild(gbox);
+  const lab=el('label','Wofür brauchen Sie es? *');lab.htmlFor='pl-just';const ta=el('textarea');ta.id='pl-just';ta.maxLength=2000;
+  w.appendChild(lab);w.appendChild(ta);
+  const note=el('div',null,'small');const b=el('button',forMe?'Hinzufügen beantragen':'Für Gruppen beantragen');b.type='button';
+  b.onclick=async function(){
+    const audience=gbox.hidden?[]:Array.prototype.map.call(gbox.querySelectorAll('input:checked'),function(i){const p=i.value.split(':');return {type:p[0],id:p.slice(1).join(':')};});
+    if(!gbox.hidden&&!audience.length){note.textContent='Bitte mindestens eine Gruppe wählen.';note.className='err small';return;}
+    if(!ta.value.trim()){note.textContent='Bitte kurz begründen.';note.className='err small';return;}
+    b.disabled=true;
+    try{await api('/catalog/'+encodeURIComponent(d.id)+'/install',{method:'POST',body:JSON.stringify({justification:ta.value,audience:audience})});
+      await openEntry(d.id);msg('Antrag eingereicht. Die Anbieter entscheiden, Sie werden informiert.');}
+    catch(e){note.textContent=e.message;note.className='err small';b.disabled=false;}};
+  const p=el('p');p.appendChild(b);w.appendChild(p);w.appendChild(note);return w;
+}
+async function openEntry(id){
+  const box=document.getElementById('pl-detail');document.getElementById('pl-browse').hidden=true;box.hidden=false;box.className='';box.textContent='lädt…';
+  try{const d=await api('/catalog/'+encodeURIComponent(id));box.textContent='';
+    const back=el('button','← zurück zur Übersicht','sec');back.type='button';back.onclick=function(){closeEntry();loadCatalog(1);};box.appendChild(back);
+    box.appendChild(el('h2',d.title));
+    const meta=el('div');meta.appendChild(el('span',d.type_label,'badge'));meta.appendChild(stateChip(d.state));
+    if(d.status!=='published')meta.appendChild(el('span',CSTATUS[d.status]||d.status,'chip warn'));box.appendChild(meta);
+    if(d.summary)box.appendChild(el('p',d.summary));
+    if(d.description)box.appendChild(mdNode(d.description));
+    const dl=el('dl',null,'kv small');
+    kv(dl,'Kategorie',d.category);kv(dl,'Schlagworte',(d.tags||[]).join(', '));kv(dl,'Anbieter',d.provider||'zentrale Freigabe');
+    kv(dl,'Version',d.version);kv(dl,'Aktualisiert',fmt(d.updated_at));objectKv(dl,d);box.appendChild(dl);
+    box.appendChild(el('p','Was Hinzufügen bewirkt: '+d.effect+' Sie erhalten Lesezugriff, kopiert oder installiert wird nichts.','small'));
+    box.appendChild(installNode(d));
+    if(d.can_maintain&&me.catalog.provider){const eb=el('button','Eintrag bearbeiten','sec');eb.type='button';eb.onclick=function(){show('catalog');editEntry(d);};box.appendChild(eb);}
+  }catch(e){box.textContent=e.message;box.className='err';}
+}
+document.getElementById('pl-q').addEventListener('input',function(){clearTimeout(catTimer);catTimer=setTimeout(function(){loadCatalog(1);},250);});
+document.getElementById('pl-type').addEventListener('change',function(){loadCatalog(1);});
+document.getElementById('pl-cat').addEventListener('change',function(){loadCatalog(1);});
+
+let catBuilt=false;
+async function ensureCatAdmin(force){
+  // Daten neu laden; Auswahlfelder und Gruppen nur einmal bauen, damit ein offenes Formular seinen Stand behält.
+  if(catAdmin&&!force)return catAdmin;
+  catAdmin=await api('/admin/catalog');
+  const dlc=document.getElementById('ct-cats');dlc.textContent='';catAdmin.categories.forEach(function(x){const o=el('option');o.value=x;dlc.appendChild(o);});
+  if(catBuilt)return catAdmin;
+  catBuilt=true;
+  fillSelect('ct-type',catAdmin.types.map(function(x){return [x.id,x.label];}));
+  fillSelect('ct-provider',catAdmin.provider_groups.map(function(x){return [x.id,x.name];}),catAdmin.provider_required?null:'keine (zentrale Freigabe)');
+  const g=document.getElementById('ct-groups');g.textContent='';
+  catAdmin.groups.forEach(function(x){const l=el('label');const i=el('input');i.type='checkbox';i.value=x.id;l.appendChild(i);l.appendChild(document.createTextNode(x.name));g.appendChild(l);});
+  return catAdmin;
+}
+async function loadCatAdmin(){
+  const box=document.getElementById('ct-list');
+  try{await ensureCatAdmin(true);box.textContent='';box.className='';
+    render(box,catAdmin.items,[
+      ['Titel',function(x){return x.title;}],
+      ['Art',function(x){return x.type_label;}],
+      ['Status',function(x){if(x.review_reason){const r=el('span','neu prüfen','err');r.title=x.review_reason;return r;}
+        return el('span',CSTATUS[x.status]||x.status,x.status==='published'?'ok':x.status==='draft'?'muted':'warn');}],
+      ['Anbieter',function(x){return x.provider||'zentral';}],
+      ['Sichtbar für',function(x){return x.visibility_names.join(', ')||'niemanden';}],
+      ['Geändert',function(x){return fmt(x.updated_at);}],
+      ['',function(x){const w=el('div');
+        const b=el('button','bearbeiten','sec');b.type='button';
+        b.onclick=async function(){try{editEntry(await api('/catalog/'+encodeURIComponent(x.id)));}catch(e){msg(e.message,true);}};
+        const del=el('button','löschen','danger');del.type='button';del.style.marginLeft='6px';
+        del.onclick=async function(){
+          if(!del.dataset.sure){del.dataset.sure='1';del.textContent='wirklich löschen?';return;}
+          del.disabled=true;try{await api('/admin/catalog/'+encodeURIComponent(x.id),{method:'DELETE'});msg('Eintrag gelöscht. Erteilte Zugriffe bleiben bestehen.');loadCatAdmin();}
+          catch(e){msg(e.message,true);del.disabled=false;}};
+        w.appendChild(b);w.appendChild(del);return w;}]]);
+  }catch(e){box.textContent=e.message;box.className='err';}
+}
+function catVis(groups){
+  const all=!groups||groups.indexOf('*')>=0;document.getElementById('ct-vis-all').checked=all;document.getElementById('ct-vis-groups').checked=!all;
+  document.getElementById('ct-groups').hidden=all;
+  document.querySelectorAll('#ct-groups input').forEach(function(i){i.checked=!all&&groups.indexOf(i.value)>=0;});
+}
+async function loadCandidates(){
+  const s=document.getElementById('ct-object');s.textContent='';s.appendChild(el('option','lädt…'));
+  try{const d=await api('/admin/catalog/candidates?type='+encodeURIComponent(document.getElementById('ct-type').value));s.textContent='';
+    if(!d.items.length){const o=el('option','keine aufnehmbaren Objekte');o.value='';s.appendChild(o);}
+    d.items.forEach(function(x){const o=el('option',x.name+(x.name!==x.id?' ('+x.id+')':''));o.value=x.id;o.dataset.name=x.name;s.appendChild(o);});
+    nameFromObject();
+  }catch(e){s.textContent='';msg(e.message,true);}
+}
+function nameFromObject(){
+  const s=document.getElementById('ct-object'),n=document.getElementById('ct-name'),o=s.options[s.selectedIndex];
+  if(o&&o.dataset.name&&!n.dataset.touched)n.value=o.dataset.name;
+}
+async function newEntry(){
+  await ensureCatAdmin();catEdit=null;const f=document.getElementById('f-cat');f.reset();f.hidden=false;
+  document.getElementById('ct-head').textContent='Neuer Eintrag';delete document.getElementById('ct-name').dataset.touched;
+  document.getElementById('ct-review').hidden=true;document.getElementById('ct-reconfirm-l').hidden=true;
+  document.getElementById('ct-type').disabled=false;document.getElementById('ct-object').disabled=false;
+  if(catAdmin.provider_groups.length)document.getElementById('ct-provider').value=catAdmin.provider_required?catAdmin.provider_groups[0].id:'';
+  catVis(['*']);await loadCandidates();f.scrollIntoView({block:'start'});
+}
+async function editEntry(d){
+  await ensureCatAdmin();catEdit=d;const f=document.getElementById('f-cat');f.reset();f.hidden=false;
+  document.getElementById('ct-head').textContent='Eintrag bearbeiten';
+  const t=document.getElementById('ct-type'),o=document.getElementById('ct-object');t.value=d.item_type;t.disabled=true;
+  o.textContent='';const opt=el('option',((d.object||{}).name||d.object_id)+' ('+d.object_id+')');opt.value=d.object_id;o.appendChild(opt);o.disabled=true;
+  const n=document.getElementById('ct-name');n.value=d.title;n.dataset.touched='1';
+  document.getElementById('ct-version').value=d.version||'';document.getElementById('ct-summary').value=d.summary||'';
+  document.getElementById('ct-desc').value=d.description||'';document.getElementById('ct-cat').value=d.category||'';
+  document.getElementById('ct-tags').value=(d.tags||[]).join(', ');document.getElementById('ct-provider').value=d.provider_group_id||'';
+  document.getElementById('ct-status').value=d.status;catVis(d.visibility||['*']);
+  const rv=document.getElementById('ct-review');rv.hidden=!d.review_reason;
+  rv.textContent=d.review_reason?'Neu prüfen: '+d.review_reason+' Der Eintrag ist ausgeblendet, bis jemand das Objekt prüft und mit dem Haken unten speichert.':'';
+  document.getElementById('ct-reconfirm-l').hidden=false;f.scrollIntoView({block:'start'});
+}
+document.getElementById('ct-new').addEventListener('click',function(){newEntry();});
+document.getElementById('ct-cancel').addEventListener('click',function(){document.getElementById('f-cat').hidden=true;catEdit=null;});
+document.getElementById('ct-type').addEventListener('change',function(){loadCandidates();});
+document.getElementById('ct-object').addEventListener('change',nameFromObject);
+document.getElementById('ct-name').addEventListener('input',function(){this.dataset.touched='1';});
+document.querySelectorAll('input[name="ct-vis"]').forEach(function(r){r.addEventListener('change',function(){document.getElementById('ct-groups').hidden=document.getElementById('ct-vis-all').checked;});});
+document.getElementById('f-cat').addEventListener('submit',async function(ev){
+  ev.preventDefault();
+  const all=document.getElementById('ct-vis-all').checked;
+  const groups=Array.prototype.map.call(document.querySelectorAll('#ct-groups input:checked'),function(i){return i.value;});
+  if(!all&&!groups.length){msg('Bitte mindestens eine Gruppe wählen oder „alle“.',true);return;}
+  const body={item_type:document.getElementById('ct-type').value,object_id:document.getElementById('ct-object').value,
+    title:val('ct-name'),summary:val('ct-summary'),description:val('ct-desc'),category:val('ct-cat'),
+    tags:val('ct-tags').split(',').map(function(x){return x.trim();}).filter(Boolean),
+    provider_group_id:document.getElementById('ct-provider').value||'',visibility:all?['*']:groups,
+    version:val('ct-version'),status:document.getElementById('ct-status').value,reconfirm:!!catEdit&&document.getElementById('ct-reconfirm').checked};
+  if(!body.object_id){msg('Bitte ein Objekt wählen.',true);return;}
+  try{
+    if(catEdit)await api('/admin/catalog/'+encodeURIComponent(catEdit.id),{method:'PUT',body:JSON.stringify(body)});
+    else await api('/admin/catalog',{method:'POST',body:JSON.stringify(body)});
+    document.getElementById('f-cat').hidden=true;catEdit=null;msg('Eintrag gespeichert.');loadCatAdmin();
+  }catch(e){msg(e.message,true);}
+});
+// Schrift, Textgröße und Farbschema wie in Open WebUI (ab 2.0). Im Overlay vom Elternfenster
+// (gleiche Herkunft), sonst aus localStorage.theme und den UI-Einstellungen des Kontos.
+function lookFont(v){v=typeof v==='string'?v.replace(/[\u0000-\u001f\u007f]/g,'').trim():'';
+  if(v)document.documentElement.style.setProperty('--app-font-family','"'+v.replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"');}
+function lookScale(v){const n=parseFloat(v);if(n>=0.5&&n<=3)document.documentElement.style.setProperty('--app-text-scale',String(n));}
+function lookTheme(dark){document.documentElement.classList.add(dark?'dark':'light');}
+async function look(){
+  let src=null;try{if(window.self!==window.top)src=window.parent.document.documentElement;}catch(e){}
+  if(src){const cs=getComputedStyle(src),f=cs.getPropertyValue('--app-font-family').trim(),sc=cs.getPropertyValue('--app-text-scale').trim();
+    if(f)document.documentElement.style.setProperty('--app-font-family',f);lookScale(sc);
+    if(src.classList.contains('dark'))lookTheme(true);else if(src.classList.contains('light'))lookTheme(false);return;}
+  let t='';try{t=localStorage.getItem('theme')||'';}catch(e){}
+  if(t==='light')lookTheme(false);else if(t==='dark'||t==='oled-dark')lookTheme(true);
+  try{const r=await fetch('/api/v1/users/user/settings',{headers:{Authorization:'Bearer '+token}});
+    if(r.ok){const ui=((await r.json())||{}).ui||{};lookFont(ui.fontFamily);lookScale(ui.textScale);}}catch(e){}
+}
+look();
+// Im Overlay aus der Seitenleiste (ab 2.0): kein Rücklink, Esc schließt das Overlay.
+if(window.self!==window.top){
+  document.body.classList.add('embedded');
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
+}
 (async function(){
   if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
-    show(location.hash==='#review'&&reviewer()?'review':location.hash==='#status'&&me.is_admin?'status':location.hash==='#recert'&&me.recert?'recert':first);
+    const plugins=!!document.querySelector('#tabs button[data-tab="plugins"]');
+    // #connectors/<Schlüssel> (Karte im Chat, ab 2.0.0-phase1.2): Konnektor suchen und Antrag aufklappen
+    const hp=location.hash.split('/'),h=hp[0];
+    if(h==='#connectors'&&hp.length>1){try{focusConn=decodeURIComponent(hp.slice(1).join('/'));}catch(e){focusConn='';}document.getElementById('cn-q').value=focusConn;}
+    // #plugins/<Eintrag> (Karte im Chat, ab 2.1.0): Details mit „Hinzufügen“ öffnen
+    if(h==='#plugins'&&hp.length>1&&/^[A-Za-z0-9._~-]{1,100}$/.test(hp[1]))focusEntry=hp[1];
+    show((h==='#plugins'||!h)&&plugins?'plugins':h==='#connectors'&&me.enabled.connector?'connectors':h==='#mine'?'mine':h==='#catalog'&&me.catalog.provider?'catalog':h==='#review'&&reviewer()?'review':h==='#status'&&me.is_admin?'status':h==='#recert'&&me.recert?'recert':first);
   }catch(e){msg(e.message,true);}
 })();
 })();

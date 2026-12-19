@@ -7,8 +7,8 @@ class AccessGrantModel(BaseModel):
     principal_id: str
     permission: str
 def _store(resource_type):
-    from open_webui.models import models as M, skills as S, tools as T
-    return {'model': M.MODELS, 'skill': S.SKILLS, 'tool': T.TOOLS}[resource_type]
+    from open_webui.models import models as M, skills as S, tools as T, prompts as PR, knowledge as K
+    return {'model': M.MODELS, 'skill': S.SKILLS, 'tool': T.TOOLS, 'prompt': PR.PROMPTS, 'knowledge': K.all_by_id()}[resource_type]
 def _as_model(g):
     return g if isinstance(g, AccessGrantModel) else AccessGrantModel(**(g if isinstance(g, dict) else vars(g)))
 class _AG:
@@ -34,4 +34,22 @@ class _AG:
         obj.access_grants = keep
         REVOKE_CALLS.append((resource_type, resource_id, principal_type, principal_id, permission))
         return len(keep) != len(grants)
+    async def get_accessible_resource_ids(self, user_id, resource_type, resource_ids, permission='read', user_group_ids=None, db=None):
+        # wie 0.13/0.14: user:*, die Person, ihre Gruppen und (0.14) ihre Teams
+        try:
+            from open_webui.models.teams import TEAMS
+        except Exception:
+            TEAMS = {}
+        teams = {k for k, v in TEAMS.items() if user_id in v[1]}
+        store, out = _store(resource_type), set()
+        for rid in resource_ids:
+            for g in (getattr(store.get(rid), 'access_grants', None) or []):
+                g = _as_model(g)
+                if g.permission != permission:
+                    continue
+                if (g.principal_type == 'user' and g.principal_id in ('*', user_id)) or \
+                        (g.principal_type == 'group' and g.principal_id in (user_group_ids or set())) or \
+                        (g.principal_type == 'team' and g.principal_id in teams):
+                    out.add(rid)
+        return out
 AccessGrants = _AG()

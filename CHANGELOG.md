@@ -1,5 +1,84 @@
 # Changelog
 
+## 2.1.0 – 2026-12-17 (Version 2 wird Standard)
+
+Erste Version 2 auf `main`, inhaltlich gleich 2.1.0-preview. Der Eintrag fasst die Vorabversionen seit 1.0.0 zusammen, Einzelheiten stehen darunter. Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210).
+
+- **Katalog „Plugins“** (2.0.0-phase1, 2.0.0-phase1.1): geprüfte Modelle, Skills, Prompt-Vorlagen, Wissensdatenbanken, Tools und Konnektoren, Hinzufügen als Antrag (Art `access`), Anbietergruppen, Sichtbarkeit als Grenze, „neu prüfen“ bei Änderungen am Objekt.
+- **Seitenleiste** (2.0.0-spike): optionaler Eintrag „Plugins“, öffnet das Portal als Overlay.
+- **Konnektor-Hinweis im Chat** (2.0.0-phase1.2): Filter `functions/connector_hint_filter.py`, Karte an der Antwort mit Weg zum Antrag, optionale Action.
+- **Plugin Discovery im Chat** (2.1.0-preview): Tool `workspace_tools/plugin_discovery.py`, Karten für Katalog, eigene Konnektoren und eigene Anträge.
+- **Ohne neue Einstellungen** ändert sich für Nutzer:innen nichts Sichtbares: Der Reiter „Plugins“ erscheint mit dem ersten veröffentlichten Eintrag, Seitenleiste und Links aus dem Chat erst mit ihren Valves, die Funktionen im Chat erst mit Filter und Tool.
+- **Datenbank:** neue Tabelle `selfservice_catalog` und Unique-Index `uq_wss_open_access`. Mit `auto_migrate` an legt die Function beides beim Start an, sonst `sql/postgresql/schema.sql` einspielen.
+- **Tests:** Smoke-Tests 422 (0.13) bzw. 423 (0.14). Integrationstests mit 2.1.0 gegen Open WebUI 0.13.0 und 0.14.0 (zwei Replicas, PostgreSQL, Redis, Browser) je 100 von 100, die Schnittstelle für den Chat ist auf beiden Replicas registriert.
+- **Offen:** Chat-Hinweis und Discovery sind noch nicht in den Integrationstests und noch nicht mit echten Modellen (vLLM-Tool-Parser) geprüft. Aus dem Code-Review der Phase 1 stehen S06 und S08 bis S12 für Phase 2 aus.
+
+## 2.1.0-preview – 2026-12-17 (Plugin Discovery im Chat)
+
+Der Self-Service kommt in den Chat: eigene Konnektoren, passende Katalogeinträge und eigene Anträge als Karte mit Weg ins Portal. Details: [docs/discovery.md](docs/discovery.md).
+
+- **Karten aus einer Hand:** neues Modul `src/wss/rich_ui.py`. Der Self-Service rendert alle Karten (Hinweis, Discovery, Konnektoren, Anträge) gleich, passend zu Open WebUI in hell und dunkel (Farbschema und Schrift über das Skript in der Seite), mobil umbrechend, mit Uhrzeit des Stands. Texte escaped, Ziele nur feste Portal-Anker.
+- **Schnittstelle API 2** (`app.state.wss_chat`): `discover`, `my_connectors`, `my_requests`, `hint_card`; `connector_hints` mit Katalogvorschlägen. Discovery ohne Embedding und ohne LLM-Aufruf, nur sichtbare und geprüfte Einträge, Konnektoren ohne sichtbaren Eintrag wie im Reiter „Konnektoren“.
+- **Neues Tool** `workspace_tools/plugin_discovery.py` (`discover_plugins`, `list_my_connectors`, `list_my_requests`): nur lesend, gibt Karte und Kontext zurück.
+- **Filter 1.2.0:** schlägt Katalogeinträge vor, deren Titel in der Nachricht steht; Karten kommen aus dem Self-Service; Valve `discovery_tool_id` schaltet das Tool in jedem Chat zu (Open WebUI wählt Standard-Tools eines Modells im Browser nicht zuverlässig vor). Systemprompt nur mit Texten der Admins, Katalogtitel als zitierte Daten.
+- **Portal:** `#plugins/<Eintrag>` öffnet die Details mit „Hinzufügen“; `#connectors/<Schlüssel>` zeigt den Namen im Suchfeld.
+- **Skript in der Seite:** nimmt auch Karten aus Tool-Aufrufen an, Ziel `#plugins[/<Eintrag>]`, antwortet mit Farbschema und Schrift.
+- **Tests:** Smoke-Tests 422 (0.13) bzw. 423 (0.14), neu 30 Checks (Discovery, Konnektoren, Anträge, Vorschläge, Härtung, Tool). Live in Open WebUI 0.14.0 mit nativem Tool-Calling (nachgebautes Modell) geprüft und fotografiert: hell, dunkel, mobil, Klickpfade ins Portal.
+
+## 2.0.0-phase1.2 – 2026-12-16 (Konnektor-Hinweis im Chat)
+
+Fragt jemand im Chat nach einem Konnektor, der für die Person nicht freigeschaltet ist, sagt das Modell das jetzt und an der Antwort hängt eine Karte mit Link zum Antrag. Details: [docs/chat-hinweis.md](docs/chat-hinweis.md).
+
+- **Schnittstelle für den Chat:** neues Modul `src/wss/chat.py`. Die Event-Function legt auf jeder Replica `app.state.wss_chat` ab (API 1): Erkennung je Person, Auswahl für das Formular, Antrag aus dem Chat. Kein HTTP, kein Token. Health meldet `chat`.
+- **Erkennung:** am Modell hinterlegte Konnektoren ohne Zugriff (Open WebUI überspringt sie sonst stillschweigend), Name, ID, Suchbegriffe, Titel und Schlagworte sichtbarer Katalogeinträge als ganze Wörter, optional Wörter aus der Beschreibung. Nie verborgene oder deaktivierte Konnektoren, nie Zugangsdaten, URLs oder Gruppen.
+- **Neue Function** `functions/connector_hint_filter.py` (Filter): hängt bei einem Treffer einen Hinweis an die Systemnachricht und eine Karte an genau diese Antwort (Ereignis `embeds`, mit der Nachricht gespeichert). „Zugriff beantragen“ in der Karte öffnet das Portal-Overlay mit aufgeklapptem Antrag. Toast optional. Fehler, Zeitüberschreitung oder fehlende Schnittstelle lassen die Anfrage unverändert.
+- **Valve `chat_links`** der Event-Function: schreibt das Skript in `static/loader.js` auch ohne Eintrag in der Seitenleiste. Es nimmt Nachrichten der Karte an (nur aus Chat-Antworten, nur Ziele `#connectors[/Schlüssel]` und `#mine`) und öffnet das Overlay; nötig, weil Links aus der abgeschotteten Karte in einem Tab ohne Anmeldung landen. Health `sidebar` meldet `entry` und `chat_links`.
+- **Optionale Function** `functions/connector_request_action.py` (Action „Konnektor freischalten“, mit der Karte nicht nötig): sucht beim Klick in Frage und Antwort, bietet Treffer an (sonst alle beantragbaren Konnektoren) und stellt den Antrag für sich oder eine eigene Gruppe. Formular über `request:elicitation`, Rückfall `form = simple`.
+- **Katalogangaben:** neue Felder `keywords` (Suchbegriffe für den Chat-Hinweis) und `chat_hint` (im Chat erkennen), im Reiter „Konnektoren“ pflegbar. Keine neue Tabelle oder Spalte, die Angaben liegen in `selfservice_connector_meta.data`.
+- **Antragsquelle** `chat` für Anträge aus dem Button. Portal-Links `#connectors`, `#connectors/<Schlüssel>` (Antrag aufgeklappt) und `#mine`.
+- **Tests:** Smoke-Tests 392 (0.13) bzw. 393 (0.14), neu 61 zu Schnittstelle, Filter, Karte, Skript und Action. Von Hand in Open WebUI 0.14.0 im Browser geprüft (Karte, Overlay, Rückfall ohne Skript, Action).
+
+## 2.0.0-phase1.1 – 2026-12-15 (Korrekturen aus dem Code-Review der Phase 1)
+
+Umgesetzt ist der Block „Vor dem Merge“ aus dem Code-Review vom 15.12.2026, dazu der schlanke Endpunkt für die Seitenleiste.
+
+- **S01 Sichtbarkeit als Grenze:** Gruppenanträge nur für Gruppen, die den Eintrag sehen dürfen; Teams nur bei Einträgen für alle. Geprüft beim Antrag und bei der Freigabe (Sichtbarkeit inzwischen eingeschränkt: `409`). Das Formular bietet nur zulässige Zielgruppen an.
+- **S02 Eine Zuständigkeit:** Sehen, Ablehnen und Freigeben richten sich nach der aktuellen Anbietergruppe des Eintrags. Der Wert vom Antragszeitpunkt bleibt im Payload für das Audit. Wechselt die Gruppe, bekommt die neue eine Nachricht über offene Anträge.
+- **S03 Geprüfter Stand:** Jeder Eintrag speichert Owner und Fingerabdruck des Objekts (Modell, Skill, Tool, Prompt-Vorlage; Wissensdatenbanken nur den Owner). Weicht das Objekt ab, wird der Eintrag beim Ansehen, Hinzufügen, Freigeben oder stündlich in der Wartung als „neu prüfen“ markiert, ausgeblendet und die Anbietergruppe benachrichtigt. Wieder sichtbar nach Speichern mit „Objekt erneut geprüft“ durch jemanden, der das Objekt aufnehmen darf. Neue Spalten `baseline` und `review_reason`, Migration beim Start.
+- **S04 Konnektoren:** Anträge aus dem Katalog speichern `catalog_id`; bei der Freigabe gelten die Katalogbedingungen (veröffentlicht, sichtbar, Zielgruppen). Anträge über den Reiter „Konnektoren“ bleiben unabhängig.
+- **S05 Anbieterrechte:** Nur Gruppen in `catalog_provider_group_ids` gelten als Anbieter, auch beim Entscheiden. Steht die Gruppe eines Eintrags nicht mehr dort, entscheidet die zentrale Freigabe.
+- **S07/P01 Seitenleiste:** neuer Endpunkt `/api/sidebar` (nur Schalter und Beschriftung). `loader.js` fragt nach einem vorübergehenden Fehler nach 10 Sekunden erneut, sonst alle 5 Minuten; der bisherige Stand bleibt bei Fehlern stehen.
+- **Tests:** Smoke-Tests 331 (0.13) bzw. 332 (0.14), neu 23 Regressionstests für die Berechtigungsfälle. Integrationstests je 100 von 100 gegen Open WebUI 0.13.0 und 0.14.0, darunter die Migration einer 2.0.0-phase1-Datenbank. Der Integrationslauf wartet jetzt auf den Code-Hash, nicht nur auf die Version.
+
+Bewusst für Phase 2 (laut Review): Rezertifizierung der Katalogzugriffe (S06), robusterer DOM-Einstieg (S08), File-Lock (S09), Link „in eigener Seite öffnen“ (S10), Race Conditions der Suche (S11), Barrierefreiheit des Overlays (S12), SQL-Filterung des Katalogs.
+
+## 2.0.0-phase1 – 2026-12-15 (Katalog „Plugins“, Phase 1)
+
+Phase 1 aus dem Plan „Version 2: Integrierter Marktplatz“: ein Schaufenster auf geprüfte Objekte, die es in Open WebUI schon gibt. Hinzufügen gibt Lesezugriff nach einem Antrag. Kopiert, installiert oder geladen wird nichts.
+
+- **Katalog:** neue Tabelle `selfservice_catalog` mit Titel, Kurzbeschreibung, Beschreibung, Kategorie, Schlagworten, Anbietergruppe, Sichtbarkeit (alle oder Gruppen), Version und Status (Entwurf, veröffentlicht, abgekündigt). Alle sechs Inhaltstypen: Modell, Skill, Prompt-Vorlage, Wissensdatenbank, Tool, Konnektor.
+- **Nur geprüfte Objekte:** Modelle, Skills und Tools von Admins oder dem Veröffentlichungskonto, eigene Prompt-Vorlagen und Wissensdatenbanken, Konnektoren mit Katalogangaben (Admins oder Datenverantwortliche).
+- **Anbietergruppe:** Valve `catalog_provider_group_ids`. Mitglieder pflegen die Einträge ihrer Gruppe und entscheiden Zugriffsanträge darauf, Admins pflegen alles. Reiter „Katalog pflegen“.
+- **Antragsart `access`:** Lesezugriff auf einen Eintrag für sich oder eigene Gruppen und Teams, Grants einzeln und idempotent. Prüfung zum Freigabezeitpunkt: Eintrag veröffentlicht und für die Person sichtbar, Objekt vorhanden, Entscheidung durch die aktuelle Anbietergruppe. Konnektoren laufen weiter über die Art `connector`. Neuer Unique-Index `uq_wss_open_access`.
+- **Reiter „Plugins“:** Kacheln mit Stand je Person (verfügbar, beantragt, hinzugefügt), Suche, Filter nach Art und Kategorie, Details mit Konnektoren und Wissensdatenbanken eines Modells, Befehl einer Prompt-Vorlage, Anmeldung eines Konnektors. Keine Systemprompts, Prompt-Texte oder Zugangsdaten.
+- **Schrift:** Das Portal nutzt die Schrift von Open WebUI (Inter aus `/assets/fonts`, gleiche Schriftliste), im Overlay auch die im Konto gewählte Schrift, Textgröße und das Farbschema. CSP um `font-src 'self'` ergänzt.
+- **Audit:** `catalog_publish` (angelegt, geändert, mit Vorher-Stand) und `catalog_delete`.
+- **Valve** `enable_access` (Standard an): Der Reiter erscheint für Anbieter immer, für alle anderen, sobald ein Eintrag sichtbar ist.
+- **Tests:** Smoke-Tests 309 je Profil (neu: 48 zum Katalog), Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 je 92 von 92, darunter echte Grants auf Modell, Prompt-Vorlage, Wissensdatenbank und Konnektor über zwei Replicas sowie Suche, Details, Hinzufügen und Pflege im Browser.
+
+Noch nicht enthalten (Phase 2): Hinzufügen ohne Antrag (`open_for`, Spalte schon angelegt), „Meine Sammlung“ mit Entfernen, Hinweise auf neue Versionen, Import und Export, Nutzungszahlen.
+
+## 2.0.0-spike – 2026-12-15 (Spike: Eintrag „Plugins“ in der Seitenleiste)
+
+Erster Schritt zum Marktplatz aus dem Plan „Version 2: Integrierter Marktplatz“. Prüft das einzige echte technische Risiko: einen eigenen Eintrag in der Oberfläche von Open WebUI, ohne Open WebUI zu ändern. Standardmäßig aus.
+
+- **Seitenleiste:** Valves `sidebar_enabled` (Standard aus) und `sidebar_label` (Standard „Plugins“). Die Function hängt einen markierten Block an `static/loader.js` an, das Skript zeigt den Eintrag nach „Workspace“, eingeklappt, ausgeklappt und in der Schublade auf dem Handy.
+- **Overlay:** Klick öffnet das Portal mit dem neuen Reiter „Plugins“ (noch Platzhalter) über dem Chat. Mit `XFRAME_OPTIONS=DENY` öffnet sich eine eigene Seite.
+- **Mehrere Replicas:** Schreiben beim Start, bei Änderungen und jede Minute im Wartungs-Task, Entfernen beim Deaktivieren. Health meldet `sidebar` je Replica und die Warnung `sidebar_not_installed`.
+- **Portal-Header:** `frame-ancestors 'self'` und `X-Frame-Options: SAMEORIGIN` statt `'none'`/`DENY`, damit das Overlay funktioniert. Fremde Seiten können das Portal weiter nicht einrahmen.
+- **Build:** `ui/loader.js` wird zur Konstante `_LOADER_JS`, mit Prüfung des Platzhalters und `node --check`.
+- **Tests:** Smoke-Tests 261 je Profil (neu: 14 zur Seitenleiste), Build-Tests 17, Integrationstests mit Browser gegen Open WebUI 0.13.0 und 0.14.0 je 71 von 71. Zusätzlich von Hand geprüft: Neustart einer Replica, `XFRAME_OPTIONS=DENY`, Deaktivieren und Aktivieren über zwei Replicas.
+
 ## 1.0.0 – 2026-12-13 (Stabilisierung)
 
 Umsetzung des pragmatischen Backlogs aus der Aufwand-Nutzen-Bewertung des Security-Reviews: wenige Befunde mit hohem realem Risiko beheben, keine neue Plattform bauen. Keine neuen Tabellen, Spalten oder Valves.

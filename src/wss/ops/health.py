@@ -3,6 +3,7 @@
 from ..core import RECOVERY_AFTER, _STATE, VERSION, log, _now
 from ..db import T, _list
 from ..settings import _settings
+from ..chat import CHAT_API
 
 
 async def _health() -> tuple[int, dict]:
@@ -34,6 +35,9 @@ async def _health() -> tuple[int, dict]:
             warnings.append("revocation_stuck")
     except Exception as e:
         log.warning("self-service: Health ohne Entzugsstatus: %s", e)
+    sidebar = _STATE["sidebar"] or {}
+    if sidebar.get("enabled") and not sidebar.get("installed"):
+        warnings.append("sidebar_not_installed")
     policy = _STATE["policy"]
     if policy and policy["violations"]:
         warnings.append("policy_violations")
@@ -49,6 +53,10 @@ async def _health() -> tuple[int, dict]:
         "policy_violations": len(policy["violations"]) if policy else None,
         "policy_checked_at": policy["checked_at"] if policy else None,
         "maintenance_at": (_STATE["maintenance"] or {}).get("at"),
+        "sidebar": {"enabled": bool(sidebar.get("enabled")), "installed": bool(sidebar.get("installed")),
+                    "sha256": sidebar.get("sha256"), "entry": bool(sidebar.get("entry")),
+                    "chat_links": bool(sidebar.get("chat_links"))},
+        "chat": {"registered": bool(_STATE["chat"]), "api": CHAT_API},  # ab 2.0.0-phase1.2
         "ts": _now(),
     }
     return (503 if problems else 200), body
