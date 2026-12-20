@@ -302,14 +302,15 @@ Ab 0.8.0: Freigabe im Kopie-Modus `mode = copy`, `published_id`, `snapshot`, `sn
 
 ## Vorbild Prune (Classic298)
 
-Übernommen: Routen über `__app__` bei `system.startup.completed` bzw. beim Aktivieren registrieren, eigene Routen vor den SPA-Catch-all stellen, Seite nur nach Sitzungsprüfung ausliefern, bei jedem Aufruf den Aktiv-Status prüfen, veraltete Routen nach Code-Updates entfernen, zustandsändernde Aufrufe nur mit `Authorization: Bearer`.
+Übernommen: Routen über `__app__` bei `system.startup.completed` bzw. beim Aktivieren registrieren, eigene Routen vor den SPA-Catch-all stellen, Seite nur nach Sitzungsprüfung ausliefern, bei jedem Aufruf den Aktiv-Status prüfen, veraltete Routen nach Code-Updates entfernen, zustandsändernde Aufrufe nur mit `Authorization: Bearer` (bis 2.1.0, seitdem Bearer oder gleiche Herkunft).
 
 Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordination zwischen Replicas erledigen atomare Statuswechsel in der Datenbank, siehe [betrieb.md](betrieb.md).
 
 ## Sicherheitskonzept
 
 - **Authentifizierung:** Seite über die Open-WebUI-Sitzung (`get_current_user`), API über `get_verified_user`. Gesperrte Rollen (z. B. `pending`) werden abgewiesen.
-- **CSRF:** Alle `POST`-Aufrufe nur mit `Authorization: Bearer`, nie allein per Cookie.
+- **CSRF:** Zustandsändernde Aufrufe mit `Authorization: Bearer` (Skripte, API-Keys) oder aus dem Browser nur von derselben Herkunft (Fetch Metadata `Sec-Fetch-Site: same-origin`, ohne Fetch Metadata ein `Origin` passend zum Host). Fremde Seiten, Nachbar-Subdomains und abgeschottete Rahmen (`Origin: null`) bekommen `403`. Bis 2.1.0 galt: nie ohne Bearer-Header. Seit Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage, das Portal meldet sich deshalb per HttpOnly-Cookie an. Open WebUI prüft ab 0.14.2 die Herkunft zusätzlich selbst.
+- **Sitzung im Overlay (ab 2.1.1):** Läuft der Zugangstoken (ab Open WebUI 0.14.2 nach 15 Minuten) ab, lässt das Portal die Sitzung über Open WebUI im Elternfenster erneuern und wiederholt den Aufruf einmal. Eingaben im Portal meldet es als Aktivität (`/api/v1/auths/sessions/activity`, Kanal `webui-session`), damit die Abmeldung bei Inaktivität nicht greift, während jemand im Overlay arbeitet. Als eigene Seite führt eine abgelaufene Sitzung über die Startseite.
 - **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Tool- und Skill-Einreichungen entscheiden ausschließlich Admins. Die Liste „Zu prüfen“ zeigt nur die Arten, die die Person entscheiden darf.
 - **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden, auch nicht von Admins (abschaltbar über `allow_self_approval`).
 - **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Bei der Freigabe prüft die Function die Mitgliedschaft erneut. Approver dürfen Zielgruppen nur streichen, erweitern dürfen nur Admins. Öffentliche Freigaben (`anyone`) sind nicht möglich.

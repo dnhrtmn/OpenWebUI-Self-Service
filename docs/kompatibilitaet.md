@@ -2,7 +2,21 @@
 
 Ab 0.8 zusätzlich gegen laufende Instanzen 0.13.0 und 0.14.0 getestet (zwei Replicas, PostgreSQL, Redis), siehe [integrationstests.md](integrationstests.md).
 
-Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
+Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI, ab 2.1.1 zusätzlich gegen `v0.14.3` (Quellcode und laufende Instanz).
+
+## Unterschiede 0.14.0 / 0.14.3
+
+| Thema | 0.14.0 | 0.14.3 | Folge für die Function |
+|---|---|---|---|
+| Token im Browser | `localStorage.token`, dazu HttpOnly-Cookie `token` | kein Token im localStorage (wird beim Laden gelöscht), Zugangstoken im Speicher, HttpOnly-Cookies `token` und `refresh_token` | ab 2.1.1 melden sich Portal und Seitenleiste per Cookie an; 2.1.0 leitet das Portal auf `/` um, der Eintrag in der Seitenleiste fehlt |
+| Lebensdauer Zugangstoken | wie `JWT_EXPIRES_IN` | 15 Minuten (`ACCESS_TOKEN_MAX_AGE`), Erneuerung im Browser über `/api/v1/auths/sessions/refresh/browser` mit Browser-Schlüssel | Portal im Overlay lässt bei `401` über `window.parent.fetch` erneuern und wiederholt einmal; als eigene Seite über die Startseite |
+| CSRF | keine Prüfung durch Open WebUI | Middleware: Schreibaufrufe mit Session-Cookie nur von derselben Herkunft | eigene Prüfung `_require_write_auth` (Bearer oder gleiche Herkunft) passt dazu |
+| Abmeldung bei Inaktivität | gibt es nicht | `BROWSER_SESSION_IDLE_TIMEOUT`, Aktivität über `POST /api/v1/auths/sessions/activity` und Kanal `webui-session` | Portal meldet eigene Eingaben (Eingaben im iframe sieht Open WebUI nicht) |
+| Archivieren | gibt es nicht | `archived_at` am Konto, Events `user.archived`, `user.restored` | offene Anträge archivierter Konten werden zurückgezogen, Archivierte zählen nicht als Prüfende |
+| Neue Rechte | | `features.canvas`, `features.artifacts`, `features.tether`, `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts` | Compliance-Check prüft Tether und das Teilen von Canvas und Artifacts, sobald die Funktion global an ist |
+| Chat-Built-in Tools | `create_tool` | `manage_tool` (über `create_new_tools`, prüft weiter `workspace.tools`) | kein Einfluss: „Tools nur einreichen“ bleibt dicht |
+| Genutzte interne Schnittstellen | | Signaturen unverändert, `Skills.get_skills` mit neuem optionalem `defer_content` | kein Einfluss, Aufruf ohne Argumente |
+| FastAPI | 0.163.2 | 0.163.2 | |
 
 ## Unterschiede 0.13 / 0.14
 
@@ -53,7 +67,10 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI.
 | `open_webui.routers.skills` | `create_new_skill` (Skill-Freigabe) |
 | `open_webui.utils.access_control` | `has_access`, `has_connection_access`, `migrate_access_control`, `fill_missing_permissions` (optional) |
 | `app.state.redis` (optional) | Rate-Limit über alle Replicas |
-| `open_webui.utils.auth` | `bearer_security`, `get_current_user`, `get_verified_user` |
+| `open_webui.utils.auth` | `bearer_security`, `get_current_user`, `get_verified_user` (lesen ohne Header das Cookie `token`) |
+| `open_webui.models.users` (ab 2.1.1) | `Users.get_users_by_user_ids`, Feld `archived_at` (optional, vor 0.14.1 nicht vorhanden) |
+| `open_webui.models.config` (ab 2.1.1) | `Config.get` für `tether.enable`, `canvas.enable`, `artifacts.enable` (Compliance-Check) |
+| Browser (ab 2.1.1) | Cookie `token` (HttpOnly), `POST /api/v1/auths/sessions/activity`, `BroadcastChannel("webui-session")` mit `activity`, `login`, `logout`, `window.parent.fetch` von Open WebUI (erneuert die Sitzung) |
 | `open_webui.utils.plugin` | `extract_frontmatter` (reiner Textparser, optional) |
 | `open_webui.utils.skill_files` | `frontmatter` (YAML-Frontmatter per `safe_load`, optional, sonst eigener Parser) |
 
@@ -70,8 +87,9 @@ Vor jedem Upgrade von Open WebUI:
 7. **Event-Namen (Katalog):** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
 8. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
 9. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?
-10. **Seitenleiste (ab 2.0):** Lädt `index.html` weiterhin `/static/loader.js`, und kopiert `config.py` die Datei beim Start neu? Gibt es in der Seitenleiste noch `#sidebar`, den Link `a[href="/workspace"]` (sonst `/notes`, `#sidebar-search-button`, `#sidebar-new-chat-button`) und den Schalter `button[aria-label^="Open Sidebar"]`? Der Integrationstest mit `--browser` prüft das eingeklappt und ausgeklappt.
-11. **Katalog (ab 2.0):** Heißen die Ressourcentypen in `access_grant` weiterhin `model`, `skill`, `prompt`, `knowledge`, `tool`? Gibt es `get_accessible_resource_ids` noch mit derselben Signatur? Reicht ein Lese-Grant weiterhin, damit Modell, Skill, Prompt-Vorlage, Wissensdatenbank und Tool im Chat erscheinen?
-12. **Chat-Hinweis (ab 2.0.0-phase1.2):** Erscheint die Karte aus dem Ereignis `embeds` weiterhin an der Antwort (Container-ID endet auf `-embeds-container`), und öffnet „Zugriff beantragen“ das Overlay? Bekommen Filter weiterhin `__request__`, `__model__` und `__metadata__.task`, Actions weiterhin `__request__` und `__event_call__`? Zeigt `Chat.svelte` das Ereignis `request:elicitation` weiterhin mit `ElicitationDialog` an, liest es `requestedSchema` (camelCase) mit `oneOf`, und liefert es `{action, content}` zurück? Sonst Action-Valve `form = simple`. Wird der Systemprompt des Modells weiterhin vor eine vorhandene Systemnachricht gesetzt (`add_or_update_system_message`), statt sie zu ersetzen?
-13. **Integrationstest:** `tests/integration/run_integration.py` gegen die neue Version in der Testumgebung, siehe [integrationstests.md](integrationstests.md).
-14. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.
+10. **Anmeldung im Browser (ab 2.1.1):** Setzt Open WebUI weiterhin das HttpOnly-Cookie `token` bei jeder Erneuerung (`utils/sessions.py`, `set_browser_cookies`), und liest `get_current_user` es ohne Authorization-Header? Gibt es `POST /api/v1/auths/sessions/activity`, den Kanal `webui-session` mit `activity`/`login`/`logout` und den fetch-Wrapper im Root-Layout, der bei `401` erneuert? Lässt die CSRF-Middleware (`utils/asgi_middleware.py`) Schreibaufrufe mit `Sec-Fetch-Site: same-origin` durch?
+11. **Seitenleiste (ab 2.0):** Lädt `index.html` weiterhin `/static/loader.js`, und kopiert `config.py` die Datei beim Start neu? Gibt es in der Seitenleiste noch `#sidebar`, den Link `a[href="/workspace"]` (sonst `/notes`, `#sidebar-search-button`, `#sidebar-new-chat-button`) und den Schalter `button[aria-label^="Open Sidebar"]`? Der Integrationstest mit `--browser` prüft das eingeklappt und ausgeklappt.
+12. **Katalog (ab 2.0):** Heißen die Ressourcentypen in `access_grant` weiterhin `model`, `skill`, `prompt`, `knowledge`, `tool`? Gibt es `get_accessible_resource_ids` noch mit derselben Signatur? Reicht ein Lese-Grant weiterhin, damit Modell, Skill, Prompt-Vorlage, Wissensdatenbank und Tool im Chat erscheinen?
+13. **Chat-Hinweis (ab 2.0.0-phase1.2):** Erscheint die Karte aus dem Ereignis `embeds` weiterhin an der Antwort (Container-ID endet auf `-embeds-container`), und öffnet „Zugriff beantragen“ das Overlay? Bekommen Filter weiterhin `__request__`, `__model__` und `__metadata__.task`, Actions weiterhin `__request__` und `__event_call__`? Zeigt `Chat.svelte` das Ereignis `request:elicitation` weiterhin mit `ElicitationDialog` an, liest es `requestedSchema` (camelCase) mit `oneOf`, und liefert es `{action, content}` zurück? Sonst Action-Valve `form = simple`. Wird der Systemprompt des Modells weiterhin vor eine vorhandene Systemnachricht gesetzt (`add_or_update_system_message`), statt sie zu ersetzen?
+14. **Integrationstest:** `tests/integration/run_integration.py` gegen die neue Version in der Testumgebung, siehe [integrationstests.md](integrationstests.md).
+15. **Dev-System:** Upgrade einspielen, Log auf `bereit unter` und auf die Meldung `Core-Handler create_new_knowledge nicht gefunden` prüfen, Health-Endpunkt muss `ok` liefern, Abnahmetest aus [installation.md](installation.md#5-abnahmetest) durchführen.

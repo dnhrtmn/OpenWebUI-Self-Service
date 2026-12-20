@@ -10,7 +10,7 @@ from ..settings import _kind_enabled, _settings
 from ..access import (
     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types,
 )
-from ..security import _audit, _rate_limit, _require_bearer
+from ..security import _audit, _rate_limit, _require_write_auth
 from ..items import _get_item
 from ..analysis.tool import _analyze_tool
 from ..analysis.skill import _analyze_skill
@@ -82,7 +82,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/tools/analyze", include_in_schema=False)
     async def analyze(request: Request, body: AnalyzeBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "analyze", v)
         if len(body.content.encode()) > int(v["tool_max_kb"]) * 1024:
@@ -91,7 +91,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/skills/analyze", include_in_schema=False)
     async def analyze_skill(request: Request, body: SkillAnalyzeBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "analyze", v)
         files, _meta = await _skill_files_for(user, body.source_skill_id, body.content, v)
@@ -99,7 +99,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests", include_in_schema=False)
     async def create(request: Request, body: RequestBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "write", v)
         if not _kind_enabled(body.kind, v):
@@ -192,7 +192,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/approve", include_in_schema=False)
     async def approve(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _load_for_decision(req_id, user, v)
         done = await _approve(request, user, rec, body.comment, body.audience, v, confirm=body.confirm)
@@ -200,7 +200,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/reject", include_in_schema=False)
     async def reject(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _load_for_decision(req_id, user, v)
         await _reject(user, rec, body.comment, v)
@@ -208,7 +208,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/withdraw", include_in_schema=False)
     async def withdraw(request: Request, req_id: str, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         rec = await _get(req_id)
         if rec is None or rec["user_id"] != user.id:
             raise HTTPException(status_code=404)

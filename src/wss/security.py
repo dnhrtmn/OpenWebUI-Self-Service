@@ -1,19 +1,37 @@
-"""Bearer-Pflicht für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit."""
+"""Herkunftsprüfung für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit."""
 
 import hashlib
 import json
 import time
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
 from .core import _RATE, SOURCE, log, _now
 
 
-def _require_bearer(request: Request) -> None:
-    # CSRF-Härtung wie bei Prune: zustandsändernde Aufrufe nie nur per Cookie.
-    if not request.headers.get("authorization", "").lower().startswith("bearer "):
-        raise HTTPException(status_code=403, detail="Bearer token required")
+def _same_origin(request: Request) -> bool:
+    """Kommt der Aufruf aus einer Seite derselben Herkunft? Fetch Metadata wie Open WebUI ab 0.14.2
+    (utils/sessions.same_origin). Sec-Fetch-Site und Origin setzt der Browser, Skripte können sie nicht fälschen."""
+    site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    if site == "same-origin" and origin != "null":
+        return True
+    if site or not origin or origin == "null":
+        return False
+    # Browser ohne Fetch Metadata: Origin muss zum Host passen, unter dem die Anfrage ankam.
+    return urlsplit(origin).netloc.lower() == (request.headers.get("host") or "").strip().lower()
+
+
+def _require_write_auth(request: Request) -> None:
+    # CSRF-Härtung für zustandsändernde Aufrufe: mit Bearer-Header (Skripte, API-Keys) oder aus dem Browser
+    # nur von derselben Herkunft. Seit Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage,
+    # das Portal meldet sich per Cookie an. Bis 2.1.0 galt: nie ohne Bearer-Header.
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return
+    if not _same_origin(request):
+        raise HTTPException(status_code=403, detail="Invalid request origin")
 
 
 def _audit(action: str, rec: dict, actor, **extra) -> None:

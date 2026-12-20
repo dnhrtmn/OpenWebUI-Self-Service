@@ -109,6 +109,27 @@ for key, name in [("anna", "Anna Antrag"), ("bernd", "Bernd Approver"), ("dora",
     people[key] = {"id": r.json()["id"], "email": email}
 tok = {k: signin(A if i % 2 == 0 else B, v["email"], PW) for i, (k, v) in enumerate(people.items())}
 tok["admin"] = adm
+OWUI_VERSION = get(A, "/api/version").json().get("version", "0")
+# Ab Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage; die Oberfläche braucht eine echte
+# Browser-Sitzung (Cookies token und refresh_token). Davor reichte es, Cookie und localStorage zu setzen.
+UI_LOGIN = tuple(int(x) for x in re.findall(r"\d+", OWUI_VERSION)[:3]) >= (0, 14, 2)
+print(f"Open WebUI {OWUI_VERSION}, Anmeldung im Browser {'über das Formular' if UI_LOGIN else 'per Cookie und localStorage'}")
+
+
+def browser_page(ctx, base, who):
+    """Neue Seite mit angemeldeter Person, ab 0.14.2 über das Anmeldeformular."""
+    if UI_LOGIN:
+        pg = ctx.new_page()
+        pg.goto(base + "/auth", wait_until="domcontentloaded")
+        pg.fill("input#email", people[who]["email"])
+        pg.fill("input#password", PW)
+        pg.press("input#password", "Enter")
+        pg.wait_for_url(lambda u: "/auth" not in u, timeout=20000)
+        return pg
+    host = base.split("//", 1)[1].split(":")[0]
+    ctx.add_cookies([{"name": "token", "value": tok[who], "domain": host, "path": "/"}])  # Seite prüft das Cookie
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(tok[who])});")
+    return ctx.new_page()
 
 
 def group(name, members, permissions=None):
@@ -501,13 +522,12 @@ if V20:
             br = pw.chromium.launch(executable_path=args.browser, args=["--no-sandbox", "--no-proxy-server"])
             for name, base in (("A", A), ("B", B)):
                 ctx = br.new_context(viewport={"width": 1400, "height": 900})
-                host = base.split("//", 1)[1].split(":")[0]
-                ctx.add_cookies([{"name": "token", "value": tok["anna"], "domain": host, "path": "/"}])
-                ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(tok['anna'])});")
-                pg = ctx.new_page()
-                pg.goto(base + "/", wait_until="domcontentloaded")
                 ok_entry = ok_overlay = ok_close = False
+                acts = []
                 try:
+                    pg = browser_page(ctx, base, "anna")
+                    pg.on("request", lambda rq: acts.append(rq.method) if rq.url.endswith("/auths/sessions/activity") else None)
+                    pg.goto(base + "/", wait_until="domcontentloaded")
                     pg.wait_for_selector("[data-wss-entry]", timeout=20000)
                     ok_entry = pg.eval_on_selector("[data-wss-entry]", "e => e.innerText.includes('Plugins') || "
                                                    "!!e.querySelector('[aria-label=\\'Plugins\\']')")  # eingeklappt: nur Icon
@@ -516,6 +536,11 @@ if V20:
                     frame.locator("section[data-tab='plugins']:not([hidden]) h2").wait_for(timeout=20000)
                     ok_overlay = frame.locator("section[data-tab='plugins'] h2").inner_text() == "Plugins"
                     pg.screenshot(path=f"/tmp/wss-sidebar-{name}.png")
+                    if UI_LOGIN:  # Eingaben im Overlay melden sich als Aktivität (Abmeldung bei Inaktivität)
+                        frame.locator("section[data-tab='plugins'] h2").click()
+                        pg.wait_for_timeout(1500)
+                        check(f"Seitenleiste {name} im Browser: ohne Token im localStorage, Aktivität aus dem Overlay gemeldet",
+                              pg.evaluate("localStorage.getItem('token')") is None and "POST" in acts, acts)
                     frame.locator("body").press("Escape")
                     pg.wait_for_selector("[data-wss-overlay]", state="detached", timeout=5000)
                     ok_close = True
@@ -625,10 +650,7 @@ if V20:
             try:
                 for who, base in (("dora", B), ("ines", A)):
                     ctx = br.new_context(viewport={"width": 1280, "height": 900})
-                    host = base.split("//", 1)[1].split(":")[0]
-                    ctx.add_cookies([{"name": "token", "value": tok[who], "domain": host, "path": "/"}])  # Seite prüft das Cookie
-                    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(tok[who])});")
-                    pg = ctx.new_page()
+                    pg = browser_page(ctx, base, who)
                     pg.goto(base + P, wait_until="domcontentloaded")
                     if who == "dora":
                         pg.wait_for_selector("#pl-list button.tile", timeout=20000)

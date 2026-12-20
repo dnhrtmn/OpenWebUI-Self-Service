@@ -86,9 +86,22 @@ async def _can_decide(user, rec: dict, v: dict) -> bool:
     return _can_decide_ctx(await _decide_ctx(user, v), rec, v)
 
 
+async def _without_archived(ids: set[str]) -> set[str]:
+    """Archivierte Konten (Open WebUI ab 0.14.1) bleiben in ihren Gruppen, können sich aber nicht mehr anmelden.
+    Als Prüfende und Empfänger:innen zählen sie nicht, sonst fiele z. B. der Rückfall auf die Admins weg."""
+    if not ids:
+        return ids
+    try:
+        users = await Users.get_users_by_user_ids(list(ids))
+    except Exception as e:
+        log.debug("self-service: Archivstatus nicht lesbar: %s", e)
+        return ids
+    return ids - {u.id for u in users if getattr(u, "archived_at", None)}
+
+
 async def _group_member_ids(gid: str) -> set[str]:
     try:
-        return set(await Groups.get_group_user_ids_by_id(gid))
+        return await _without_archived(set(await Groups.get_group_user_ids_by_id(gid)))
     except Exception:
         log.warning("self-service: Gruppe %s nicht lesbar", gid)
         return set()
@@ -132,14 +145,15 @@ async def _approver_user_ids(v: dict) -> set[str]:
             ids.update(await Groups.get_group_user_ids_by_id(gid))
         except Exception:
             log.warning("self-service: Approver-Gruppe %s nicht lesbar", gid)
-    return ids
+    return await _without_archived(ids)
 
 
 async def _admin_user_ids() -> set[str]:
     try:
         res = await Users.get_users(filter={"roles": ["admin"]}, limit=500)
         users = res.get("users", []) if isinstance(res, dict) else res
-        return {u["id"] if isinstance(u, dict) else u.id for u in users}
+        return {u["id"] if isinstance(u, dict) else u.id for u in users
+                if not (u.get("archived_at") if isinstance(u, dict) else getattr(u, "archived_at", None))}
     except Exception as e:
         log.warning("self-service: Admins nicht lesbar: %s", e)
         return set()

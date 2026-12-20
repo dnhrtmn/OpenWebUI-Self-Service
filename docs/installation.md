@@ -127,6 +127,7 @@ Für den Kopie-Modus zusätzlich ein Service-Konto anlegen (Admin-Panel → Benu
 | `enable_share`, `enable_tool`, `enable_skill` | Antragsarten nach Bedarf ein- oder ausschalten |
 | `share_types` | `model` (Skills laufen über die Einreichung) |
 | `author_group_ids` | IDs der Modell- und Skill-Autorengruppen (für den Compliance-Check) |
+| `policy_exempt_permissions` | leer lassen; nur bewusst freigegebene Rechte aus Open WebUI 0.14.1 eintragen, z. B. `sharing.canvas` |
 | `share_drift_action` | `revoke` (Standard) oder `notify` |
 | `share_mode` | `copy` (Standard ab 0.8): veröffentlichte Kopie, Original bleibt privat |
 | `publisher_user_id` | ID eines Service-Kontos als Owner der Kopien (Schritt 1) |

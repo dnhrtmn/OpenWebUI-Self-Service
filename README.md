@@ -13,7 +13,7 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 2.1.0: Katalog „Plugins“ mit Eintrag in der Seitenleiste (Phase 1 des Plans für Version 2), Konnektor-Hinweis im Chat ([docs/chat-hinweis.md](docs/chat-hinweis.md)) und Plugin Discovery im Chat ([docs/discovery.md](docs/discovery.md)). Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210), Sicherheit: [docs/sicherheit.md](docs/sicherheit.md). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 100 von 100 Prüfungen mit 2.1.0 bestanden ([docs/integrationstests.md](docs/integrationstests.md)); Chat-Hinweis und Discovery dort noch nicht aufgenommen, von Hand in Open WebUI 0.14.0 geprüft. Smoke-Tests gegen nachgebaute Schnittstellen (422 bzw. 423 Checks je Profil) und CI bei jedem Push.
+> **Status:** Version 2.1.1: Pflicht für Open WebUI ab 0.14.2 (Anmeldung per Cookie, [docs/betrieb.md](docs/betrieb.md#update-auf-211-open-webui-ab-0142)), mit 0.14.3 und 0.14.0 im Integrationstest geprüft (102 bzw. 100 von 100). Version 2.1.0: Katalog „Plugins“ mit Eintrag in der Seitenleiste (Phase 1 des Plans für Version 2), Konnektor-Hinweis im Chat ([docs/chat-hinweis.md](docs/chat-hinweis.md)) und Plugin Discovery im Chat ([docs/discovery.md](docs/discovery.md)). Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210), Sicherheit: [docs/sicherheit.md](docs/sicherheit.md). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 100 von 100 Prüfungen mit 2.1.0 bestanden ([docs/integrationstests.md](docs/integrationstests.md)); Chat-Hinweis und Discovery dort noch nicht aufgenommen, von Hand in Open WebUI 0.14.0 geprüft. Smoke-Tests gegen nachgebaute Schnittstellen (422 bzw. 423 Checks je Profil) und CI bei jedem Push.
 
 ## Warum so und nicht nativ?
 
@@ -46,6 +46,7 @@ Details: [docs/architektur.md](docs/architektur.md).
 |---|---|---|
 | 0.13.x | unterstützt | Zielgruppen nur Gruppen |
 | 0.14.0 | unterstützt | Zielgruppen Gruppen und Teams |
+| 0.14.1 bis 0.14.3 | unterstützt ab 2.1.1 | ab 0.14.2 kein Token mehr im localStorage: mit 2.1.0 bleiben Portal und Seitenleiste leer |
 | < 0.10 | nicht möglich | Event-Functions gibt es erst ab 0.10.0 |
 
 Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).

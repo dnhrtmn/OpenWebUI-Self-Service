@@ -17,6 +17,8 @@ env_vars() {
   export OFFLINE_MODE=true HF_HUB_OFFLINE=1 RAG_EMBEDDING_MODEL_AUTO_UPDATE=false RAG_EMBEDDING_ENGINE=openai
   export RAG_OPENAI_API_BASE_URL=http://127.0.0.1:9/v1 ENABLE_OLLAMA_API=false ENABLE_OPENAI_API=false
   export ENABLE_VERSION_UPDATE_CHECK=false ENV=prod
+  # ab 0.14.2: Tokens der Test-Clients (Anmeldung per API) gelten sonst nur 15 Minuten; ältere Versionen ignorieren das
+  export ACCESS_TOKEN_MAX_AGE=${ACCESS_TOKEN_MAX_AGE:-4h}
 }
 
 replica() {  # A|B Port

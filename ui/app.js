@@ -1,6 +1,8 @@
 (function(){
 const P=__PREFIX_JSON__;
-const token=localStorage.getItem('token');
+// Anmeldung über das Cookie von Open WebUI (gleiche Herkunft, ab 2.1.1). Seit Open WebUI 0.14.2 liegt im Browser
+// kein Token mehr im localStorage; das HttpOnly-Cookie "token" setzt Open WebUI bei jeder Erneuerung neu.
+const EMBEDDED=window.self!==window.top;
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
 const HEALTH={valves_invalid:'Valves ung\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\u00fcr Wissensdatenbanken nicht gefunden, Guard m\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
@@ -9,9 +11,22 @@ const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
 let me=null,items=[],current='mine',conns=[],focusConn='',focusEntry='';
-async function api(path,opts){
+// Zugangstoken leben ab Open WebUI 0.14.2 nur 15 Minuten. Im Overlay erneuert Open WebUI die Sitzung über den
+// eigenen fetch-Wrapper im Elternfenster; ein Aufruf darüber setzt auch das Cookie neu. Als eigene Seite geht das
+// nicht (dafür braucht es den Browser-Schlüssel von Open WebUI), dann führt der Weg über die Startseite.
+async function renew(){
+  if(!EMBEDDED)return false;
+  try{await window.parent.fetch('/api/v1/auths/',{cache:'no-store'});return true;}catch(e){return false;}
+}
+function relogin(){
+  if(EMBEDDED){try{window.top.location.reload();return;}catch(e){}}
+  location.href='/';
+}
+async function api(path,opts,retried){
   opts=opts||{};
-  const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
+  const r=await fetch(P+'/api'+path,Object.assign({},opts,{credentials:'same-origin',headers:{'Content-Type':'application/json'}}));
+  if(r.status===401&&!retried&&await renew())return api(path,opts,true);
+  if(r.status===401){relogin();throw new Error('Sitzung abgelaufen, bitte neu anmelden.');}
   const d=await r.json().catch(function(){return {};});
   if(!r.ok) throw new Error(typeof d.detail==='string'?d.detail:('HTTP '+r.status));
   return d;
@@ -635,23 +650,39 @@ function lookFont(v){v=typeof v==='string'?v.replace(/[\u0000-\u001f\u007f]/g,''
 function lookScale(v){const n=parseFloat(v);if(n>=0.5&&n<=3)document.documentElement.style.setProperty('--app-text-scale',String(n));}
 function lookTheme(dark){document.documentElement.classList.add(dark?'dark':'light');}
 async function look(){
-  let src=null;try{if(window.self!==window.top)src=window.parent.document.documentElement;}catch(e){}
+  let src=null;try{if(EMBEDDED)src=window.parent.document.documentElement;}catch(e){}
   if(src){const cs=getComputedStyle(src),f=cs.getPropertyValue('--app-font-family').trim(),sc=cs.getPropertyValue('--app-text-scale').trim();
     if(f)document.documentElement.style.setProperty('--app-font-family',f);lookScale(sc);
     if(src.classList.contains('dark'))lookTheme(true);else if(src.classList.contains('light'))lookTheme(false);return;}
   let t='';try{t=localStorage.getItem('theme')||'';}catch(e){}
   if(t==='light')lookTheme(false);else if(t==='dark'||t==='oled-dark')lookTheme(true);
-  try{const r=await fetch('/api/v1/users/user/settings',{headers:{Authorization:'Bearer '+token}});
+  try{const r=await fetch('/api/v1/users/user/settings',{credentials:'same-origin'});
     if(r.ok){const ui=((await r.json())||{}).ui||{};lookFont(ui.fontFamily);lookScale(ui.textScale);}}catch(e){}
 }
 look();
 // Im Overlay aus der Seitenleiste (ab 2.0): kein Rücklink, Esc schließt das Overlay.
-if(window.self!==window.top){
+if(EMBEDDED){
   document.body.classList.add('embedded');
   document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
 }
+// Abmeldung bei Inaktivität (Open WebUI ab 0.14.2, BROWSER_SESSION_IDLE_TIMEOUT): Open WebUI zählt nur Eingaben im
+// eigenen Fenster, Eingaben im Portal sieht es nicht. Wie Open WebUI selbst höchstens alle 30 Sekunden melden und
+// die anderen Fenster über den Kanal "webui-session" informieren. Ab- und Anmeldung in einem anderen Tab gelten auch hier.
+(function(){
+  const GAP=30000;let last=-Infinity,off=false,bc=null;
+  try{bc=new BroadcastChannel('webui-session');
+    bc.onmessage=function(e){if(e.data==='logout')relogin();else if(e.data==='login')location.reload();};}catch(e){}
+  async function seen(ev){
+    if(off||!ev.isTrusted||document.hidden)return;
+    const now=performance.now();if(now-last<GAP)return;last=now;
+    try{const r=await fetch('/api/v1/auths/sessions/activity',{method:'POST',credentials:'same-origin',cache:'no-store'});
+      if(r.status===404||r.status===405){off=true;return;}  // Open WebUI vor 0.14.2: keine Abmeldung bei Inaktivität
+      if(r.ok&&bc)bc.postMessage('activity');
+    }catch(e){last=now-GAP+1000;}
+  }
+  ['pointerdown','keydown','wheel','touchmove'].forEach(function(t){window.addEventListener(t,seen,{capture:true,passive:true});});
+})();
 (async function(){
-  if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
     const plugins=!!document.querySelector('#tabs button[data-tab="plugins"]');

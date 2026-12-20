@@ -115,6 +115,17 @@ Von 1.0.0 aus:
 5. Offene Zugriffsanträge zählen gegen `max_open_requests_per_user` (Standard 3). Für den Pilot ggf. erhöhen.
 6. Die Header der Portalseite ändern sich von selbst (`frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`, `font-src 'self'`). Setzt ein Proxy davor eigene Header, siehe [Seitenleiste](#seitenleiste-plugins-ab-20) unter „Einbetten verboten“.
 
+### Update auf 2.1.1 (Open WebUI ab 0.14.2)
+
+Pflicht vor dem Upgrade von Open WebUI auf 0.14.2 oder neuer. Ab 0.14.2 legt Open WebUI im Browser kein Token mehr im localStorage ab. Mit 2.1.0 leitet das Portal dann sofort auf `/` um, und der Eintrag in der Seitenleiste erscheint nicht. 2.1.1 läuft auch mit Open WebUI 0.13 und 0.14.0. Keine neuen Tabellen oder Spalten.
+
+1. **Event-Function** aktualisieren und alle Replicas neu starten. Health meldet `"version": "2.1.1"`.
+2. **Anmeldung:** Portal und Seitenleiste melden sich per HttpOnly-Cookie von Open WebUI an. Schreibende Aufrufe ohne Bearer-Header müssen von derselben Herkunft kommen (Fetch Metadata). Skripte mit Bearer-Header oder API-Key laufen unverändert.
+3. **Proxy:** nginx reicht `Host` unverändert durch (`proxy_set_header Host $host;`), sonst lehnt die Herkunftsprüfung Browser ohne Fetch Metadata ab. Moderne Browser senden `Sec-Fetch-Site` und sind davon nicht betroffen.
+4. **Abmeldung bei Inaktivität:** Mit `BROWSER_SESSION_IDLE_TIMEOUT` meldet das Portal Eingaben als Aktivität, Arbeit im Overlay meldet also niemanden ab.
+5. **Compliance-Check:** Er kennt jetzt die Rechte aus Open WebUI 0.14.1 (`features.tether`, `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts`). Gemeldet werden sie nur, wenn die Funktion global an ist (`ENABLE_TETHER`, `ENABLE_CANVAS`, `ENABLE_ARTIFACTS`). Bewusst freigegebene Rechte trägt man im neuen Valve `policy_exempt_permissions` ein.
+6. **Archivierte Konten:** Offene Anträge archivierter Personen werden beim Event `user.archived` zurückgezogen (Begründung „Konto archiviert“), die stündliche Wartung fängt verpasste Events ab. Archivierte zählen nicht mehr als Prüfende, damit der Rückfall auf die Admins greift.
+
 ## Migrationen ohne DDL zur Laufzeit
 
 Standardmäßig legt die Function ihre Tabellen und Indizes beim Start selbst an. Wer das nicht möchte:
@@ -130,7 +141,7 @@ Bei jedem Update der Function das Skript aus der neuen Version erneut einspielen
 Jede Replica führt die Wartung selbst aus (jede Minute die Seitenleiste, alle 10 Minuten Abgleich, stündlich der Rest). Sofort ausführen: Reiter „Betrieb“ → „Wartung jetzt ausführen“ oder `POST /self-service/api/admin/maintenance`. Die Antwort zählt, was passiert ist:
 
 ```json
-{"reconciled": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0, "purged": 12}
+{"reconciled": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0, "purged": 12, "archived_closed": 0}
 ```
 
 ## Katalog „Plugins“ (ab 2.0)

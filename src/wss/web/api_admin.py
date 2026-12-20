@@ -10,7 +10,7 @@ from ..core import _STATE, _now
 from ..db import T, T_RESP, _count
 from ..settings import _kind_enabled, _settings
 from ..access import _audience_names, _responsibilities
-from ..security import _audit, _require_bearer
+from ..security import _audit, _require_write_auth
 from ..connectors import _catalog
 from ..ops.policy import _policy_check
 from ..ops.maintenance import _maintenance_once
@@ -38,7 +38,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
     async def admin_policy_check(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         v, _ = await _settings()
@@ -62,7 +62,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
     async def set_responsibility(request: Request, body: ResponsibilityBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         names = await _audience_names()
@@ -84,7 +84,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/maintenance", include_in_schema=False)
     async def admin_maintenance(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         v, _ = await _settings()

@@ -168,6 +168,7 @@ Die Function prüft die Standardrechte und jede Gruppe gegen diese Policy:
 | `workspace.tools`, `workspace.tools_import`, `sharing.models`, `sharing.public_models`, `sharing.knowledge`, `sharing.public_knowledge`, `sharing.tools`, `sharing.public_tools`, `sharing.skills`, `sharing.public_skills` | niemanden außer Admins |
 | `workspace.models`, `workspace.models_import`, `workspace.skills`, `workspace.skills_import` | Gruppen aus `author_group_ids` |
 | `workspace.knowledge` | Gruppe aus `maintainer_group_id` und Approver-Gruppen |
+| `features.tether` (umgeht Konnektor-Katalog und Freigabe), `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts` (ab 2.1.1, Open WebUI ab 0.14.1) | niemanden außer Admins, solange die Funktion global an ist; Ausnahmen über `policy_exempt_permissions` |
 
 Zeitpunkte: beim Start (spätestens nach 30 Sekunden), stündlich, bei `user.permissions_updated`, `group.updated` und `group.created` sowie per Knopf im Reiter „Betrieb“. Ändert sich die Liste der Abweichungen, erhalten alle Admins genau eine Inbox-Nachricht und das Log eine Warnung. Der Health-Endpunkt zeigt die Anzahl.
 

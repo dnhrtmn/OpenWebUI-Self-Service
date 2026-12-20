@@ -10,7 +10,7 @@ from ..sidebar import _sidebar_label
 from ..access import (
     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
 )
-from ..security import _audit, _require_bearer
+from ..security import _audit, _require_write_auth
 from ..items import _owned_items
 from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
 from ..kinds.share import _release_id, _release_meta, _release_of
@@ -69,7 +69,7 @@ def _routes_portal(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/connectors/meta", include_in_schema=False)
     async def connector_meta(request: Request, body: ConnectorMetaBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if not _is_admin_reviewer(user):
             raise HTTPException(status_code=403, detail="Nur Admins pflegen den Katalog.")
         conns = await _connections()

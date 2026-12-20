@@ -6,10 +6,13 @@
 
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
-| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
+| 0.14.3 | 2 Replicas, PostgreSQL 16, Redis 7 | 102 von 102 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026). Anmeldung im Browser über das Formular, kein Token im localStorage, Aktivität aus dem Overlay gemeldet |
+| 0.14.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026; ebenso 2.1.0 am 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 | 0.13.0 | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 
-In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
+In den Server-Logs beider Läufe: keine Fehler der Function. Mit 2.1.1 gegen 0.14.3 meldet der Compliance-Check auf der frischen Instanz `features.tether` in den Standardrechten, weil Tether dort ab Werk an ist. Das ist gewollt. 0.13.0 ist mit 2.1.1 nur über den Smoke-Test (Profil 0.13) geprüft.
+
+In den Server-Logs der Läufe mit 2.1.0: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
 
 ## Was geprüft wird
 
@@ -18,6 +21,7 @@ In den Server-Logs beider Läufe: keine Fehler der Function. Die einzigen Fehler
 - **Guard:** nativer Dialog auf B wird zum Antrag, Freigabe auf A, Owner und Lesezugriff der Wissensdatenbank, Approver legen nativ an.
 - **Gleichzeitigkeit:** 8 parallele Anträge über A und B gegen das Limit (Advisory Lock), gleiche Tool-ID von zwei Personen gleichzeitig (Unique-Index).
 - **Echte Core-Handler:** Skill über `create_new_skill` mit Bestätigungspflicht. Tool ab 1.0: Annahme legt nichts an (bis 0.9 `create_new_tools`).
+- **Ab 2.1.1, Open WebUI ab 0.14.2:** Anmeldung im Browser über das Formular statt Cookie und localStorage, danach kein Token im localStorage. Ein Klick im Portal-Overlay meldet sich als Aktivität (`POST /api/v1/auths/sessions/activity`). Hinzufügen aus dem Katalog im Browser läuft per Cookie und gleicher Herkunft.
 - **Ab 2.0 (Spike):** Block in `/static/loader.js` auf beiden Replicas, Health je Replica, `/api/me` mit `plugins`, Header für das Overlay. Mit `--browser /pfad/zu/chrome` (Playwright) zusätzlich im echten Browser: Eintrag „Plugins“ in der Seitenleiste, Klick öffnet das Overlay mit dem Portal, Esc schließt es, auf A und B. Lokal bekommt jede Replica ein eigenes `STATIC_DIR` wie in Containern.
 - **Katalog (ab 2.0):** Anbietergruppe mit eigener Person, Admin legt Modell, Prompt-Vorlage und Wissensdatenbank über die echte API an. Kandidaten nur geprüfter Modelle, Einträge für alle vier Inhaltstypen über A und B, Sichtbarkeit je Gruppe, Stand „hinzugefügt“ bei vorhandenem Konnektor-Zugriff, Details ohne Systemprompt. Antrag auf B, Freigabe durch die Anbieterin auf A (zentrale Approver `403`), danach echte Grants: Modell lesbar, Prompt-Vorlage für die Gruppe lesbar und für andere nicht, Wissensdatenbank lesbar, Konnektor über die Art `connector` mit Grant in der Verbindung. Eintrag zwischenzeitlich Entwurf: Freigabe `409`. Regressionen aus dem Code-Review: Gruppe außerhalb der Sichtbarkeit `400` (S01), Antrag wandert mit dem Wechsel der Anbietergruppe über beide Replicas (S02), über die API geänderte Prompt-Vorlage markiert den Eintrag, Speichern nur mit erneuter Prüfung (S03), Konnektor-Antrag aus dem Katalog nach Löschen des Eintrags `409` (S04), `/api/sidebar` auf beiden Replicas. Läuft gegen eine Datenbank mit Katalog aus 2.0.0-phase1, ergänzt die Function die neuen Spalten. Mit `--browser`: Kacheln, Details mit Beschreibung, Hinzufügen über die Oberfläche, Reiter „Katalog pflegen“ mit Formular.
 - **Ab 1.0:** vier Konnektor-Freigaben gleichzeitig auf beiden Replicas ohne verlorenen Grant, zwei Entzüge gleichzeitig, abgebrochener Entzug wird von der Wartung fortgesetzt, vorab angelegte Modellkopie wird abgewiesen (S29), Prüfliste aus PostgreSQL ohne Code.

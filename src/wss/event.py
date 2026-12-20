@@ -13,6 +13,7 @@ from .sidebar import _sidebar_sync
 from .chat import _chat_register, _chat_reset
 from .ops.drift import _check_connector_grants, _check_share_drift
 from .ops.policy import _policy_check
+from .ops.archived import _close_archived_requests
 from .ops.maintenance import _start_maintenance
 from .web.mount import _mount
 
@@ -63,6 +64,7 @@ class Event:
         author_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs, die eigene Modelle und Skills bauen dürfen (für den Compliance-Check).")
         share_drift_action: Literal["revoke", "notify"] = Field(default="revoke", description="Geteiltes Modell/Skill nach der Freigabe geändert: revoke = Freigabe entziehen, notify = nur melden.")
         policy_check: bool = Field(default=True, description="Standardrechte und Gruppen stündlich und bei Änderungen gegen die Rechte-Policy prüfen.")
+        policy_exempt_permissions: str = Field(default="", description="Ab 2.1.1: Kommagetrennte Rechte, die der Compliance-Check nicht meldet, weil sie bewusst freigegeben sind. Nur für features.tether, sharing.canvas, sharing.public_canvas, sharing.artifacts und sharing.public_artifacts.")
         skill_allowed_extensions: str = Field(default=".md,.txt,.py,.json,.yaml,.yml,.csv", description="Erlaubte Dateiendungen in Skills, kommagetrennt.")
         skill_allow_binary: bool = Field(default=False, description="Binärdateien in Skills zulassen (Inhalt nicht prüfbar).")
         skill_max_files: int = Field(default=50, ge=1, description="Maximale Anzahl Dateien je Skill.")
@@ -112,9 +114,10 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
     servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
     policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
                      ev("GROUP_CREATED", "group.created")}
+    user_archived = ev("USER_ARCHIVED", "user.archived")  # ab Open WebUI 0.14.1
     if name == servers_upd:  # Chat-Hinweis: Verbindungen geändert, Index sofort neu aufbauen
         _chat_reset()
-    if name not in {model_upd, skill_upd, servers_upd} | policy_events:
+    if name not in {model_upd, skill_upd, servers_upd, user_archived} | policy_events:
         return
     try:
         v, active = await _settings()
@@ -126,5 +129,7 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
             await _check_connector_grants(v)
         elif name in policy_events and v.get("policy_check", True):
             await _policy_check(v)
+        elif name == user_archived and subject_id:
+            await _close_archived_requests(subject_id)
     except Exception as e:
         log.warning("self-service: Prüfung nach %s fehlgeschlagen: %s", name, e)

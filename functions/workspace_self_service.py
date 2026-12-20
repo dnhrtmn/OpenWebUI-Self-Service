@@ -1,7 +1,7 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 2.1.0
+version: 2.1.1
 required_open_webui_version: 0.13.0
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste und Karten im Chat (mit Filter und Tool). Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
@@ -52,7 +52,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   db.py           Tabellen, Migration, atomare Zustandswechsel
 #   settings.py     Valves, Präfix, Antragsarten an/aus
 #   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
-#   security.py     Bearer-Pflicht, Audit, Hashes, Rate-Limit
+#   security.py     Herkunftsprüfung, Audit, Hashes, Rate-Limit
 #   items.py        eigene Modelle und Skills
 #   connectors.py   Konnektoren und Katalog
 #   catalog.py      Katalog „Plugins“: Einträge, Sichtbarkeit, Pflegerechte (ab 2.0)
@@ -65,7 +65,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   kinds/          Fachlogik je Antragsart
 #   approval.py     Freigeben und Ablehnen
 #   recert.py       Rezertifizierung von Konnektor-Zugriffen
-#   ops/            Recovery, Drift, Compliance, Aufbewahrung, Hintergrund-Task, Health
+#   ops/            Recovery, Drift, Compliance, archivierte Konten, Aufbewahrung, Hintergrund-Task, Health
 #   web/            Seite, JSON-API, Guard, Einhängen der Routen
 #   event.py        Event-Function
 #   ui/             Portal-Seite (index.html, style.css, app.js), Seitenleiste (loader.js)
@@ -101,7 +101,7 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
@@ -736,9 +736,22 @@ async def _can_decide(user, rec: dict, v: dict) -> bool:
     return _can_decide_ctx(await _decide_ctx(user, v), rec, v)
 
 
+async def _without_archived(ids: set[str]) -> set[str]:
+    """Archivierte Konten (Open WebUI ab 0.14.1) bleiben in ihren Gruppen, können sich aber nicht mehr anmelden.
+    Als Prüfende und Empfänger:innen zählen sie nicht, sonst fiele z. B. der Rückfall auf die Admins weg."""
+    if not ids:
+        return ids
+    try:
+        users = await Users.get_users_by_user_ids(list(ids))
+    except Exception as e:
+        log.debug("self-service: Archivstatus nicht lesbar: %s", e)
+        return ids
+    return ids - {u.id for u in users if getattr(u, "archived_at", None)}
+
+
 async def _group_member_ids(gid: str) -> set[str]:
     try:
-        return set(await Groups.get_group_user_ids_by_id(gid))
+        return await _without_archived(set(await Groups.get_group_user_ids_by_id(gid)))
     except Exception:
         log.warning("self-service: Gruppe %s nicht lesbar", gid)
         return set()
@@ -782,14 +795,15 @@ async def _approver_user_ids(v: dict) -> set[str]:
             ids.update(await Groups.get_group_user_ids_by_id(gid))
         except Exception:
             log.warning("self-service: Approver-Gruppe %s nicht lesbar", gid)
-    return ids
+    return await _without_archived(ids)
 
 
 async def _admin_user_ids() -> set[str]:
     try:
         res = await Users.get_users(filter={"roles": ["admin"]}, limit=500)
         users = res.get("users", []) if isinstance(res, dict) else res
-        return {u["id"] if isinstance(u, dict) else u.id for u in users}
+        return {u["id"] if isinstance(u, dict) else u.id for u in users
+                if not (u.get("archived_at") if isinstance(u, dict) else getattr(u, "archived_at", None))}
     except Exception as e:
         log.warning("self-service: Admins nicht lesbar: %s", e)
         return set()
@@ -865,22 +879,40 @@ async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], 
 # ===========================================================================
 # src/wss/security.py
 # ===========================================================================
-# Bearer-Pflicht für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit.
+# Herkunftsprüfung für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit.
 
 # import hashlib
 # import json
 # import time
 # from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
 # from .core import _RATE, SOURCE, log, _now
 
 
-def _require_bearer(request: Request) -> None:
-    # CSRF-Härtung wie bei Prune: zustandsändernde Aufrufe nie nur per Cookie.
-    if not request.headers.get("authorization", "").lower().startswith("bearer "):
-        raise HTTPException(status_code=403, detail="Bearer token required")
+def _same_origin(request: Request) -> bool:
+    """Kommt der Aufruf aus einer Seite derselben Herkunft? Fetch Metadata wie Open WebUI ab 0.14.2
+    (utils/sessions.same_origin). Sec-Fetch-Site und Origin setzt der Browser, Skripte können sie nicht fälschen."""
+    site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    if site == "same-origin" and origin != "null":
+        return True
+    if site or not origin or origin == "null":
+        return False
+    # Browser ohne Fetch Metadata: Origin muss zum Host passen, unter dem die Anfrage ankam.
+    return urlsplit(origin).netloc.lower() == (request.headers.get("host") or "").strip().lower()
+
+
+def _require_write_auth(request: Request) -> None:
+    # CSRF-Härtung für zustandsändernde Aufrufe: mit Bearer-Header (Skripte, API-Keys) oder aus dem Browser
+    # nur von derselben Herkunft. Seit Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage,
+    # das Portal meldet sich per Cookie an. Bis 2.1.0 galt: nie ohne Bearer-Header.
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return
+    if not _same_origin(request):
+        raise HTTPException(status_code=403, detail="Invalid request origin")
 
 
 def _audit(action: str, rec: dict, actor, **extra) -> None:
@@ -4068,6 +4100,16 @@ POLICY_FORBIDDEN = ("workspace.tools", "workspace.tools_import", "sharing.models
                     "sharing.skills", "sharing.public_skills")
 POLICY_AUTHORS = ("workspace.models", "workspace.models_import", "workspace.skills", "workspace.skills_import")
 POLICY_MAINTAINERS = ("workspace.knowledge",)
+# Ab 2.1.1, Rechte aus Open WebUI 0.14.1. Geprüft nur, wenn die Funktion global an ist (Config-Schlüssel), und
+# abschaltbar über das Valve policy_exempt_permissions, wenn ein Recht bewusst freigegeben ist.
+POLICY_OPTIONAL = {
+    # Über Tether eingebundene MCP- und OpenAPI-Server sieht nur die Person selbst: an Katalog und Freigabe vorbei.
+    "features.tether": ("tether.enable", "umgeht Konnektor-Katalog und Freigabe"),
+    "sharing.canvas": ("canvas.enable", "Teilen ohne Freigabeweg"),
+    "sharing.public_canvas": ("canvas.enable", "Teilen ohne Freigabeweg"),
+    "sharing.artifacts": ("artifacts.enable", "Teilen ohne Freigabeweg"),
+    "sharing.public_artifacts": ("artifacts.enable", "Teilen ohne Freigabeweg"),
+}
 
 
 def _perm(perms: dict, dotted: str) -> bool:
@@ -4095,6 +4137,10 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
         pass
     authors = set(_csv(v.get("author_group_ids", "")))
     maintainers = set(_csv(v.get("maintainer_group_id", ""))) | set(_csv(v.get("approver_group_ids", "")))
+    exempt = set(_csv(v.get("policy_exempt_permissions", "")))
+    # Ohne Schlüssel (Open WebUI vor 0.14.1) gilt die Funktion als aus, das Recht gibt es dort nicht.
+    gates = {gate: bool(await Config.get(gate, False)) for gate, _ in POLICY_OPTIONAL.values()}
+    optional = {key: rule for key, (gate, rule) in POLICY_OPTIONAL.items() if gates[gate] and key not in exempt}
     violations = []
 
     def check(scope: str, perms: dict, gid: Optional[str]):
@@ -4108,6 +4154,9 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
             if _perm(perms, key) and gid not in maintainers:
                 violations.append({"scope": scope, "group_id": gid, "permission": key,
                                    "rule": "nur KB-Pflege und Approver"})
+        for key, rule in optional.items():
+            if _perm(perms, key):
+                violations.append({"scope": scope, "group_id": gid, "permission": key, "rule": rule})
 
     check("Standardrechte", defaults, None)
     for g in await Groups.get_all_groups():
@@ -4125,6 +4174,55 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
                          f"{first['permission']} ({first['rule']}). Details unter {_STATE['prefix']}#status",
                          f"wss:policy:{sig}", v)
     return result
+
+
+# ===========================================================================
+# src/wss/ops/archived.py
+# ===========================================================================
+# Archivierte Konten (Open WebUI ab 0.14.1): offene Anträge schließen.
+#
+# Archivierte Personen können sich nicht mehr anmelden, ihre Anträge blieben sonst offen und zählten weiter
+# gegen das Limit, wenn das Konto wiederhergestellt wird. Auslöser ist das Event user.archived, die stündliche
+# Wartung fängt verpasste Events ab.
+
+# from typing import Optional
+
+# from open_webui.models.users import Users
+
+# from ..core import OPEN_STATES, log, _now
+# from ..db import T, _list, _transition
+# from ..security import _audit
+
+
+async def _archived_ids(user_ids) -> set[str]:
+    ids = list({u for u in user_ids if u})
+    if not ids:
+        return set()
+    try:
+        users = await Users.get_users_by_user_ids(ids)
+    except Exception as e:
+        log.debug("self-service: Archivstatus nicht lesbar: %s", e)
+        return set()
+    return {u.id for u in users if getattr(u, "archived_at", None)}
+
+
+async def _close_archived_requests(user_id: Optional[str] = None) -> int:
+    """Offene Anträge archivierter Konten zurückziehen: nach dem Event für eine Person, in der Wartung für alle."""
+    where = [T.c.status.in_(OPEN_STATES)] + ([T.c.user_id == user_id] if user_id else [])
+    recs = await _list(*where, limit=1000)
+    archived = await _archived_ids(r["user_id"] for r in recs)
+    closed = 0
+    for rec in recs:
+        if rec["user_id"] not in archived:
+            continue
+        done = await _transition(rec["id"], OPEN_STATES, {"status": "withdrawn", "decided_at": _now(),
+                                                          "decision_comment": "Konto archiviert"})
+        if done:
+            _audit("withdrawn", done, None, reason="user_archived")
+            closed += 1
+    if closed:
+        log.info("self-service: %d offene(r) Antrag/Anträge archivierter Konten zurückgezogen", closed)
+    return closed
 
 
 # ===========================================================================
@@ -4172,7 +4270,7 @@ async def _purge(v: dict) -> int:
 # Jede Minute (SIDEBAR_INTERVAL): Eintrag in der Seitenleiste prüfen. Alle MAINT_INTERVAL Sekunden:
 # Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
 # Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check,
-# Aufbewahrung und (ab 2.0) der geprüfte Stand der Katalogeinträge.
+# Aufbewahrung, (ab 2.0) der geprüfte Stand der Katalogeinträge und (ab 2.1.1) offene Anträge archivierter Konten.
 
 # import asyncio
 # import time
@@ -4184,6 +4282,7 @@ async def _purge(v: dict) -> int:
 # from .recovery import _reconcile
 # from .drift import _check_connector_grants, _sweep_share_drift
 # from .policy import _policy_check
+# from .archived import _close_archived_requests
 # from .retention import _purge
 # from ..catalog import _catalog_sweep
 
@@ -4198,6 +4297,7 @@ async def _maintenance_once(v: dict, hourly: bool) -> dict:
         if v.get("policy_check", True):
             out["policy_violations"] = len((await _policy_check(v))["violations"])
         out["purged"] = await _purge(v)
+        out["archived_closed"] = await _close_archived_requests()
         if _kind_enabled("access", v):
             out["catalog_review"] = await _catalog_sweep(v)
     _STATE["maintenance"] = {"at": _now(), **out}
@@ -4592,7 +4692,7 @@ from fastapi import Depends, HTTPException, Request
 # from ..access import (
 #     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
 # )
-# from ..security import _audit, _require_bearer
+# from ..security import _audit, _require_write_auth
 # from ..items import _owned_items
 # from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
 # from ..kinds.share import _release_id, _release_meta, _release_of
@@ -4651,7 +4751,7 @@ def _routes_portal(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/connectors/meta", include_in_schema=False)
     async def connector_meta(request: Request, body: ConnectorMetaBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if not _is_admin_reviewer(user):
             raise HTTPException(status_code=403, detail="Nur Admins pflegen den Katalog.")
         conns = await _connections()
@@ -4704,7 +4804,7 @@ from sqlalchemy import or_
 # from ..access import (
 #     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types,
 # )
-# from ..security import _audit, _rate_limit, _require_bearer
+# from ..security import _audit, _rate_limit, _require_write_auth
 # from ..items import _get_item
 # from ..analysis.tool import _analyze_tool
 # from ..analysis.skill import _analyze_skill
@@ -4776,7 +4876,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/tools/analyze", include_in_schema=False)
     async def analyze(request: Request, body: AnalyzeBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "analyze", v)
         if len(body.content.encode()) > int(v["tool_max_kb"]) * 1024:
@@ -4785,7 +4885,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/skills/analyze", include_in_schema=False)
     async def analyze_skill(request: Request, body: SkillAnalyzeBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "analyze", v)
         files, _meta = await _skill_files_for(user, body.source_skill_id, body.content, v)
@@ -4793,7 +4893,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests", include_in_schema=False)
     async def create(request: Request, body: RequestBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "write", v)
         if not _kind_enabled(body.kind, v):
@@ -4886,7 +4986,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/approve", include_in_schema=False)
     async def approve(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _load_for_decision(req_id, user, v)
         done = await _approve(request, user, rec, body.comment, body.audience, v, confirm=body.confirm)
@@ -4894,7 +4994,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/reject", include_in_schema=False)
     async def reject(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _load_for_decision(req_id, user, v)
         await _reject(user, rec, body.comment, v)
@@ -4902,7 +5002,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/withdraw", include_in_schema=False)
     async def withdraw(request: Request, req_id: str, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         rec = await _get(req_id)
         if rec is None or rec["user_id"] != user.id:
             raise HTTPException(status_code=404)
@@ -4928,7 +5028,7 @@ from sqlalchemy import insert
 # from ..db import T, T_RESP, _count
 # from ..settings import _kind_enabled, _settings
 # from ..access import _audience_names, _responsibilities
-# from ..security import _audit, _require_bearer
+# from ..security import _audit, _require_write_auth
 # from ..connectors import _catalog
 # from ..ops.policy import _policy_check
 # from ..ops.maintenance import _maintenance_once
@@ -4956,7 +5056,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
     async def admin_policy_check(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         v, _ = await _settings()
@@ -4980,7 +5080,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
     async def set_responsibility(request: Request, body: ResponsibilityBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         names = await _audience_names()
@@ -5002,7 +5102,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/maintenance", include_in_schema=False)
     async def admin_maintenance(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         v, _ = await _settings()
@@ -5018,7 +5118,7 @@ def _routes_admin(router, prefix: str) -> None:
 
 # from ..db import _get
 # from ..settings import _settings
-# from ..security import _require_bearer
+# from ..security import _require_write_auth
 # from ..recert import _recert_list, _recert_revoke, _recert_scope
 # from .schemas import DecisionBody
 # from .common import _active_user
@@ -5033,7 +5133,7 @@ def _routes_recert(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/recert/{{req_id}}/revoke", include_in_schema=False)
     async def recert_revoke(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _get(req_id)
         if rec is None or rec["kind"] != "connector":
@@ -5056,7 +5156,7 @@ from fastapi import Depends, HTTPException, Query, Request
 # from ..db import T
 # from ..settings import _kind_enabled, _settings
 # from ..access import _admin_user_ids, _approver_user_ids, _audience_names, _group_member_ids, _member_ids, _user_audiences
-# from ..security import _audit, _rate_limit, _require_bearer
+# from ..security import _audit, _rate_limit, _require_write_auth
 # from ..connectors import _conn_metas
 # from ..notify import _inbox
 # from ..submit import _create_request, _submit_connector
@@ -5177,7 +5277,7 @@ def _routes_catalog(router, prefix: str) -> None:
     async def catalog_install(request: Request, entry_id: str, body: InstallBody, user=Depends(_active_user)):
         # Phase 1: Hinzufügen ist immer ein Antrag. Er geht an die Anbietergruppe des Eintrags,
         # bei Konnektoren an die Zuständigen wie im Reiter Konnektoren.
-        _require_bearer(request)
+        _require_write_auth(request)
         v = await _catalog_on()
         await _rate_limit(request, user, "write", v)
         member = await _member_ids(user)
@@ -5250,7 +5350,7 @@ def _routes_catalog(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/catalog", include_in_schema=False)
     async def catalog_create(request: Request, body: CatalogEntryBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, pctx = await _maintainer(user)
         await _rate_limit(request, user, "write", v)
         values = _clean_entry(body, pctx, await _audience_names())
@@ -5270,7 +5370,7 @@ def _routes_catalog(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/admin/catalog/{{entry_id}}", include_in_schema=False)
     async def catalog_update(request: Request, entry_id: str, body: CatalogEntryBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, pctx = await _maintainer(user)
         await _rate_limit(request, user, "write", v)
         e = await _cat_get(entry_id)
@@ -5315,7 +5415,7 @@ def _routes_catalog(router, prefix: str) -> None:
     @router.delete(f"{prefix}/api/admin/catalog/{{entry_id}}", include_in_schema=False)
     async def catalog_delete(request: Request, entry_id: str, user=Depends(_active_user)):
         # Entfernt nur den Eintrag. Erteilte Zugriffe bleiben, offene Anträge darauf lassen sich nur noch ablehnen.
-        _require_bearer(request)
+        _require_write_auth(request)
         _v, pctx = await _maintainer(user)
         e = await _cat_get(entry_id)
         if e is None or not _can_maintain(pctx, e):
@@ -5461,6 +5561,7 @@ from open_webui.events import EVENTS
 # from .chat import _chat_register, _chat_reset
 # from .ops.drift import _check_connector_grants, _check_share_drift
 # from .ops.policy import _policy_check
+# from .ops.archived import _close_archived_requests
 # from .ops.maintenance import _start_maintenance
 # from .web.mount import _mount
 
@@ -5511,6 +5612,7 @@ class Event:
         author_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs, die eigene Modelle und Skills bauen dürfen (für den Compliance-Check).")
         share_drift_action: Literal["revoke", "notify"] = Field(default="revoke", description="Geteiltes Modell/Skill nach der Freigabe geändert: revoke = Freigabe entziehen, notify = nur melden.")
         policy_check: bool = Field(default=True, description="Standardrechte und Gruppen stündlich und bei Änderungen gegen die Rechte-Policy prüfen.")
+        policy_exempt_permissions: str = Field(default="", description="Ab 2.1.1: Kommagetrennte Rechte, die der Compliance-Check nicht meldet, weil sie bewusst freigegeben sind. Nur für features.tether, sharing.canvas, sharing.public_canvas, sharing.artifacts und sharing.public_artifacts.")
         skill_allowed_extensions: str = Field(default=".md,.txt,.py,.json,.yaml,.yml,.csv", description="Erlaubte Dateiendungen in Skills, kommagetrennt.")
         skill_allow_binary: bool = Field(default=False, description="Binärdateien in Skills zulassen (Inhalt nicht prüfbar).")
         skill_max_files: int = Field(default=50, ge=1, description="Maximale Anzahl Dateien je Skill.")
@@ -5560,9 +5662,10 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
     servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
     policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
                      ev("GROUP_CREATED", "group.created")}
+    user_archived = ev("USER_ARCHIVED", "user.archived")  # ab Open WebUI 0.14.1
     if name == servers_upd:  # Chat-Hinweis: Verbindungen geändert, Index sofort neu aufbauen
         _chat_reset()
-    if name not in {model_upd, skill_upd, servers_upd} | policy_events:
+    if name not in {model_upd, skill_upd, servers_upd, user_archived} | policy_events:
         return
     try:
         v, active = await _settings()
@@ -5574,6 +5677,8 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
             await _check_connector_grants(v)
         elif name in policy_events and v.get("policy_check", True):
             await _policy_check(v)
+        elif name == user_archived and subject_id:
+            await _close_archived_requests(subject_id)
     except Exception as e:
         log.warning("self-service: Prüfung nach %s fehlgeschlagen: %s", name, e)
 
@@ -5737,7 +5842,9 @@ button.tile strong{font-size:15px}button.tile .sum{font-size:13px}
 </main><script>
 (function(){
 const P=__PREFIX_JSON__;
-const token=localStorage.getItem('token');
+// Anmeldung über das Cookie von Open WebUI (gleiche Herkunft, ab 2.1.1). Seit Open WebUI 0.14.2 liegt im Browser
+// kein Token mehr im localStorage; das HttpOnly-Cookie "token" setzt Open WebUI bei jeder Erneuerung neu.
+const EMBEDDED=window.self!==window.top;
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
 const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
@@ -5746,9 +5853,22 @@ const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
 let me=null,items=[],current='mine',conns=[],focusConn='',focusEntry='';
-async function api(path,opts){
+// Zugangstoken leben ab Open WebUI 0.14.2 nur 15 Minuten. Im Overlay erneuert Open WebUI die Sitzung über den
+// eigenen fetch-Wrapper im Elternfenster; ein Aufruf darüber setzt auch das Cookie neu. Als eigene Seite geht das
+// nicht (dafür braucht es den Browser-Schlüssel von Open WebUI), dann führt der Weg über die Startseite.
+async function renew(){
+  if(!EMBEDDED)return false;
+  try{await window.parent.fetch('/api/v1/auths/',{cache:'no-store'});return true;}catch(e){return false;}
+}
+function relogin(){
+  if(EMBEDDED){try{window.top.location.reload();return;}catch(e){}}
+  location.href='/';
+}
+async function api(path,opts,retried){
   opts=opts||{};
-  const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
+  const r=await fetch(P+'/api'+path,Object.assign({},opts,{credentials:'same-origin',headers:{'Content-Type':'application/json'}}));
+  if(r.status===401&&!retried&&await renew())return api(path,opts,true);
+  if(r.status===401){relogin();throw new Error('Sitzung abgelaufen, bitte neu anmelden.');}
   const d=await r.json().catch(function(){return {};});
   if(!r.ok) throw new Error(typeof d.detail==='string'?d.detail:('HTTP '+r.status));
   return d;
@@ -6372,23 +6492,39 @@ function lookFont(v){v=typeof v==='string'?v.replace(/[\\u0000-\\u001f\\u007f]/g
 function lookScale(v){const n=parseFloat(v);if(n>=0.5&&n<=3)document.documentElement.style.setProperty('--app-text-scale',String(n));}
 function lookTheme(dark){document.documentElement.classList.add(dark?'dark':'light');}
 async function look(){
-  let src=null;try{if(window.self!==window.top)src=window.parent.document.documentElement;}catch(e){}
+  let src=null;try{if(EMBEDDED)src=window.parent.document.documentElement;}catch(e){}
   if(src){const cs=getComputedStyle(src),f=cs.getPropertyValue('--app-font-family').trim(),sc=cs.getPropertyValue('--app-text-scale').trim();
     if(f)document.documentElement.style.setProperty('--app-font-family',f);lookScale(sc);
     if(src.classList.contains('dark'))lookTheme(true);else if(src.classList.contains('light'))lookTheme(false);return;}
   let t='';try{t=localStorage.getItem('theme')||'';}catch(e){}
   if(t==='light')lookTheme(false);else if(t==='dark'||t==='oled-dark')lookTheme(true);
-  try{const r=await fetch('/api/v1/users/user/settings',{headers:{Authorization:'Bearer '+token}});
+  try{const r=await fetch('/api/v1/users/user/settings',{credentials:'same-origin'});
     if(r.ok){const ui=((await r.json())||{}).ui||{};lookFont(ui.fontFamily);lookScale(ui.textScale);}}catch(e){}
 }
 look();
 // Im Overlay aus der Seitenleiste (ab 2.0): kein Rücklink, Esc schließt das Overlay.
-if(window.self!==window.top){
+if(EMBEDDED){
   document.body.classList.add('embedded');
   document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
 }
+// Abmeldung bei Inaktivität (Open WebUI ab 0.14.2, BROWSER_SESSION_IDLE_TIMEOUT): Open WebUI zählt nur Eingaben im
+// eigenen Fenster, Eingaben im Portal sieht es nicht. Wie Open WebUI selbst höchstens alle 30 Sekunden melden und
+// die anderen Fenster über den Kanal "webui-session" informieren. Ab- und Anmeldung in einem anderen Tab gelten auch hier.
+(function(){
+  const GAP=30000;let last=-Infinity,off=false,bc=null;
+  try{bc=new BroadcastChannel('webui-session');
+    bc.onmessage=function(e){if(e.data==='logout')relogin();else if(e.data==='login')location.reload();};}catch(e){}
+  async function seen(ev){
+    if(off||!ev.isTrusted||document.hidden)return;
+    const now=performance.now();if(now-last<GAP)return;last=now;
+    try{const r=await fetch('/api/v1/auths/sessions/activity',{method:'POST',credentials:'same-origin',cache:'no-store'});
+      if(r.status===404||r.status===405){off=true;return;}  // Open WebUI vor 0.14.2: keine Abmeldung bei Inaktivität
+      if(r.ok&&bc)bc.postMessage('activity');
+    }catch(e){last=now-GAP+1000;}
+  }
+  ['pointerdown','keydown','wheel','touchmove'].forEach(function(t){window.addEventListener(t,seen,{capture:true,passive:true});});
+})();
 (async function(){
-  if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
     const plugins=!!document.querySelector('#tabs button[data-tab="plugins"]');
@@ -6420,36 +6556,48 @@ _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Serv
   const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9M8 5.25l8 4.5"/></svg>';
-  const state = { token: undefined, allowed: false, embed: true, busy: false, next: 0 };
+  const state = { allowed: false, embed: true, busy: false, next: 0, miss: 0 };
   const OK_AFTER = 300000, RETRY_AFTER = 10000;  // ms: erneut fragen nach Erfolg bzw. nach einem vorübergehenden Fehler
+  const AUTH_RETRY = 2000, AUTH_TRIES = 5;      // 401 beim Laden: Open WebUI erneuert die Sitzung evtl. gerade
 
-  // Darf die Person den Eintrag sehen? Je Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
+  // An- und Abmeldung (ab 2.1.1): Seit Open WebUI 0.14.2 liegt kein Token mehr im localStorage, angemeldet wird per
+  // HttpOnly-Cookie. Den Stand verwirft deshalb die Anmeldeseite (/auth) und der Kanal "webui-session", über den
+  // Open WebUI An- und Abmeldungen an alle Fenster meldet. Danach wird sofort neu gefragt.
+  const onAuthPage = () => location.pathname === "/auth" || location.pathname.startsWith("/auth/");
+  function reset() { state.allowed = false; state.next = 0; state.miss = 0; }
+  try {
+    new BroadcastChannel("webui-session").onmessage = e => {
+      if (e.data === "login" || e.data === "logout") { reset(); schedule(); }
+    };
+  } catch (e) { /* ohne BroadcastChannel: Anmeldeseite und Fünf-Minuten-Takt reichen */ }
+
+  // Darf die Person den Eintrag sehen? Nach jeder Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
   // Vorübergehende Fehler (Netz, 5xx, Neustart) lassen den bisherigen Stand stehen und fragen nach 10 s erneut.
   async function check() {
-    const token = localStorage.getItem("token");
-    if (state.busy || (token === state.token && Date.now() < state.next)) return;
+    if (onAuthPage()) { reset(); return; }
+    if (state.busy || Date.now() < state.next) return;
     state.busy = true;
     let wait = OK_AFTER;
     try {
-      if (token !== state.token) state.allowed = false;
-      if (token) {
-        const r = await fetch(CFG.prefix + "/api/sidebar", { headers: { Authorization: "Bearer " + token } });
-        if (r.ok) {
-          state.allowed = (await r.json()).enabled === true;
-          // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
-          const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
-          const csp = r.headers.get("content-security-policy") || "";
-          state.embed = xfo !== "DENY" && !/frame-ancestors\\s+'none'/i.test(csp);
-        } else if (r.status === 401 || r.status === 403 || r.status === 404) {
-          state.allowed = false;  // abgemeldet, Portal aus oder Function inaktiv: eindeutige Antwort
-        } else {
-          wait = RETRY_AFTER;
-        }
+      const r = await fetch(CFG.prefix + "/api/sidebar", { credentials: "same-origin", cache: "no-store" });
+      if (r.ok) {
+        state.miss = 0;
+        state.allowed = (await r.json()).enabled === true;
+        // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
+        const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
+        const csp = r.headers.get("content-security-policy") || "";
+        state.embed = xfo !== "DENY" && !/frame-ancestors\\s+'none'/i.test(csp);
+      } else if (r.status === 401) {
+        state.allowed = false;  // abgemeldet oder Zugangstoken gerade abgelaufen: erst kurz, dann im normalen Takt
+        if (state.miss++ < AUTH_TRIES) wait = AUTH_RETRY;
+      } else if (r.status === 403 || r.status === 404) {
+        state.allowed = false;  // Portal aus oder Function inaktiv: eindeutige Antwort
+      } else {
+        wait = RETRY_AFTER;
       }
     } catch (e) {
       wait = RETRY_AFTER;
     } finally {
-      state.token = token;
       state.next = Date.now() + wait;
       state.busy = false;
       setTimeout(schedule, wait + 50);

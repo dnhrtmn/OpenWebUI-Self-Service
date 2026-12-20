@@ -1,6 +1,6 @@
 # API
 
-Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizierung wie bei Open WebUI (Sitzung bzw. `Authorization: Bearer <token>`). Alle `POST`-Aufrufe verlangen zwingend den Bearer-Header. Ist die Function deaktiviert oder `portal_enabled` aus, antworten alle API-Pfade außer `/api/health` mit `404`. Der Guard bleibt aktiv.
+Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizierung wie bei Open WebUI (Cookie der Browser-Sitzung bzw. `Authorization: Bearer <token>` oder API-Key). `POST`-Aufrufe verlangen den Bearer-Header oder kommen aus einer Seite derselben Herkunft (ab 2.1.1, Fetch Metadata), sonst `403 Invalid request origin`. Ist die Function deaktiviert oder `portal_enabled` aus, antworten alle API-Pfade außer `/api/health` mit `404`. Der Guard bleibt aktiv.
 
 ## Übersicht
 
@@ -254,7 +254,7 @@ Leere `approver_group_id` entfernt die Zuordnung (zentrale Regel). `404` für un
 
 ## Katalog (ab 2.0)
 
-Alle Pfade unter `/self-service/api`, mit `enable_access` aus antworten sie `403`. Schreibende Aufrufe brauchen den Bearer-Header.
+Alle Pfade unter `/self-service/api`, mit `enable_access` aus antworten sie `403`. Schreibende Aufrufe brauchen den Bearer-Header oder die gleiche Herkunft.
 
 | Methode und Pfad | Zweck |
 |---|---|
@@ -300,7 +300,7 @@ Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunk
 |---|---|
 | 400 | Pflichtfeld fehlt, ungültige Tool- oder Skill-ID, Code bzw. Skill nicht einreichbar, Anlage bei der Freigabe fehlgeschlagen (Antrag dann `failed`) |
 | 401 | nicht angemeldet oder Rolle nicht freigeschaltet |
-| 403 | nicht zuständig für eine Zielgruppe oder den Konnektor (ab 0.8), keine Berechtigung für diese Antragsart, Bearer-Header fehlt, Vier-Augen-Prinzip, Antragsart oder Freigabetyp deaktiviert (auch bei der Freigabe), Approver erweitert Zielgruppen, Guard hat den nativen Aufruf abgefangen |
+| 403 | nicht zuständig für eine Zielgruppe oder den Konnektor (ab 0.8), keine Berechtigung für diese Antragsart, weder Bearer-Header noch gleiche Herkunft, Vier-Augen-Prinzip, Antragsart oder Freigabetyp deaktiviert (auch bei der Freigabe), Approver erweitert Zielgruppen, Guard hat den nativen Aufruf abgefangen |
 | 404 | Antrag nicht gefunden, fremdes Modell/Skill (auch als Skill-Quelle), Function deaktiviert oder `portal_enabled` aus |
 | 409 | Ziel-ID der Modellkopie fremd belegt oder Schnappschuss verändert (ab 0.8); Prüfung zum Freigabezeitpunkt: Person gesperrt, nicht mehr Mitglied einer Zielgruppe, Zielgruppe gelöscht, Inhalt verändert, Skill verletzt die Regeln (Antrag bleibt offen); Konnektor bei der Freigabe nicht mehr vorhanden oder Config nicht persistent (Antrag dann `failed`), schon Zugriff, eigener Konnektor-Antrag offen, Antrag nicht mehr offen, Tool- oder Skill-ID vergeben oder schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
 | 413 | Tool-Code größer als `tool_max_kb`, Skill größer als `skill_max_kb` oder mit mehr als `skill_max_files` Dateien |

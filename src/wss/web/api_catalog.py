@@ -6,7 +6,7 @@ from ..core import _STATE, ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
 from ..db import T
 from ..settings import _kind_enabled, _settings
 from ..access import _admin_user_ids, _approver_user_ids, _audience_names, _group_member_ids, _member_ids, _user_audiences
-from ..security import _audit, _rate_limit, _require_bearer
+from ..security import _audit, _rate_limit, _require_write_auth
 from ..connectors import _conn_metas
 from ..notify import _inbox
 from ..submit import _create_request, _submit_connector
@@ -127,7 +127,7 @@ def _routes_catalog(router, prefix: str) -> None:
     async def catalog_install(request: Request, entry_id: str, body: InstallBody, user=Depends(_active_user)):
         # Phase 1: Hinzufügen ist immer ein Antrag. Er geht an die Anbietergruppe des Eintrags,
         # bei Konnektoren an die Zuständigen wie im Reiter Konnektoren.
-        _require_bearer(request)
+        _require_write_auth(request)
         v = await _catalog_on()
         await _rate_limit(request, user, "write", v)
         member = await _member_ids(user)
@@ -200,7 +200,7 @@ def _routes_catalog(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/catalog", include_in_schema=False)
     async def catalog_create(request: Request, body: CatalogEntryBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, pctx = await _maintainer(user)
         await _rate_limit(request, user, "write", v)
         values = _clean_entry(body, pctx, await _audience_names())
@@ -220,7 +220,7 @@ def _routes_catalog(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/admin/catalog/{{entry_id}}", include_in_schema=False)
     async def catalog_update(request: Request, entry_id: str, body: CatalogEntryBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, pctx = await _maintainer(user)
         await _rate_limit(request, user, "write", v)
         e = await _cat_get(entry_id)
@@ -265,7 +265,7 @@ def _routes_catalog(router, prefix: str) -> None:
     @router.delete(f"{prefix}/api/admin/catalog/{{entry_id}}", include_in_schema=False)
     async def catalog_delete(request: Request, entry_id: str, user=Depends(_active_user)):
         # Entfernt nur den Eintrag. Erteilte Zugriffe bleiben, offene Anträge darauf lassen sich nur noch ablehnen.
-        _require_bearer(request)
+        _require_write_auth(request)
         _v, pctx = await _maintainer(user)
         e = await _cat_get(entry_id)
         if e is None or not _can_maintain(pctx, e):

@@ -857,6 +857,33 @@ CFG.STORE["user.permissions"]["sharing"]["models"] = False
 G.PERMISSIONS.pop("g-sales")
 run(mod._policy_check(v))
 
+# Ab 2.1.1: Rechte aus Open WebUI 0.14.1 (Tether, Canvas, Artifacts), geprüft nur bei globaler Funktion
+CFG.STORE["user.permissions"]["features"] = {"tether": True}
+pol = run(mod._policy_check(v))
+check("Policy: features.tether ohne Schlüssel tether.enable nicht gemeldet (vor 0.14.1)",
+      not any(x["permission"] == "features.tether" for x in pol["violations"]), pol)
+CFG.STORE.update({"tether.enable": True, "canvas.enable": True, "artifacts.enable": False})
+G.PERMISSIONS["g-sales"] = {"sharing": {"canvas": True, "public_artifacts": True}, "workspace": {"tools": True}}
+pol = run(mod._policy_check(v))
+got = {(x["scope"], x["permission"], x["rule"]) for x in pol["violations"]}
+check("Policy: Tether in den Standardrechten erkannt",
+      ("Standardrechte", "features.tether", "umgeht Konnektor-Katalog und Freigabe") in got, got)
+check("Policy: Canvas-Teilen erkannt, bei Artifacts aus nicht gemeldet",
+      ("Gruppe Vertrieb", "sharing.canvas", "Teilen ohne Freigabeweg") in got
+      and not any(p == "sharing.public_artifacts" for _, p, _ in got), got)
+F.VALVES["policy_exempt_permissions"] = "features.tether, sharing.canvas, workspace.tools"
+v = settings()
+pol = run(mod._policy_check(v))
+got = {x["permission"] for x in pol["violations"]}
+check("Policy: Ausnahmen per Valve nur für die neuen Rechte", got == {"workspace.tools"}, got)
+F.VALVES["policy_exempt_permissions"] = ""
+v = settings()
+for k in ("tether.enable", "canvas.enable", "artifacts.enable"):
+    CFG.STORE.pop(k)
+CFG.STORE["user.permissions"].pop("features")
+G.PERMISSIONS.pop("g-sales")
+run(mod._policy_check(v))
+
 # ---------------------------------------------------------------------------
 # Phase 2 (0.8): versionierte Modellfreigaben, Zuständigkeiten, Rezertifizierung, Retention, Migration
 # ---------------------------------------------------------------------------
@@ -1941,6 +1968,60 @@ check("Tool: ohne Person -> aus", isinstance(res, dict) and res["status"] == "un
 lj, aj = (ROOT / "ui" / "loader.js").read_text(), (ROOT / "ui" / "app.js").read_text()
 check("Loader: Karten aus Tool-Aufrufen und Ziel #plugins/<id>",
       "-tool-call-embed-" in lj and "connectors|mine|plugins" in lj and "focusEntry" in aj)
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: Anmeldung per Cookie (Open WebUI 0.14.2 legt kein Token mehr im localStorage ab)
+# ---------------------------------------------------------------------------
+CK = {"Cookie": "token=u-1"}
+r = c.get(f"{P}/api/me", headers=CK)
+check("Cookie: Lesen ohne Bearer-Header", r.status_code == 200
+      and ("group", "g-sales") in {(a["type"], a["id"]) for a in r.json()["audiences"]}, r.text)
+cbody = {"name": "Per Cookie", "justification": "x"}
+r = c.post(f"{P}/api/requests", headers=CK, json=cbody)
+check("Cookie: Schreiben ohne Herkunftsangabe -> 403", r.status_code == 403 and "origin" in r.text, r.text)
+for hdr, label in (({"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}, "fremde Seite"),
+                   ({"Sec-Fetch-Site": "same-site", "Origin": "https://app.testserver"}, "Nachbar-Subdomain"),
+                   ({"Origin": "null"}, "abgeschotteter Rahmen (Origin null)"),
+                   ({"Origin": "https://evil.example"}, "Origin passt nicht zum Host")):
+    r = c.post(f"{P}/api/requests", headers={**CK, **hdr}, json=cbody)
+    check(f"Cookie: Schreiben aus {label} -> 403", r.status_code == 403, r.text)
+r = c.post(f"{P}/api/requests", headers={**CK, "Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"}, json=cbody)
+check("Cookie: Schreiben von derselben Herkunft (Fetch Metadata)", r.status_code == 200, r.text)
+r = c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers={**CK, "Origin": "http://testserver"})
+check("Cookie: Browser ohne Fetch Metadata, Origin passt zum Host", r.status_code == 200, r.text)
+r = c.post(f"{P}/api/requests", headers={"Sec-Fetch-Site": "same-origin"}, json=cbody)
+check("Ohne Cookie und ohne Bearer -> 401", r.status_code == 401, r.text)
+check("Portal und Loader ohne localStorage-Token, mit Aktivitätsmeldung",
+      "getItem('token')" not in aj and 'getItem("token")' not in lj and "credentials:'same-origin'" in aj
+      and 'credentials: "same-origin"' in lj and "/api/v1/auths/sessions/activity" in aj and "webui-session" in aj + lj)
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: archivierte Konten (Open WebUI ab 0.14.1)
+# ---------------------------------------------------------------------------
+from open_webui.models import users as US  # noqa: E402
+
+v = settings()
+r1 = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Vor Archivierung", "justification": "x"}).json()["id"]
+r2 = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Noch einer", "justification": "x"}).json()["id"]
+r3 = c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "Bleibt offen", "justification": "x"}).json()["id"]
+US.USERS["u-appr"].archived_at = 1765000000
+US.USERS["u-adm2"].archived_at = 1765000000
+check("Archiviert: Approver zählen nicht", run(mod._approver_user_ids(v)) == set(), run(mod._approver_user_ids(v)))
+check("Archiviert: Admins ohne archivierte", run(mod._admin_user_ids()) == {"u-adm"}, run(mod._admin_user_ids()))
+check("Archiviert: Gruppenmitglieder ohne archivierte", run(mod._group_member_ids("g-sales")) == {"u-1"})
+for uid in ("u-appr", "u-adm2"):
+    del US.USERS[uid].archived_at
+US.USERS["u-2"].archived_at = 1765000000
+run(ev.event({"subject": {"id": "u-2"}}, __event_name__="user.archived", __app__=app, __id__="workspace_self_service"))
+check("Archiviert: Event zieht offene Anträge zurück", status_of(r1) == "withdrawn" and status_of(r2) == "withdrawn"
+      and status_of(r3) == "pending", (status_of(r1), status_of(r2), status_of(r3)))
+check("Archiviert: Begründung und Audit", run(mod._get(r1))["decision_comment"] == "Konto archiviert"
+      and any('"user_archived"' in a and r1 in a for a in AUDIT))
+r4 = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Event verpasst", "justification": "x"}).json()["id"]
+check("Archiviert: Wartung fängt verpasste Events", run(mod._close_archived_requests()) == 1
+      and status_of(r4) == "withdrawn" and status_of(r3) == "pending")
+del US.USERS["u-2"].archived_at
+c.post(f"{P}/api/requests/{r3}/withdraw", headers=H("u-1"))
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten
 mod2 = importlib.util.module_from_spec(spec)

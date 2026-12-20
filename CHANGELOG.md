@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.1 – 2026-12-20 (Open WebUI 0.14.2 und neuer)
+
+Pflicht vor dem Upgrade von Open WebUI auf 0.14.2 oder neuer, läuft weiter mit 0.13 und 0.14.0. Update: [docs/betrieb.md](docs/betrieb.md#update-auf-211-open-webui-ab-0142). Keine neuen Tabellen oder Spalten.
+
+- **Anmeldung per Cookie:** Ab Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage. Mit 2.1.0 leitete das Portal deshalb sofort auf `/` um, und der Eintrag in der Seitenleiste erschien nicht. Portal (`ui/app.js`) und Seitenleiste (`ui/loader.js`) melden sich jetzt mit dem HttpOnly-Cookie von Open WebUI an. Die Seitenleiste erkennt An- und Abmeldung über die Anmeldeseite und den Kanal `webui-session`.
+- **Herkunftsprüfung statt Bearer-Pflicht:** Schreibende Aufrufe brauchen den Bearer-Header (Skripte, API-Keys) oder kommen aus einer Seite derselben Herkunft (Fetch Metadata, `_require_write_auth` ersetzt `_require_bearer`). Fremde Seiten, Nachbar-Subdomains und abgeschottete Rahmen bekommen `403`.
+- **Sitzung im Overlay:** Läuft der Zugangstoken ab (ab 0.14.2 nach 15 Minuten), erneuert das Portal die Sitzung über Open WebUI im Elternfenster und wiederholt den Aufruf einmal. Eingaben im Portal zählen als Aktivität für `BROWSER_SESSION_IDLE_TIMEOUT`, Abmeldungen in anderen Tabs gelten auch im Portal.
+- **Compliance-Check:** prüft die Rechte aus Open WebUI 0.14.1 (`features.tether`, `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts`), solange die Funktion global an ist. Neues Valve `policy_exempt_permissions` für bewusst freigegebene Rechte.
+- **Archivierte Konten (Open WebUI ab 0.14.1):** Offene Anträge werden beim Event `user.archived` zurückgezogen, die stündliche Wartung fängt verpasste Events ab (`archived_closed`). Archivierte zählen nicht als Prüfende oder Empfänger:innen, damit der Rückfall auf die Admins greift. Neues Modul `src/wss/ops/archived.py`.
+- **Integrationstest:** meldet sich ab Open WebUI 0.14.2 im Browser über das Anmeldeformular an und prüft Aktivitätsmeldung und leeren localStorage. `local_env.sh` setzt `ACCESS_TOKEN_MAX_AGE=4h` für die Test-Clients.
+- **Tests:** Smoke-Tests 442 (0.13) bzw. 443 (0.14), neu 20 Checks zu Cookie-Anmeldung, Herkunftsprüfung, Compliance-Check und archivierten Konten.
+
 ## 2.1.0 – 2026-12-17 (Version 2 wird Standard)
 
 Erste Version 2 auf `main`, inhaltlich gleich 2.1.0-preview. Der Eintrag fasst die Vorabversionen seit 1.0.0 zusammen, Einzelheiten stehen darunter. Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210).
