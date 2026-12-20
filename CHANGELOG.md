@@ -9,8 +9,9 @@ Pflicht vor dem Upgrade von Open WebUI auf 0.14.2 oder neuer, läuft weiter mit 
 - **Sitzung im Overlay:** Läuft der Zugangstoken ab (ab 0.14.2 nach 15 Minuten), erneuert das Portal die Sitzung über Open WebUI im Elternfenster und wiederholt den Aufruf einmal. Eingaben im Portal zählen als Aktivität für `BROWSER_SESSION_IDLE_TIMEOUT`, Abmeldungen in anderen Tabs gelten auch im Portal.
 - **Compliance-Check:** prüft die Rechte aus Open WebUI 0.14.1 (`features.tether`, `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts`), solange die Funktion global an ist. Neues Valve `policy_exempt_permissions` für bewusst freigegebene Rechte.
 - **Archivierte Konten (Open WebUI ab 0.14.1):** Offene Anträge werden beim Event `user.archived` zurückgezogen, die stündliche Wartung fängt verpasste Events ab (`archived_closed`). Archivierte zählen nicht als Prüfende oder Empfänger:innen, damit der Rückfall auf die Admins greift. Neues Modul `src/wss/ops/archived.py`.
-- **Integrationstest:** meldet sich ab Open WebUI 0.14.2 im Browser über das Anmeldeformular an und prüft Aktivitätsmeldung und leeren localStorage. `local_env.sh` setzt `ACCESS_TOKEN_MAX_AGE=4h` für die Test-Clients.
-- **Tests:** Smoke-Tests 442 (0.13) bzw. 443 (0.14), neu 20 Checks zu Cookie-Anmeldung, Herkunftsprüfung, Compliance-Check und archivierten Konten.
+- **Testziel nur noch Open WebUI 0.14.3:** Smoke-Test mit einem Profil (FastAPI 0.163.2, Pydantic 2.13.4), CI mit einem Job, `tools/check.sh` ohne `PY013`/`PY014`, `local_env.sh` installiert standardmäßig 0.14.3. Der Integrationstest bricht ab, wenn eine Replica eine andere Version hat (`--expect-version`). 0.13 und 0.14.0 laufen weiter, werden aber nicht mehr getestet.
+- **Integrationstest:** meldet sich im Browser über das Anmeldeformular an und prüft Aktivitätsmeldung und leeren localStorage. `local_env.sh` setzt `ACCESS_TOKEN_MAX_AGE=4h` für die Test-Clients.
+- **Tests:** Smoke-Test 443 Checks (0.14.3), neu 20 Checks zu Cookie-Anmeldung, Herkunftsprüfung, Compliance-Check und archivierten Konten. Integrationstest gegen 0.14.3: 103 von 103. Vor der Umstellung zusätzlich gegen 0.14.0: 100 von 100.
 
 ## 2.1.0 – 2026-12-17 (Version 2 wird Standard)
 

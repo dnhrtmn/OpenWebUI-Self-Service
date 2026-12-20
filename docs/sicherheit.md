@@ -49,7 +49,7 @@ Leitlinie der Bewertung: wenige Befunde mit hohem realem Schadenspotenzial und g
 | S16/S33 | Entzug nicht zuverlässig | Status `revoking`, Fortsetzen durch die Wartung, Health-Warnung, Grants anderer aktiver Anträge bleiben | Smoke- und Integrationstest |
 | – | Parallele Konnektor-Freigaben | Lesen, Ändern und Schreiben von `tool_server.connections` in einer Transaktion mit Zeilensperre | Integrationstest: vier Freigaben gleichzeitig auf zwei Replicas. Mit 0.9 gingen in fünf Runden 10 von 20 (0.14) bzw. 11 von 20 (0.13) Grants verloren, mit 1.0 keiner |
 | S09/S20/S26/S35 | Recovery-Engine | Keine Lease/Heartbeat-Engine: unterbrochene Freigaben landen sichtbar als „unterbrochen“ bei den Prüfenden, kein automatischer Neuversuch | Smoke- und Integrationstest |
-| S40 | Keine CI | `tools/check.sh` und `.github/workflows/ci.yml`: Build, Build-Regeln, SQL-Schema, Smoke-Tests beider Profile bei jedem Push. Integrationstests bei Releases und Open-WebUI-Upgrades | GitHub Actions |
+| S40 | Keine CI | `tools/check.sh` und `.github/workflows/ci.yml`: Build, Build-Regeln, SQL-Schema, Smoke-Test gegen Open WebUI 0.14.3 bei jedem Push. Integrationstests bei Releases und Open-WebUI-Upgrades | GitHub Actions |
 
 Bewusst zurückgestellt: eigene Sandbox für Tools, mehrstufige Genehmigungen, eine allgemeine Recovery-Engine, ein Grant-Journal für Konnektoren, Skalierung über 5.000 Freigaben (Warnung reicht), weitere Build-Prüfungen bei Gelegenheit. Gegen bösartige Admins schützt die Function nicht: Ein Open-WebUI-Admin kann ohnehin alles ändern.
 
@@ -62,7 +62,7 @@ Bewusst zurückgestellt: eigene Sandbox für Tools, mehrstufige Genehmigungen, e
 | S15 | Approver organisationsweit | Zuständigkeit je Zielgruppe (Fachbereich) und je Konnektor (Datenverantwortliche), Pflege im Reiter „Betrieb“ | Tabelle `selfservice_responsibility` |
 | K5 | Zugriffe werden nie überprüft | Reiter „Rezertifizierung“: Liste und Entzug je Konnektor, Erinnerung per Inbox | `recertify_days` |
 | – | Anwendung braucht DDL-Rechte | `sql/postgresql/schema.sql` vorab einspielen, `auto_migrate` aus; Health meldet ein unvollständiges Schema | `auto_migrate` |
-| – | Nur Stubs getestet | Integrationstests gegen echte Instanzen 0.13.0 und 0.14.0 (zwei Replicas, PostgreSQL, Redis), siehe [integrationstests.md](integrationstests.md) | `tests/integration/` |
+| – | Nur Stubs getestet | Integrationstests gegen echte Instanzen 0.14.3 (zwei Replicas, PostgreSQL, Redis, Browser; bis 2.1.1 auch 0.13.0 und 0.14.0), siehe [integrationstests.md](integrationstests.md) | `tests/integration/` |
 
 ## Phase 1 (0.7.0)
 

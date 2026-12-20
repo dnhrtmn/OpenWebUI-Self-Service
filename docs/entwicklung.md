@@ -29,15 +29,15 @@ functions/…service.py    gebaut, eingecheckt, wird eingespielt
 # 2. Bundle bauen
 python tools/build.py
 # 3. Prüfen: alles, was auch die CI prüft
-tools/check.sh                              # Build-Regeln, Build-Tests, SQL-Schema, Smoke-Tests 0.13 und 0.14
+tools/check.sh                              # Build-Regeln, Build-Tests, SQL-Schema, Smoke-Test Open WebUI 0.14.3
 # 4. Quellen und Bundle gemeinsam committen
 ```
 
-`tools/check.sh` nimmt `python3` für alles. Für die Smoke-Tests braucht jedes Profil `tests/requirements.txt` mit seiner FastAPI-Version (0.13: `fastapi==0.136.3`, 0.14: `fastapi==0.163.2`); mit `PY013=… PY014=… tools/check.sh` laufen sie in getrennten Umgebungen. Einzeln: `python tools/build.py --check`, `python tests/test_build.py`, `python tests/smoke_test.py --profile 0.14`.
+Testziel ist ab 2.1.1 nur noch Open WebUI 0.14.3. `tools/check.sh` nimmt `python3` für alles, eine andere Umgebung mit `PY=… tools/check.sh`. Smoke-Test und SQL-Schema brauchen `tests/requirements.txt` (FastAPI 0.163.2 und Pydantic 2.13.4 wie Open WebUI 0.14.3). Einzeln: `python tools/build.py --check`, `python tests/test_build.py`, `python tests/smoke_test.py`.
 
 ## CI
 
-`.github/workflows/ci.yml` führt bei jedem Push und Pull Request dieselben Schritte aus: Build und Build-Regeln, dann je Profil SQL-Schema und Smoke-Test. Für eine interne CI (GitLab, Jenkins) genügt ein Job, der `tools/check.sh` aufruft. Die Integrationstests unter `tests/integration/` brauchen echte Instanzen und laufen bei Releases und Open-WebUI-Upgrades, nicht bei jedem Commit.
+`.github/workflows/ci.yml` führt bei jedem Push und Pull Request dieselben Schritte aus: Build und Build-Regeln, dann SQL-Schema und Smoke-Test für Open WebUI 0.14.3. Für eine interne CI (GitLab, Jenkins) genügt ein Job, der `tools/check.sh` aufruft. Die Integrationstests unter `tests/integration/` brauchen echte Instanzen und laufen bei Releases und Open-WebUI-Upgrades, nicht bei jedem Commit.
 
 `python tools/build.py --check` ist rot, wenn das Bundle nicht zu den Quellen passt oder eine Regel verletzt ist. Ist `node` installiert, prüft er zusätzlich die Syntax von `ui/app.js` und `ui/loader.js`. Das Build-Skript braucht nur Python 3.11 oder neuer, keine Pakete.
 

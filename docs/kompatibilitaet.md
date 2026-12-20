@@ -1,6 +1,6 @@
 # Kompatibilität
 
-Ab 0.8 zusätzlich gegen laufende Instanzen 0.13.0 und 0.14.0 getestet (zwei Replicas, PostgreSQL, Redis), siehe [integrationstests.md](integrationstests.md).
+Testziel ab 2.1.1: nur Open WebUI 0.14.3 (Smoke-Test, CI und Integrationstest mit zwei Replicas, PostgreSQL, Redis und Browser), siehe [integrationstests.md](integrationstests.md). Bis 2.1.1 liefen die Tests zusätzlich gegen 0.13.0 und 0.14.0. Die Unterschiede unten bleiben als Referenz, der Code enthält die Fallbacks für 0.13 weiterhin, getestet werden sie nicht mehr.
 
 Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI, ab 2.1.1 zusätzlich gegen `v0.14.3` (Quellcode und laufende Instanz).
 

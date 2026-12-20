@@ -9,6 +9,9 @@ Standardrechte, Valves und Verbindungen.
         --a http://replica-a:8080 --b http://replica-b:8080 \\
         --admin-email admin@example.org --admin-password '...'
 
+Testziel ab 2.1.1: nur Open WebUI 0.14.3. Gegen eine andere Version bricht der Lauf zu Beginn ab
+(--expect-version setzt bewusst eine andere).
+
 Optional:
     --db-url postgresql://...   Prüfungen, die direkt in die Datenbank schreiben (Recovery)
     --keep-going                bei Fehlschlag weiterlaufen
@@ -34,6 +37,7 @@ ap.add_argument("--function", default=os.path.join(os.path.dirname(__file__), ".
 ap.add_argument("--function-id", default="workspace_self_service")
 ap.add_argument("--db-url", default=None)
 ap.add_argument("--keep-going", action="store_true")
+ap.add_argument("--expect-version", default="0.14.3", help="erwartete Version von Open WebUI (Testziel)")
 ap.add_argument("--browser", default=None, help="Chrome/Chromium für den Test der Seitenleiste (Playwright), sonst ohne Browser")
 args = ap.parse_args()
 
@@ -109,27 +113,20 @@ for key, name in [("anna", "Anna Antrag"), ("bernd", "Bernd Approver"), ("dora",
     people[key] = {"id": r.json()["id"], "email": email}
 tok = {k: signin(A if i % 2 == 0 else B, v["email"], PW) for i, (k, v) in enumerate(people.items())}
 tok["admin"] = adm
-OWUI_VERSION = get(A, "/api/version").json().get("version", "0")
-# Ab Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage; die Oberfläche braucht eine echte
-# Browser-Sitzung (Cookies token und refresh_token). Davor reichte es, Cookie und localStorage zu setzen.
-UI_LOGIN = tuple(int(x) for x in re.findall(r"\d+", OWUI_VERSION)[:3]) >= (0, 14, 2)
-print(f"Open WebUI {OWUI_VERSION}, Anmeldung im Browser {'über das Formular' if UI_LOGIN else 'per Cookie und localStorage'}")
+versions = {get(base, "/api/version").json().get("version") for base in (A, B)}
+check(f"Testziel: beide Replicas laufen mit Open WebUI {args.expect_version}", versions == {args.expect_version}, versions)
 
 
 def browser_page(ctx, base, who):
-    """Neue Seite mit angemeldeter Person, ab 0.14.2 über das Anmeldeformular."""
-    if UI_LOGIN:
-        pg = ctx.new_page()
-        pg.goto(base + "/auth", wait_until="domcontentloaded")
-        pg.fill("input#email", people[who]["email"])
-        pg.fill("input#password", PW)
-        pg.press("input#password", "Enter")
-        pg.wait_for_url(lambda u: "/auth" not in u, timeout=20000)
-        return pg
-    host = base.split("//", 1)[1].split(":")[0]
-    ctx.add_cookies([{"name": "token", "value": tok[who], "domain": host, "path": "/"}])  # Seite prüft das Cookie
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(tok[who])});")
-    return ctx.new_page()
+    """Neue Seite mit angemeldeter Person. Open WebUI 0.14.3 legt kein Token im localStorage ab, die Oberfläche
+    braucht eine echte Browser-Sitzung (Cookies token und refresh_token), also Anmeldung über das Formular."""
+    pg = ctx.new_page()
+    pg.goto(base + "/auth", wait_until="domcontentloaded")
+    pg.fill("input#email", people[who]["email"])
+    pg.fill("input#password", PW)
+    pg.press("input#password", "Enter")
+    pg.wait_for_url(lambda u: "/auth" not in u, timeout=20000)
+    return pg
 
 
 def group(name, members, permissions=None):
@@ -536,11 +533,11 @@ if V20:
                     frame.locator("section[data-tab='plugins']:not([hidden]) h2").wait_for(timeout=20000)
                     ok_overlay = frame.locator("section[data-tab='plugins'] h2").inner_text() == "Plugins"
                     pg.screenshot(path=f"/tmp/wss-sidebar-{name}.png")
-                    if UI_LOGIN:  # Eingaben im Overlay melden sich als Aktivität (Abmeldung bei Inaktivität)
-                        frame.locator("section[data-tab='plugins'] h2").click()
-                        pg.wait_for_timeout(1500)
-                        check(f"Seitenleiste {name} im Browser: ohne Token im localStorage, Aktivität aus dem Overlay gemeldet",
-                              pg.evaluate("localStorage.getItem('token')") is None and "POST" in acts, acts)
+                    # Eingaben im Overlay melden sich als Aktivität (Abmeldung bei Inaktivität)
+                    frame.locator("section[data-tab='plugins'] h2").click()
+                    pg.wait_for_timeout(1500)
+                    check(f"Seitenleiste {name} im Browser: ohne Token im localStorage, Aktivität aus dem Overlay gemeldet",
+                          pg.evaluate("localStorage.getItem('token')") is None and "POST" in acts, acts)
                     frame.locator("body").press("Escape")
                     pg.wait_for_selector("[data-wss-overlay]", state="detached", timeout=5000)
                     ok_close = True

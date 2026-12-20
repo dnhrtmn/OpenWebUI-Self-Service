@@ -2,7 +2,7 @@
 
 ## Voraussetzungen
 
-- Open WebUI **0.13.x oder 0.14.0** (Event-Functions ab 0.10.0, getestete Schnittstellen 0.13.0/0.14.0)
+- Open WebUI **0.14.3** (getestet). 0.13.x und 0.14.0 laufen mit 2.1.1 noch, werden aber nicht mehr getestet. Event-Functions gibt es ab 0.10.0.
 - `ENABLE_FUNCTIONS` aktiv (Standard)
 - Inbox aktiv: `ENABLE_NOTIFICATIONS=True` (Standard), sonst gibt es keine Benachrichtigungen
 - PostgreSQL oder SQLite als Open-WebUI-Datenbank. Die Function legt ihre Tabelle selbst an und ergänzt bei Updates fehlende Spalten. Der DB-User braucht dafür `CREATE`- und `ALTER`-Rechte im Schema.

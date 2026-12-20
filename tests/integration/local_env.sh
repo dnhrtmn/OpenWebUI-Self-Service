@@ -2,11 +2,11 @@
 # Testumgebung ohne Container: Open WebUI per pip (Python 3.11/3.12), lokales PostgreSQL und Redis.
 # So laufen die Integrationstests im Repository. Voraussetzungen: uv, PostgreSQL-Binaries, redis-server.
 #
-#   OWUI_VERSION=0.14.0 tests/integration/local_env.sh up
+#   tests/integration/local_env.sh up            # Open WebUI 0.14.3, das einzige Testziel ab 2.1.1
 #   ~/wss-it/venv/bin/python tests/integration/run_integration.py --db-url postgresql://postgres@127.0.0.1:55432/owui
 #   tests/integration/local_env.sh down
 set -euo pipefail
-OWUI_VERSION=${OWUI_VERSION:-0.14.0}
+OWUI_VERSION=${OWUI_VERSION:-0.14.3}
 BASE=${BASE:-$HOME/wss-it}
 PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin | tail -1)}
 mkdir -p "$BASE"
@@ -17,7 +17,7 @@ env_vars() {
   export OFFLINE_MODE=true HF_HUB_OFFLINE=1 RAG_EMBEDDING_MODEL_AUTO_UPDATE=false RAG_EMBEDDING_ENGINE=openai
   export RAG_OPENAI_API_BASE_URL=http://127.0.0.1:9/v1 ENABLE_OLLAMA_API=false ENABLE_OPENAI_API=false
   export ENABLE_VERSION_UPDATE_CHECK=false ENV=prod
-  # ab 0.14.2: Tokens der Test-Clients (Anmeldung per API) gelten sonst nur 15 Minuten; ältere Versionen ignorieren das
+  # Tokens der Test-Clients (Anmeldung per API) gelten sonst nur 15 Minuten
   export ACCESS_TOKEN_MAX_AGE=${ACCESS_TOKEN_MAX_AGE:-4h}
 }
 

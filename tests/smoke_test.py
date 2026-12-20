@@ -1,8 +1,9 @@
 """Smoke-Test für functions/workspace_self_service.py gegen nachgebaute Open-WebUI-Schnittstellen.
 
 Aufruf (aus dem Repo-Root):
-    python tests/smoke_test.py --profile 0.13   # FastAPI 0.136.3, ohne Teams, function.enable_started
-    python tests/smoke_test.py --profile 0.14   # FastAPI 0.163.2, mit Teams, function.enabling
+    python tests/smoke_test.py   # Open WebUI 0.14.3: FastAPI 0.163.2, mit Teams, function.enabling
+
+Ab 2.1.1 einziges Testziel: Open WebUI 0.14.3. Die Profile für 0.13 und 0.14.0 sind entfallen.
 
 Die Stubs unter tests/stubs/open_webui bilden nur die Signaturen nach, die die
 Function nutzt. Der Test ersetzt keinen Test gegen eine echte Instanz.
@@ -25,15 +26,12 @@ FUNCTION = ROOT / "functions" / "workspace_self_service.py"
 STUBS = str(ROOT / "tests" / "stubs")
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--profile", choices=["0.13", "0.14"], default="0.14")
+parser.add_argument("--profile", choices=["0.14.3"], default="0.14.3")
 args = parser.parse_args()
-WITH_TEAMS = args.profile == "0.14"
-ENABLE_EVENT = "function.enabling" if WITH_TEAMS else "function.enable_started"
+ENABLE_EVENT = "function.enabling"
 
 os.environ["TEST_DB"] = str(Path(tempfile.mkdtemp()) / "selfservice_test.db")
 sys.path.insert(0, str(ROOT / "tests" / "stubs"))
-if not WITH_TEAMS:
-    sys.modules["open_webui.models.teams"] = None  # Import schlägt fehl wie in 0.13
 
 import fastapi  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
@@ -54,7 +52,7 @@ from open_webui.routers import knowledge as core  # noqa: E402
 from open_webui.routers import skills as core_skills  # noqa: E402
 from open_webui.routers import tools as core_tools  # noqa: E402
 
-print(f"Profil {args.profile} | FastAPI {fastapi.__version__} | Teams: {WITH_TEAMS} | Enable-Event: {ENABLE_EVENT}")
+print(f"Profil Open WebUI {args.profile} | FastAPI {fastapi.__version__} | Enable-Event: {ENABLE_EVENT}")
 
 ok = 0
 
@@ -147,7 +145,7 @@ check("Migration: neue Spalten ergänzt", {"kind", "target_type", "target_id", "
 alt = mine("u-3")
 check("Migration: Altantrag lesbar, Art = Wissensdatenbank", len(alt) == 1 and alt[0]["kind"] == "knowledge", alt)
 
-check("Teams-Modul erkannt" if WITH_TEAMS else "Ohne Teams-Modul lauffähig", (mod.Teams is not None) == WITH_TEAMS)
+check("Teams-Modul erkannt", mod.Teams is not None)
 r = c.get(P, follow_redirects=False)
 check("Portal ohne Login -> Redirect", r.status_code == 302)
 r = c.get(P, headers=H("u-1"))
@@ -165,7 +163,7 @@ r = c.get("/irgendwas")
 check("SPA-Catch-all weiter erreichbar", r.json() == {"spa": "irgendwas"})
 
 me = c.get(f"{P}/api/me", headers=H("u-1")).json()
-exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
+exp = {("group", "g-sales"), ("team", "t-proj")}
 check("me: Zielgruppen, aktive Antragsarten, freigebbare Typen",
       ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True,
                                                                    "connector": True, "access": True}
@@ -860,7 +858,7 @@ run(mod._policy_check(v))
 # Ab 2.1.1: Rechte aus Open WebUI 0.14.1 (Tether, Canvas, Artifacts), geprüft nur bei globaler Funktion
 CFG.STORE["user.permissions"]["features"] = {"tether": True}
 pol = run(mod._policy_check(v))
-check("Policy: features.tether ohne Schlüssel tether.enable nicht gemeldet (vor 0.14.1)",
+check("Policy: features.tether bei abgeschaltetem Tether (kein Schlüssel tether.enable) nicht gemeldet",
       not any(x["permission"] == "features.tether" for x in pol["violations"]), pol)
 CFG.STORE.update({"tether.enable": True, "canvas.enable": True, "artifacts.enable": False})
 G.PERMISSIONS["g-sales"] = {"sharing": {"canvas": True, "public_artifacts": True}, "workspace": {"tools": True}}
@@ -1210,7 +1208,7 @@ mod._sidebar_sync(settings(), False)
 check("Seitenleiste: inaktive Function entfernt den Block, Original exakt zurück", loader.read_text() == ORIGINAL)
 mod._sidebar_sync(settings(), True)
 asyncio.run(mod.Event().event({"subject": {"id": "workspace_self_service"}},
-                              __event_name__="function.disabling" if WITH_TEAMS else "function.disable_started",
+                              __event_name__="function.disabling",
                               __app__=app, __id__="workspace_self_service"))
 check("Seitenleiste: Deaktivieren entfernt den Block", loader.read_text() == ORIGINAL)
 F.VALVES["portal_enabled"] = False
@@ -1387,9 +1385,8 @@ check("Prüfen: Inbox an die Person mit Wirkung", "/-Befehl" in N.SENT[-1][2]["m
 check("Hinzufügen: danach Stand 'hinzugefügt'", cat_items("u-1")[0]["Angebot schreiben"]["state"] == "added")
 check("Abgleich: unterbrochene Freigabe mit vorhandenem Grant gilt als erledigt", run(mod._probe(run(mod._get(acc1)))) is not None)
 
-if WITH_TEAMS:
-    r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": [{"type": "team", "id": "t-proj"}]})
-    check("S01: Teams nur bei Einträgen für alle (Eintrag nur für Vertrieb sichtbar)", r.status_code == 400, r.text)
+r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": [{"type": "team", "id": "t-proj"}]})
+check("S01: Teams nur bei Einträgen für alle (Eintrag nur für Vertrieb sichtbar)", r.status_code == 400, r.text)
 aud = [{"type": "group", "id": "g-sales"}]
 r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": aud})
 acc2 = r.json().get("id")

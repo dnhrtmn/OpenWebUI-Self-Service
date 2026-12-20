@@ -13,7 +13,7 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 
 Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
-> **Status:** Version 2.1.1: Pflicht für Open WebUI ab 0.14.2 (Anmeldung per Cookie, [docs/betrieb.md](docs/betrieb.md#update-auf-211-open-webui-ab-0142)), mit 0.14.3 und 0.14.0 im Integrationstest geprüft (102 bzw. 100 von 100). Version 2.1.0: Katalog „Plugins“ mit Eintrag in der Seitenleiste (Phase 1 des Plans für Version 2), Konnektor-Hinweis im Chat ([docs/chat-hinweis.md](docs/chat-hinweis.md)) und Plugin Discovery im Chat ([docs/discovery.md](docs/discovery.md)). Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210), Sicherheit: [docs/sicherheit.md](docs/sicherheit.md). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen von Open WebUI 0.13.0 und 0.14.0 mit zwei Replicas, PostgreSQL, Redis und Browser: je 100 von 100 Prüfungen mit 2.1.0 bestanden ([docs/integrationstests.md](docs/integrationstests.md)); Chat-Hinweis und Discovery dort noch nicht aufgenommen, von Hand in Open WebUI 0.14.0 geprüft. Smoke-Tests gegen nachgebaute Schnittstellen (422 bzw. 423 Checks je Profil) und CI bei jedem Push.
+> **Status:** Version 2.1.1: Pflicht für Open WebUI ab 0.14.2 (Anmeldung per Cookie, [docs/betrieb.md](docs/betrieb.md#update-auf-211-open-webui-ab-0142)), Testziel ist nur noch Open WebUI 0.14.3 (Integrationstest 103 von 103, Smoke-Test 443 Checks, CI). Version 2.1.0: Katalog „Plugins“ mit Eintrag in der Seitenleiste (Phase 1 des Plans für Version 2), Konnektor-Hinweis im Chat ([docs/chat-hinweis.md](docs/chat-hinweis.md)) und Plugin Discovery im Chat ([docs/discovery.md](docs/discovery.md)). Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210), Sicherheit: [docs/sicherheit.md](docs/sicherheit.md). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen mit zwei Replicas, PostgreSQL, Redis und Browser ([docs/integrationstests.md](docs/integrationstests.md)); Chat-Hinweis und Discovery dort noch nicht aufgenommen. Smoke-Test gegen nachgebaute Schnittstellen und CI bei jedem Push.
 
 ## Warum so und nicht nativ?
 
@@ -44,9 +44,10 @@ Details: [docs/architektur.md](docs/architektur.md).
 
 | Open WebUI | Status | Hinweise |
 |---|---|---|
-| 0.13.x | unterstützt | Zielgruppen nur Gruppen |
-| 0.14.0 | unterstützt | Zielgruppen Gruppen und Teams |
-| 0.14.1 bis 0.14.3 | unterstützt ab 2.1.1 | ab 0.14.2 kein Token mehr im localStorage: mit 2.1.0 bleiben Portal und Seitenleiste leer |
+| 0.14.3 | unterstützt und getestet (ab 2.1.1 einziges Testziel) | ab 0.14.2 kein Token mehr im localStorage: mit 2.1.0 bleiben Portal und Seitenleiste leer |
+| 0.14.1, 0.14.2 | läuft ab 2.1.1, nicht getestet | |
+| 0.14.0 | läuft, nicht mehr getestet | Zielgruppen Gruppen und Teams |
+| 0.13.x | läuft, nicht mehr getestet | Zielgruppen nur Gruppen |
 | < 0.10 | nicht möglich | Event-Functions gibt es erst ab 0.10.0 |
 
 Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
@@ -112,7 +113,7 @@ ui/                                   Portalseite: index.html, style.css, app.js
 tools/build.py                        baut die Function aus src/ und ui/, prüft Regeln, ordnet Traceback-Zeilen zu
 tools/compare_ast.py                  Vergleich zweier Fassungen auf Syntaxbaum-Ebene (Reviews)
 tools/check.sh                        alle Prüfungen für jeden Commit (lokal und in der CI)
-.github/workflows/ci.yml              CI: Build, Build-Regeln, SQL-Schema, Smoke-Tests beider Profile
+.github/workflows/ci.yml              CI: Build, Build-Regeln, SQL-Schema, Smoke-Test Open WebUI 0.14.3
 docs/entwicklung.md                   Aufbau der Quellen, Build, Regeln, Fehlersuche
 docs/architektur.md                   Entscheidungen, Abläufe, Datenmodell, Sicherheit
 docs/installation.md                  Rechtekonzept, Installation, Abnahmetest
@@ -125,7 +126,7 @@ docs/chat-hinweis.md                  Konnektor-Hinweis im Chat: Filter, Action,
 docs/discovery.md                     Plugin Discovery im Chat: Tool, Karten, Suche, Grenzen
 sql/postgresql/schema.sql             Tabellen und Indizes als SQL (für auto_migrate aus)
 tests/integration/                    Integrationstest und Testumgebungen (Podman, lokal)
-tests/smoke_test.py                   Smoke-Test gegen nachgebaute Schnittstellen (Profile 0.13 und 0.14)
+tests/smoke_test.py                   Smoke-Test gegen nachgebaute Schnittstellen (Open WebUI 0.14.3)
 tests/test_build.py                   Test der Build-Regeln
 ```
 
@@ -138,11 +139,8 @@ tools/check.sh                                              # alles, was auch di
 
 python tools/build.py --check && python tests/test_build.py # Bundle aktuell, Build-Regeln (ohne Pakete)
 
-pip install -r tests/requirements.txt "fastapi==0.163.2"   # Profil 0.14
-python tests/smoke_test.py --profile 0.14
-
-pip install "fastapi==0.136.3"                              # Profil 0.13
-python tests/smoke_test.py --profile 0.13
+pip install -r tests/requirements.txt                       # FastAPI und Pydantic wie Open WebUI 0.14.3
+python tests/smoke_test.py
 ```
 
 Die Stubs unter `tests/stubs/open_webui` bilden nur die Schnittstellen nach, die die Function nutzt. Gegen echte Instanzen prüft `tests/integration/run_integration.py`, siehe [docs/integrationstests.md](docs/integrationstests.md).

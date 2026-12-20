@@ -2,7 +2,7 @@
 # Testumgebung für die Integrationstests mit Podman: ein Pod mit PostgreSQL, Redis und zwei
 # Open-WebUI-Replicas (gemeinsame Datenbank, Redis für Websockets und Rate-Limit).
 #
-#   OWUI_IMAGE=registry.intern/open-webui:v0.14.0 \
+#   OWUI_IMAGE=registry.intern/open-webui:v0.14.3 \
 #   POSTGRES_IMAGE=registry.intern/postgres:16 REDIS_IMAGE=registry.intern/redis:7 \
 #   tests/integration/podman_env.sh up
 #   python tests/integration/run_integration.py --db-url postgresql://owui:owui@127.0.0.1:15432/owui
@@ -11,7 +11,7 @@
 # Nur für Testsysteme: Daten liegen in einem Volume, "down" löscht alles.
 set -euo pipefail
 POD=${POD:-wss-it}
-OWUI_IMAGE=${OWUI_IMAGE:?OWUI_IMAGE setzen, z. B. registry.intern/open-webui:v0.14.0}
+OWUI_IMAGE=${OWUI_IMAGE:?OWUI_IMAGE setzen, z. B. registry.intern/open-webui:v0.14.3}
 POSTGRES_IMAGE=${POSTGRES_IMAGE:-docker.io/library/postgres:16}
 REDIS_IMAGE=${REDIS_IMAGE:-docker.io/library/redis:7}
 

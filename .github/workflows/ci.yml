@@ -1,4 +1,4 @@
-# Bei jedem Push und Pull Request: Build, Build-Regeln, SQL-Schema, Smoke-Tests für beide Profile.
+# Bei jedem Push und Pull Request: Build, Build-Regeln, SQL-Schema, Smoke-Test. Testziel: Open WebUI 0.14.3.
 # Dieselben Schritte laufen lokal oder in einer internen CI mit tools/check.sh.
 name: CI
 
@@ -22,21 +22,13 @@ jobs:
       - run: python tests/test_build.py
 
   smoke:
-    name: Smoke-Test Profil ${{ matrix.profile }}
+    name: Smoke-Test Open WebUI 0.14.3
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - profile: "0.13"
-            fastapi: "0.136.3"
-          - profile: "0.14"
-            fastapi: "0.163.2"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r tests/requirements.txt "fastapi==${{ matrix.fastapi }}"
+      - run: pip install -r tests/requirements.txt
       - run: PYTHONPATH=tests/stubs python sql/generate_schema.py --check
-      - run: python tests/smoke_test.py --profile ${{ matrix.profile }}
+      - run: python tests/smoke_test.py
