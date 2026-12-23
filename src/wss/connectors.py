@@ -15,7 +15,7 @@ from sqlalchemy import insert, select, update
 from open_webui.internal.db import get_async_db_context
 from open_webui.models.groups import Groups
 
-from .core import AUTH_LABEL, ROUTE_LABEL, log, _now
+from .core import AUTH_LABEL, LIMIT_STATES, PERSONAL_AUTH, ROUTE_LABEL, log, _now
 from .db import T, T_CONN, _list
 from .settings import _kind_enabled
 from .access import _audience_names, _grant_tuples
@@ -163,7 +163,7 @@ def _persistent_connections() -> bool:
     try:
         from open_webui.models.config import Config
 
-        return bool(Config.persistent_enabled_for("tool_server.connections"))
+        return bool(Config.persistent_enabled_for(CONNECTIONS_KEY))
     except Exception:
         return True
 
@@ -174,6 +174,12 @@ async def _conn_access(user, conn: dict, user_group_ids: set[str]) -> bool:
     return await has_connection_access(user, conn, user_group_ids)
 
 
+async def _pending_connectors(user) -> set[str]:
+    """Konnektoren mit offenem Antrag der Person, auch fehlgeschlagene: Ein weiterer Antrag endete mit 409."""
+    return {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector",
+                                                T.c.status.in_(LIMIT_STATES))}
+
+
 async def _catalog(user, v: dict) -> list[dict]:
     """Konnektoren aus tool_server.connections, ohne Geheimnisse (key, headers, OAuth-Daten)."""
     is_admin = user.role == "admin"
@@ -181,7 +187,7 @@ async def _catalog(user, v: dict) -> list[dict]:
     metas = await _conn_metas()
     by_tool = await _models_by_tool()
     names = await _audience_names()
-    pending = {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector", T.c.status == "pending")}
+    pending = await _pending_connectors(user)
     out = []
     for idx, raw in enumerate(await _connections()):
         key, tool_id = _conn_key(raw, idx)
@@ -223,7 +229,7 @@ async def _catalog(user, v: dict) -> list[dict]:
             "type": raw.get("type") or "openapi",
             "auth_type": auth,
             "auth_label": AUTH_LABEL.get(auth, auth),
-            "personal_login": auth in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "personal_login": auth in PERSONAL_AUTH,
             "enabled": enabled,
             "access": {"public": public, "groups": groups, "other_groups": len(group_ids) - len(shown),
                        "persons": persons, "admins_only": not grants},

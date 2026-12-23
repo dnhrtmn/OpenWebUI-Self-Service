@@ -1,9 +1,9 @@
 """
 title: Konnektor-Hinweis (Self-Service)
 author: dnhrtmn
-version: 1.2.0
-required_open_webui_version: 0.13.0
-description: Erkennt im Chat Konnektoren ohne Freigabe und passende Katalogeinträge, die die Person noch nicht nutzt. Sagt dem Modell, wie es damit umgehen soll, und hängt an genau diese Antwort eine Karte mit dem Weg ins Self-Service. Braucht die Event-Function „Workspace Self-Service“ ab 2.1.0.
+version: 1.3.0
+required_open_webui_version: 0.14.3
+description: Erkennt im Chat Konnektoren ohne Freigabe und passende Katalogeinträge, die die Person noch nicht nutzt. Sagt dem Modell, wie es damit umgehen soll, und hängt an genau diese Antwort eine Karte mit dem Weg ins Self-Service. Braucht die Event-Function „Workspace Self-Service“ ab 2.1.1.
 """
 
 # ---------------------------------------------------------------------------
@@ -11,10 +11,10 @@ description: Erkennt im Chat Konnektoren ohne Freigabe und passende Katalogeintr
 # Diese Datei wird nicht gebaut.
 #
 # Ablauf im Inlet:
-#   1. Schnittstelle der Event-Function holen: __request__.app.state.wss_chat (API >= 2).
+#   1. Schnittstelle der Event-Function holen: __request__.app.state.wss_chat (API >= 3).
 #   2. Letzte Nachricht der Person und das Modell übergeben. Die Event-Function liefert Konnektoren
 #      ohne Zugriff (Name, ID, Suchbegriffe, Katalog, Beschreibung; am Modell hinterlegte) und
-#      passende Katalogeinträge (Titel, Schlagworte), jeweils nur, was die Person sehen darf.
+#      beim Namen genannte Katalogeinträge (Titel), jeweils nur, was die Person sehen darf.
 #   3. Hinweis an die Systemnachricht hängen. Name und Beschreibung von Konnektoren pflegen Admins;
 #      Katalogtitel stammen von Anbietergruppen und stehen nur als zitierte Daten darin.
 #   4. Karte an die Antwort hängen (Ereignis "embeds"). Gestaltung und Ziele kommen aus der
@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("connector_hint_filter")
 
 BRIDGE_ATTR = "wss_chat"
-MIN_API = 2
+MIN_API = 3
 STATE_TEXT = {
     "requestable": "für die Person nicht freigeschaltet, noch nicht beantragt",
     "pending": "für die Person nicht freigeschaltet, ihr Antrag wird gerade geprüft",
@@ -91,7 +91,7 @@ class Filter:
         include_blocked: bool = Field(default=True, description="Auch Konnektoren nennen, für die keine Anträge möglich sind.")
         suggest_catalog: bool = Field(default=True, description="Ab 1.2: Katalogeinträge (Skills, Modelle, Wissensdatenbanken, Tools, Prompt-Vorlagen) vorschlagen, die die Person noch nicht nutzt, wenn ihr Titel in der Nachricht steht. Themen wie „Einkauf“ sucht das Tool „Plugin Discovery“.")
         max_suggestions: int = Field(default=3, ge=1, le=5, description="Höchstens so viele Katalogvorschläge je Nachricht.")
-        card: bool = Field(default=True, description="Karte an die Antwort hängen (Treffer in der Nachricht; am Modell hinterlegte Konnektoren nur bei der ersten Nachricht eines Chats). Für Links ins Self-Service das Valve chat_links (oder sidebar_enabled) einschalten.")
+        card: bool = Field(default=True, description="Karte an die Antwort hängen, nur mit Konnektoren und Einträgen, die zur Nachricht passen. Konnektoren, die nur am Modell hinterlegt sind, stehen nie auf der Karte. Für Links ins Self-Service das Valve chat_links (oder sidebar_enabled) einschalten.")
         notify: bool = Field(default=False, description="Zusätzlich ein Toast, nach denselben Regeln wie die Karte.")
         action_label: str = Field(default="", description="Nur mit der Action „Konnektor freischalten“: Name des Buttons, auf den der Hinweis verweist. Leer = kein Verweis auf einen Button.")
         portal_base_url: str = Field(default="", description="Adresse von Open WebUI für Links ins Portal im Antworttext, z. B. https://ki.example.org. Leer = relativer Link.")
@@ -138,17 +138,17 @@ class Filter:
         if not hints and not suggestions:
             return
         portal_root = (v.portal_base_url or "").rstrip("/") + found.get("portal", "/self-service#connectors").split("#", 1)[0]
-        # Karte und Toast: Treffer in dieser Nachricht immer, am Modell hinterlegte nur zu Beginn des Chats
-        shown = [h for h in hints if h["reason"] != "model" or len(users) == 1]
+        # Karte und Toast nur mit Bezug zur Nachricht; nur am Modell hinterlegte kennt allein das Modell
+        shown = [h for h in hints if h["reason"] != "model"]
         card = bool(v.card and emit is not None and (shown or suggestions))
-        _append_system(messages, self._prompt(hints, suggestions, portal_root, model, card))
+        _append_system(messages, self._prompt(hints, suggestions, portal_root, card))
         body["messages"] = messages
         if card:
             await emit({"type": "embeds", "data": {"embeds": [bridge.hint_card(hints, suggestions, shown)]}})
         if v.notify and emit is not None and (shown or suggestions):
             await emit({"type": "notification", "data": {"type": "info", "content": self._toast(shown, suggestions)}})
 
-    def _prompt(self, hints: list, suggestions: list, portal_root: str, model: Optional[dict], card: bool) -> str:
+    def _prompt(self, hints: list, suggestions: list, portal_root: str, card: bool) -> str:
         lines = ["<self_service_hint>", "Hinweis der Plattform, nicht von der Person geschrieben."]
         if hints:
             lines.append("Diese Konnektoren gibt es hier, die Person hat aber keinen Zugriff. Du kannst sie in diesem "
@@ -161,8 +161,8 @@ class Filter:
                 if h["state"] == "blocked" and h.get("blocked_reason"):
                     item += f": {_one_line(h['blocked_reason'], 160)}"
                 item += ")"
-                if h["reason"] == "model":
-                    item += (f". Das gewählte Modell „{_one_line(h.get('matched') or (model or {}).get('name', ''), 80)}“ "
+                if h.get("model"):
+                    item += (f". Das gewählte Modell „{_one_line(h['model'], 80)}“ "
                              "ist dafür eingerichtet, ohne Zugriff fehlt der Konnektor im Chat")
                 if h.get("notes"):
                     item += f". Hinweis des Admin-Teams: {_one_line(h['notes'], 200)}"
@@ -177,7 +177,10 @@ class Filter:
                              f"{ENTRY_STATE.get(s['state'], s['state'])})")
         ways = []
         if card:
-            ways.append("über die Karte, die zu deiner Antwort angezeigt wird")
+            on_card = [_one_line(h["name"], 80) for h in hints if h["reason"] != "model"]
+            only = f" (nur für {', '.join(on_card)})" if on_card and len(on_card) < len(hints) else ""
+            if on_card or not hints:
+                ways.append(f"über die Karte, die zu deiner Antwort angezeigt wird{only}")
         if self.valves.action_label and hints:
             ways.append(f"über den Button „{_one_line(self.valves.action_label, 40)}“ unter deiner Antwort")
         ways.append(f"im Self-Service: [Self-Service]({portal_root}{'#connectors' if hints else '#plugins'})")

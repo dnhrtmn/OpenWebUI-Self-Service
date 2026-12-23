@@ -1,8 +1,8 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 2.1.0
-required_open_webui_version: 0.13.0
+version: 2.1.1
+required_open_webui_version: 0.14.3
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste und Karten im Chat (mit Filter und Tool). Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
@@ -51,8 +51,9 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   core.py         Konstanten, Labels, Zustand je Replica
 #   db.py           Tabellen, Migration, atomare Zustandswechsel
 #   settings.py     Valves, Präfix, Antragsarten an/aus
+#   sidebar.py      Block in static/loader.js: Seitenleiste und Links aus Karten (ab 2.0)
 #   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
-#   security.py     Bearer-Pflicht, Audit, Hashes, Rate-Limit
+#   security.py     Herkunftsprüfung, Audit, Hashes, Rate-Limit
 #   items.py        eigene Modelle und Skills
 #   connectors.py   Konnektoren und Katalog
 #   catalog.py      Katalog „Plugins“: Einträge, Sichtbarkeit, Pflegerechte (ab 2.0)
@@ -65,12 +66,12 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   kinds/          Fachlogik je Antragsart
 #   approval.py     Freigeben und Ablehnen
 #   recert.py       Rezertifizierung von Konnektor-Zugriffen
-#   ops/            Recovery, Drift, Compliance, Aufbewahrung, Hintergrund-Task, Health
+#   ops/            Recovery, Drift, Compliance, archivierte Konten, Aufbewahrung, Hintergrund-Task, Health
 #   web/            Seite, JSON-API, Guard, Einhängen der Routen
 #   event.py        Event-Function
 #   ui/             Portal-Seite (index.html, style.css, app.js), Seitenleiste (loader.js)
 #
-# Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
+# Mit Integrationstests gegen Open WebUI 0.14.3 geprüft (tests/integration/), Mindestversion ab 2.1.1.
 # Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
 # ---------------------------------------------------------------------------
 
@@ -87,12 +88,6 @@ import logging
 import re
 import time
 
-
-try:  # Teams gibt es erst ab Open WebUI 0.14 (Access-Grant-Principal "team")
-    from open_webui.models.teams import Teams
-except ImportError:
-    Teams = None
-
 log = logging.getLogger("workspace_self_service")
 log.setLevel(logging.INFO)
 
@@ -101,13 +96,14 @@ ROUTE_MARK = "_kbss_route"  # unverändert seit 0.1, damit Updates alte Routen s
 LEGACY_PREFIX = "/kb-antrag"
 CACHE_TTL = 15  # Sekunden; Valves/Aktiv-Status werden pro Replica aus der DB gelesen
 RESERVED_PREFIXES = {"api", "static", "ws", "oauth", "cache", "assets", "_app", "workspace", "admin", "c", "s"}
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen möglich
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
 RELEASE_SUFFIX = "-freigabe"  # ID der veröffentlichten Modellkopie: <Original-ID>-freigabe
-PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "granted", "baseline", "baseline_at",
-              "baseline_source", "drift", "missing", "personal", "type", "source_skill_id", "source_version_id", "recert")
+PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "granted", "added", "baseline", "baseline_at",
+              "baseline_source", "drift", "missing", "personal", "type", "source_skill_id", "source_version_id", "recert",
+              "catalog_id", "object_id", "provider_group_id")  # Bezug der Entscheidung bleibt, Inhalte nicht
 RECOVERY_AFTER = 600  # Sekunden in "approving", danach gilt eine Freigabe als unterbrochen
 MAINT_INTERVAL = 600  # Abgleich hängender Freigaben
 MAINT_HOURLY = 3600  # Drift-Erkennung und Compliance-Check
@@ -116,7 +112,7 @@ MAINT_START_DELAY = 30
 MAINTENANCE_ENABLED = True  # Tests schalten den Hintergrund-Task ab
 ANALYZE_TIMEOUT = 10
 PREFIX_RE = re.compile(r"^/[a-z0-9][a-z0-9-]{0,39}$")
-VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
+VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in Open WebUI 0.14.3
 KINDS = ("knowledge", "share", "tool", "skill", "connector", "access")
 ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
 CONFIRM_KINDS = ("skill",)  # Freigabe macht den Inhalt sofort wirksam -> ausdrückliche Bestätigung (S02)
@@ -129,7 +125,6 @@ ITEM_LABEL = {"model": "Modell", "skill": "Skill", "prompt": "Prompt-Vorlage", "
 ITEM_EFFECT = {"model": "erscheint in der Modellauswahl", "skill": "wird im Chat angeboten",
                "prompt": "steht im Chat als /-Befehl bereit", "knowledge": "ist im Chat mit # nutzbar",
                "tool": "ist im Chat über + nutzbar", "connector": "ist im Chat als Tool-Server nutzbar"}
-CATALOG_STATES = ("draft", "published", "deprecated")
 AUTH_LABEL = {
     "none": "keine",
     "bearer": "API-Key (gemeinsam)",
@@ -139,6 +134,7 @@ AUTH_LABEL = {
     "oauth_2.1_static": "eigene Anmeldung (OAuth 2.1)",
     "oauth_2.1_cimd": "eigene Anmeldung (OAuth 2.1)",
 }
+PERSONAL_AUTH = ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd")  # jede Person meldet sich selbst beim Dienst an
 ROUTE_LABEL = {"direct": "direkt", "litellm": "über LiteLLM", "other": "sonstige"}
 TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 
@@ -193,17 +189,17 @@ T = Table(
     Column("description", Text, nullable=False, default=""),
     Column("justification", Text, nullable=False, default=""),
     Column("audience", JSON, nullable=False),  # [{"type": "group"|"team", "id": ...}] mit Lesezugriff
-    Column("status", Text, nullable=False, index=True),  # pending|approving|approved|rejected|failed|withdrawn
-    Column("source", Text, nullable=False),  # portal|native
+    Column("status", Text, nullable=False, index=True),  # pending|approving|approved|rejected|failed|withdrawn|revoking|revoked
+    Column("source", Text, nullable=False),  # portal|native|catalog|chat
     Column("decided_by", Text, nullable=True),
     Column("decision_comment", Text, nullable=True),
     Column("knowledge_id", Text, nullable=True),
     Column("created_at", BigInteger, nullable=False),
     Column("decided_at", BigInteger, nullable=True),
     # ab 0.4.0
-    Column("kind", Text, nullable=True),  # knowledge|share|tool, NULL = knowledge (Altbestand)
-    Column("target_type", Text, nullable=True),  # share: model|skill, tool: tool, skill: skill
-    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool/skill: neue ID
+    Column("kind", Text, nullable=True),  # core.KINDS, NULL = knowledge (Altbestand)
+    Column("target_type", Text, nullable=True),  # share: model|skill, access: Inhaltstyp, sonst wie kind
+    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool/skill: neue ID, connector: Katalogschlüssel, access: Eintrag
     Column("payload", JSON, nullable=True),  # tool: {"content", "analysis"}, skill: {"files", "analysis", ...}
 )
 _ADDED_COLUMNS = {"kind": "TEXT", "target_type": "TEXT", "target_id": "TEXT", "payload": "JSON"}
@@ -552,8 +548,8 @@ def _kind_enabled(kind: str, v: dict) -> bool:
 #
 # Open WebUI lädt auf jeder Seite /static/loader.js, eine Datei für Anpassungen, die es bei jedem
 # Start neu aus dem Frontend kopiert. Die Function hängt dort einen markierten Block an, den
-# tools/build.py aus ui/loader.js erzeugt. Das Skript zeigt den Eintrag, wenn /api/me antwortet
-# (Portal an, Person angemeldet), und öffnet das Portal als Overlay.
+# tools/build.py aus ui/loader.js erzeugt. Das Skript zeigt den Eintrag, wenn /api/sidebar
+# ihn meldet (Portal an, Person angemeldet, sidebar_enabled), und öffnet das Portal als Overlay.
 #
 # Jede Replica hat ihr eigenes Static-Verzeichnis. Geschrieben wird beim Start (das Event kommt auf
 # jeder Replica), bei Änderungen an der Function und im Wartungs-Task, entfernt beim Deaktivieren.
@@ -654,15 +650,17 @@ def _sidebar_sync(v: dict, active: bool) -> dict:
 # Zielgruppe (S15) und Datenverantwortliche je Konnektor (K5). Dazu Hilfen für access_grants.
 
 # import time
+# from typing import Optional
 
 from pydantic import BaseModel
 from sqlalchemy import select
 
 # from open_webui.internal.db import get_async_db_context
 from open_webui.models.groups import Groups
+from open_webui.models.teams import Teams
 from open_webui.models.users import Users
 
-# from .core import ADMIN_KINDS, CACHE_TTL, _STATE, Teams, _csv, log
+# from .core import ADMIN_KINDS, CACHE_TTL, _STATE, _csv, log
 # from .db import T_RESP
 
 
@@ -732,33 +730,60 @@ def _can_decide_ctx(ctx: dict, rec: dict, v: dict) -> bool:
     return any(resp.get(("group", a["id"])) in ctx["member"] for a in rec.get("audience") or [] if a["type"] == "group")
 
 
+def _decides_any(ctx: dict) -> bool:
+    """Entscheidet die Person (ohne Admin-Rolle) überhaupt etwas? Zentrale Approver, Anbietergruppe, Fachbereich
+    einer Zielgruppe oder Datenverantwortliche. Gilt für die Liste „Zu prüfen“ und den Reiter im Portal."""
+    return ctx["central"] or bool(ctx["providers"]) or any(gid in ctx["member"] for gid in ctx["resp"].values())
+
+
 async def _can_decide(user, rec: dict, v: dict) -> bool:
     return _can_decide_ctx(await _decide_ctx(user, v), rec, v)
 
 
-async def _group_member_ids(gid: str) -> set[str]:
+async def _without_archived(ids: set[str]) -> set[str]:
+    """Archivierte Konten bleiben in ihren Gruppen, können sich aber nicht mehr anmelden.
+    Als Prüfende und Empfänger:innen zählen sie nicht, sonst fiele z. B. der Rückfall auf die Admins weg."""
+    if not ids:
+        return ids
     try:
-        return set(await Groups.get_group_user_ids_by_id(gid))
+        users = await Users.get_users_by_user_ids(list(ids))
+    except Exception as e:
+        log.debug("self-service: Archivstatus nicht lesbar: %s", e)
+        return ids
+    return ids - {u.id for u in users if u.archived_at}
+
+
+async def _group_member_ids(gid: str) -> set[str]:
+    """Mitglieder inklusive Untergruppen, wie bei der Rechteprüfung (_member_ids, _is_approver)."""
+    try:
+        return await _without_archived(set(await Groups.get_group_user_ids_by_id(gid, include_inherited=True)))
     except Exception:
         log.warning("self-service: Gruppe %s nicht lesbar", gid)
         return set()
 
 
+async def _access_reviewers(pg: Optional[str], v: dict) -> set[str]:
+    """Wer über Zugriffe auf einen Katalogeintrag entscheidet: seine gültige Anbietergruppe, ohne Gruppe die zentrale
+    Freigabe, sonst Admins. pg: siehe catalog._provider_of."""
+    return (await _group_member_ids(pg) if pg else await _approver_user_ids(v)) or await _admin_user_ids()
+
+
 async def _reviewers_for(rec: dict, v: dict) -> set[str]:
-    """Empfänger der Inbox-Nachricht zu einem neuen Antrag."""
+    """Empfänger der Inbox-Nachricht zu einem neuen Antrag. Ist sonst niemand zuständig, gehen Anträge, die Admins
+    entscheiden dürfen, an die Admins; sie blieben sonst unbemerkt liegen."""
     kind, resp = rec["kind"], await _responsibilities()
     if kind in ADMIN_KINDS:
         return await _admin_user_ids()
     if kind == "access":
         pg = (rec.get("payload") or {}).get("provider_group_id")
-        if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))):
-            return await _group_member_ids(pg) or await _admin_user_ids()
-        return await _approver_user_ids(v) or await _admin_user_ids()
+        return await _access_reviewers(pg if pg in set(_csv(v.get("catalog_provider_group_ids", ""))) else None, v)
     if kind == "connector":
         owners = resp.get(("connector", rec.get("target_id")))
         if owners:
             return await _group_member_ids(owners) or await _admin_user_ids()
-        return await _admin_user_ids() if "connector" in _admin_kinds(v) else await _approver_user_ids(v)
+        if "connector" in _admin_kinds(v):
+            return await _admin_user_ids()
+        return await _approver_user_ids(v) or await _fallback_admins(v)
     out, central = set(), False
     for a in rec.get("audience") or []:
         gid = resp.get(("group", a["id"])) if a["type"] == "group" else None
@@ -768,7 +793,11 @@ async def _reviewers_for(rec: dict, v: dict) -> set[str]:
             central = True
     if central or not rec.get("audience"):
         out |= await _approver_user_ids(v)
-    return out
+    return out or await _fallback_admins(v)
+
+
+async def _fallback_admins(v: dict) -> set[str]:
+    return await _admin_user_ids() if v["admins_can_approve"] else set()
 
 
 def _share_types(v: dict) -> list[str]:
@@ -778,16 +807,13 @@ def _share_types(v: dict) -> list[str]:
 async def _approver_user_ids(v: dict) -> set[str]:
     ids: set[str] = set()
     for gid in _csv(v["approver_group_ids"]):
-        try:
-            ids.update(await Groups.get_group_user_ids_by_id(gid))
-        except Exception:
-            log.warning("self-service: Approver-Gruppe %s nicht lesbar", gid)
+        ids |= await _group_member_ids(gid)
     return ids
 
 
 async def _admin_user_ids() -> set[str]:
     try:
-        res = await Users.get_users(filter={"roles": ["admin"]}, limit=500)
+        res = await Users.get_users(filter={"roles": ["admin"], "archived": False}, limit=500)
         users = res.get("users", []) if isinstance(res, dict) else res
         return {u["id"] if isinstance(u, dict) else u.id for u in users}
     except Exception as e:
@@ -796,16 +822,15 @@ async def _admin_user_ids() -> set[str]:
 
 
 async def _user_audiences(user) -> list[dict]:
-    """Zielgruppen, die die Person beantragen darf: eigene Gruppen, ab 0.14 auch eigene Teams."""
+    """Zielgruppen, die die Person beantragen darf: eigene Gruppen und eigene Teams."""
     out = [
         {"type": "group", "id": g.id, "name": g.name}
         for g in await Groups.get_groups_by_member_id(user.id, include_inherited=True)
     ]
-    if Teams is not None:
-        try:
-            out += [{"type": "team", "id": t.id, "name": t.name} for t in await Teams.get_teams_by_member_id(user.id)]
-        except Exception as e:  # Teams deaktiviert / Tabelle fehlt
-            log.debug("self-service: Teams nicht lesbar: %s", e)
+    try:
+        out += [{"type": "team", "id": t.id, "name": t.name} for t in await Teams.get_teams_by_member_id(user.id)]
+    except Exception as e:
+        log.debug("self-service: Teams nicht lesbar: %s", e)
     return out
 
 
@@ -814,11 +839,10 @@ async def _audience_names() -> dict[tuple, str]:
     if c and time.monotonic() - c["at"] < CACHE_TTL:
         return c["names"]
     names = {("group", g.id): g.name for g in await Groups.get_all_groups()}
-    if Teams is not None:
-        try:
-            names.update({("team", t.id): t.name for t in await Teams.get_all_teams()})
-        except Exception as e:
-            log.debug("self-service: Teams nicht lesbar: %s", e)
+    try:
+        names.update({("team", t.id): t.name for t in await Teams.get_all_teams()})
+    except Exception as e:
+        log.debug("self-service: Teams nicht lesbar: %s", e)
     _STATE["names"] = {"at": time.monotonic(), "names": names}
     return names
 
@@ -865,22 +889,40 @@ async def _grant_each(resource_type: str, resource_id: str, grants: list[dict], 
 # ===========================================================================
 # src/wss/security.py
 # ===========================================================================
-# Bearer-Pflicht für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit.
+# Herkunftsprüfung für schreibende Aufrufe, Audit-Log, Inhalts-Hashes und Rate-Limit.
 
 # import hashlib
 # import json
 # import time
 # from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
 # from .core import _RATE, SOURCE, log, _now
 
 
-def _require_bearer(request: Request) -> None:
-    # CSRF-Härtung wie bei Prune: zustandsändernde Aufrufe nie nur per Cookie.
-    if not request.headers.get("authorization", "").lower().startswith("bearer "):
-        raise HTTPException(status_code=403, detail="Bearer token required")
+def _same_origin(request: Request) -> bool:
+    """Kommt der Aufruf aus einer Seite derselben Herkunft? Fetch Metadata wie Open WebUI
+    (utils/sessions.same_origin). Sec-Fetch-Site und Origin setzt der Browser, Skripte können sie nicht fälschen."""
+    site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    if site == "same-origin" and origin != "null":
+        return True
+    if site or not origin or origin == "null":
+        return False
+    # Browser ohne Fetch Metadata: Origin muss zum Host passen, unter dem die Anfrage ankam.
+    return urlsplit(origin).netloc.lower() == (request.headers.get("host") or "").strip().lower()
+
+
+def _require_write_auth(request: Request) -> None:
+    # CSRF-Härtung für zustandsändernde Aufrufe: mit Bearer-Header (Skripte, API-Keys) oder aus dem Browser
+    # nur von derselben Herkunft. Open WebUI legt im Browser kein Token im localStorage ab, das Portal meldet
+    # sich per Cookie an. Bis 2.1.0 galt: nie ohne Bearer-Header.
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return
+    if not _same_origin(request):
+        raise HTTPException(status_code=403, detail="Invalid request origin")
 
 
 def _audit(action: str, rec: dict, actor, **extra) -> None:
@@ -1013,7 +1055,7 @@ from sqlalchemy import insert, select, update
 # from open_webui.internal.db import get_async_db_context
 # from open_webui.models.groups import Groups
 
-# from .core import AUTH_LABEL, ROUTE_LABEL, log, _now
+# from .core import AUTH_LABEL, LIMIT_STATES, PERSONAL_AUTH, ROUTE_LABEL, log, _now
 # from .db import T, T_CONN, _list
 # from .settings import _kind_enabled
 # from .access import _audience_names, _grant_tuples
@@ -1161,7 +1203,7 @@ def _persistent_connections() -> bool:
     try:
         from open_webui.models.config import Config
 
-        return bool(Config.persistent_enabled_for("tool_server.connections"))
+        return bool(Config.persistent_enabled_for(CONNECTIONS_KEY))
     except Exception:
         return True
 
@@ -1172,6 +1214,12 @@ async def _conn_access(user, conn: dict, user_group_ids: set[str]) -> bool:
     return await has_connection_access(user, conn, user_group_ids)
 
 
+async def _pending_connectors(user) -> set[str]:
+    """Konnektoren mit offenem Antrag der Person, auch fehlgeschlagene: Ein weiterer Antrag endete mit 409."""
+    return {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector",
+                                                T.c.status.in_(LIMIT_STATES))}
+
+
 async def _catalog(user, v: dict) -> list[dict]:
     """Konnektoren aus tool_server.connections, ohne Geheimnisse (key, headers, OAuth-Daten)."""
     is_admin = user.role == "admin"
@@ -1179,7 +1227,7 @@ async def _catalog(user, v: dict) -> list[dict]:
     metas = await _conn_metas()
     by_tool = await _models_by_tool()
     names = await _audience_names()
-    pending = {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector", T.c.status == "pending")}
+    pending = await _pending_connectors(user)
     out = []
     for idx, raw in enumerate(await _connections()):
         key, tool_id = _conn_key(raw, idx)
@@ -1221,7 +1269,7 @@ async def _catalog(user, v: dict) -> list[dict]:
             "type": raw.get("type") or "openapi",
             "auth_type": auth,
             "auth_label": AUTH_LABEL.get(auth, auth),
-            "personal_login": auth in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "personal_login": auth in PERSONAL_AUTH,
             "enabled": enabled,
             "access": {"public": public, "groups": groups, "other_groups": len(group_ids) - len(shown),
                        "persons": persons, "admins_only": not grants},
@@ -1264,7 +1312,7 @@ from sqlalchemy import delete, insert, select, update
 
 # from .core import ITEM_LABEL, LIMIT_STATES, _STATE, _csv, log, _now
 # from .db import T, T_CAT, _list, _list_light
-# from .access import _admin_user_ids, _approver_user_ids, _group_member_ids, _member_ids, _responsibilities
+# from .access import _admin_user_ids, _group_member_ids, _member_ids, _responsibilities
 # from .connectors import _catalog, _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _model_tool_ids
 # from .notify import _inbox
 # from .fingerprint import _dump, _item_hash
@@ -1550,7 +1598,7 @@ async def _flag_review(e: dict, reason: str, v: dict) -> bool:
         return False
     log.warning("self-service: Katalogeintrag %s muss neu geprüft werden: %s", e["id"], reason)
     pg = _provider_of(e, v)
-    who = (await _group_member_ids(pg) if pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
+    who = (await _group_member_ids(pg) if pg else set()) or await _admin_user_ids()  # wer den Eintrag pflegen darf
     await _inbox(who, f"Katalogeintrag „{e['title']}“ muss neu geprüft werden: {reason} Er ist bis dahin ausgeblendet. "
                       f"Prüfen und speichern unter {_STATE['prefix']}#catalog", f"wss:catalog:{e['id']}:review:{_now()}", v)
     return True
@@ -2138,6 +2186,7 @@ _UI_REQ_STATE = {
     "pending": ("Offen", "warn"), "approving": ("In Bearbeitung", "warn"), "approved": ("Freigegeben", "ok"),
     "rejected": ("Abgelehnt", "bad"), "failed": ("Fehler", "bad"), "withdrawn": ("Zurückgezogen", "muted"),
     "revoked": ("Entzogen", "muted"), "revoking": ("Wird entzogen", "warn"),
+    "accepted": ("Angenommen", "ok"),  # Tools: approved heißt angenommen, nicht installiert (ab 1.0)
 }
 
 _UI_CSS = """
@@ -2292,10 +2341,10 @@ def _ui_hint_card(connectors: list[dict], suggestions: list[dict], base: str) ->
     n_conn, n_sugg = len(connectors), len(suggestions)
     if n_conn and not n_sugg:
         title = "Konnektor nicht freigeschaltet" if n_conn == 1 else f"{n_conn} Konnektoren nicht freigeschaltet"
-        sub = "Für diese Anfrage fehlt dir der Zugriff."
+        sub = "Für diese Anfrage fehlt Ihnen der Zugriff."
         icon = "lock"
     elif n_sugg and not n_conn:
-        title = "Passt zu deiner Anfrage"
+        title = "Passt zu Ihrer Anfrage"
         sub = "Aus dem Katalog"
         icon = "search"
     else:
@@ -2326,7 +2375,7 @@ def _ui_entry_item(r: dict) -> dict:
 def _ui_discovery_card(query: str, results: list[dict], base: str) -> str:
     rows = "".join(_ui_row(_ui_entry_item(r), base) for r in results)
     if not rows:
-        rows = '<div class="empty">Nichts Passendes im Katalog gefunden. Im Self-Service kannst du selbst suchen.</div>'
+        rows = '<div class="empty">Nichts Passendes im Katalog gefunden. Im Self-Service können Sie selbst suchen.</div>'
     title = f"Im Katalog: „{' '.join(query.split())[:60]}“" if query.strip() else "Im Katalog"
     sub = f"{len(results)} Treffer" if results else "Keine Treffer"
     return _ui_page("search", title, sub, rows, base, "Alle Plugins", "#plugins")
@@ -2353,9 +2402,9 @@ def _ui_connectors_card(items: list[dict], base: str, limit_per_group: int = 6) 
         if len(part) > limit_per_group:
             body.append(f'<div class="empty">+ {len(part) - limit_per_group} weitere im Self-Service</div>')
     if not body:
-        body.append('<div class="empty">Für dich sind keine Konnektoren eingerichtet.</div>')
+        body.append('<div class="empty">Für Sie sind keine Konnektoren eingerichtet.</div>')
     ready = sum(1 for i in items if i["state"] == "ready")
-    return _ui_page("connector", "Deine Konnektoren", f"{ready} von {len(items)} nutzbar", "".join(body), base,
+    return _ui_page("connector", "Ihre Konnektoren", f"{ready} von {len(items)} nutzbar", "".join(body), base,
                     "Alle Konnektoren", "#connectors")
 
 
@@ -2366,12 +2415,13 @@ def _ui_requests_card(items: list[dict], base: str) -> str:
         icon = {"connector": "connector", "knowledge": "knowledge", "tool": "tool", "skill": "skill"}.get(
             r["kind"], r.get("target_type") if r.get("target_type") in _UI_ICON else "requests")
         rows.append(_ui_row({"kind": icon, "name": r["name"], "meta": meta, "desc": r.get("note") or "",
-                             "state": r["status"], "state_table": _UI_REQ_STATE}, base))
+                             "state": "accepted" if r["kind"] == "tool" and r["status"] == "approved" else r["status"],
+                             "state_table": _UI_REQ_STATE}, base))
     if not rows:
-        rows.append('<div class="empty">Du hast noch keine Anträge gestellt.</div>')
+        rows.append('<div class="empty">Sie haben noch keine Anträge gestellt.</div>')
     open_ = sum(1 for r in items if r["status"] in ("pending", "approving", "revoking"))
     sub = (f"Die letzten {len(items)}, davon {open_} offen" if open_ else f"Die letzten {len(items)}") if items else "Keine Anträge"
-    return _ui_page("requests", "Deine Anträge", sub, "".join(rows), base, "Alle Anträge", "#mine")
+    return _ui_page("requests", "Ihre Anträge", sub, "".join(rows), base, "Alle Anträge", "#mine")
 
 
 # ===========================================================================
@@ -2386,9 +2436,11 @@ def _ui_requests_card(items: list[dict], base: str) -> str:
 # keine zweite Datenhaltung: Erkennung, Rechte, Anträge und die Karten (rich_ui.py) bleiben hier.
 #
 # Erkannt wird
+# - ein Konnektor ohne Zugriff an der Nachricht: Name, ID, Suchbegriffe der Admins, Titel und
+#   Schlagworte eines sichtbaren Katalogeintrags als ganze Wörter, optional Wörter aus der
+#   Beschreibung. Begriffe, die viele Konnektoren teilen, zählen nicht (ab 2.1.1);
 # - ein Konnektor ohne Zugriff am Modell (meta.toolIds; Open WebUI überspringt ihn sonst ohne
-#   Hinweis) oder an der Nachricht: Name, ID, Suchbegriffe der Admins, Titel und Schlagworte eines
-#   sichtbaren Katalogeintrags als ganze Wörter, optional Wörter aus der Beschreibung;
+#   Hinweis). Ohne Bezug zur Nachricht steht er nur im Hinweis an das Modell, nie auf der Karte;
 # - ab 2.1.0 ein Katalogeintrag (Skill, Modell, Wissensdatenbank, Tool, Prompt-Vorlage), den die
 #   Person sehen, aber noch nicht nutzen kann: Titel als ganze Wörter. Themen (Schlagworte,
 #   Kategorien) sucht das Tool „Plugin Discovery“ auf Nachfrage des Modells.
@@ -2403,19 +2455,21 @@ def _ui_requests_card(items: list[dict], base: str) -> str:
 # import re
 # import time
 import unicodedata
+from collections import Counter
 # from typing import Optional
 
 # from fastapi import HTTPException
 
 # from open_webui.models.users import Users
 
-# from .core import AUTH_LABEL, ITEM_LABEL, LIMIT_STATES, VERIFIED_ROLES, VERSION, _STATE, log
+# from .core import AUTH_LABEL, ITEM_LABEL, PERSONAL_AUTH, VERIFIED_ROLES, VERSION, _STATE, log
 # from .db import T, _list
 # from .settings import _kind_enabled, _settings
 # from .access import _member_ids, _user_audiences
 # from .security import _rate_limit
 # from .connectors import (
-#     _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _persistent_connections,
+#     _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _pending_connectors,
+#     _persistent_connections,
 # )
 # from .catalog import _cat_list, _states, _visible
 # from .submit import _submit_connector
@@ -2424,13 +2478,17 @@ import unicodedata
 # )
 
 
-CHAT_API = 2  # 1: Hinweis, Formular, Antrag; 2 (ab 2.1.0): Discovery, Konnektoren, Anträge, Karten
+# 1: Hinweis, Formular, Antrag; 2 (ab 2.1.0): Discovery, Konnektoren, Anträge, Karten; 3 (ab 2.1.1): Grund "model" heißt
+# nur noch „am Modell hinterlegt, ohne Bezug zur Nachricht“. Filter, Tool und Action verlangen dieselbe Nummer (MIN_API).
+CHAT_API = 3
 CHAT_STATE_ATTR = "wss_chat"  # app.state.wss_chat
 CHAT_INDEX_TTL = 60  # Sekunden; Verbindungen, Katalogangaben und Katalog je Replica
 CHAT_MIN_PHRASE = 3  # kürzere Namen und IDs erkennt der Hinweis nicht als Wort
 CHAT_MIN_WORD = 5  # Wörter aus Beschreibungen
 CHAT_STEM = 6  # Wörter ab dieser Länge vergleicht der Hinweis über ihren Anfang (Kundendaten ~ Kundendatenbank)
+CHAT_COMMON = 2  # Suchbegriffe und Beschreibungswörter an mehr Konnektoren unterscheiden nichts und zählen nicht
 CHAT_MIN_SCORE = 25  # Discovery: Mindestpunkte für einen Treffer
+CHAT_SCORE_SHARE = 0.5  # Discovery: Treffer unter diesem Anteil des besten fallen weg
 # Discovery: Punkte je Fundstelle (ganze Wörter bzw. Wortanfänge)
 CHAT_WEIGHT = {"alias": 100, "title": 80, "tag": 60, "category": 40, "title_word": 30, "tag_word": 20, "summary_word": 15}
 _CHAT_FOLD = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
@@ -2529,12 +2587,15 @@ async def _chat_load() -> dict:
             "requestable": meta.get("requestable", True) is not False,
             "notes": (meta.get("notes") or "")[:300],
             "auth_type": raw.get("auth_type") or "bearer",
-            "phrases": _chat_phrases([name, info.get("id") or ""] + _chat_split(meta.get("keywords"))),
+            "own": _chat_phrases([name, info.get("id") or ""]),
+            "keywords": _chat_phrases(_chat_split(meta.get("keywords"))),
             "stems": _chat_stems(info.get("description") or ""),
             "entry": entry,
-            "cat_phrases": _chat_phrases([entry["title"]] + list(entry["tags"])) if entry else set(),
+            "cat_title": _chat_phrases([entry["title"]]) if entry else set(),
+            "cat_tags": _chat_phrases(entry["tags"]) if entry else set(),
             "cat_stems": _chat_stems(entry.get("summary") or "") if entry else set(),
         })
+    _chat_distinct(items)
     aliases = {i["key"]: i["phrases"] for i in items}
     entries = []
     for e in catalog:
@@ -2553,6 +2614,21 @@ async def _chat_load() -> dict:
     c = {"at": time.monotonic(), "items": items, "entries": entries}
     _STATE["chat_index"] = c
     return c
+
+
+def _chat_distinct(items: list[dict]) -> None:
+    """Nur unterscheidende Begriffe behalten. „Projekte“ oder „Dokumente“ in fast jeder Beschreibung und
+    ein Schlagwort wie „Intranet“ an allen Konnektoren träfen sonst jede Nachricht. Eigener Name, ID und
+    Katalogtitel gelten immer, Schlagworte nur an einem einzigen Konnektor (Themen sucht die Discovery)."""
+    def rare(fields: tuple, most: int) -> set:
+        n = Counter(w for i in items if i["enabled"] for w in set().union(*(i[f] for f in fields)))
+        return {w for w, k in n.items() if k <= most}
+    keywords, tags = rare(("keywords",), CHAT_COMMON), rare(("cat_tags",), 1)
+    stems = rare(("stems", "cat_stems"), CHAT_COMMON)
+    for i in items:
+        i["phrases"] = i["own"] | (i["keywords"] & keywords)
+        i["cat_phrases"] = i["cat_title"] | (i["cat_tags"] & tags)
+        i["stems"], i["cat_stems"] = i["stems"] & stems, i["cat_stems"] & stems
 
 
 async def _chat_index() -> list[dict]:
@@ -2605,11 +2681,6 @@ def _chat_portal() -> str:
     return _STATE["prefix"] or "/self-service"
 
 
-async def _chat_pending(user) -> set:
-    return {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector",
-                                                T.c.status.in_(LIMIT_STATES), limit=50)}
-
-
 def _chat_blocked(item: dict) -> Optional[str]:
     if not item["requestable"]:
         return "Für diesen Konnektor nimmt das Admin-Team keine Anträge an."
@@ -2628,13 +2699,11 @@ async def _chat_suggestions(user, member: set, norm: str, limit: int) -> list[di
         e = x["e"]
         if e["item_type"] == "connector" or not _visible(e, member):
             continue
-        hit = _chat_has(norm, x["title"])
-        if hit:
-            found.append((0, e, hit))
+        if _chat_has(norm, x["title"]):
+            found.append(e)
     if not found:
         return []
-    found.sort(key=lambda f: (f[0], f[1]["title"].lower()))
-    entries = [f[1] for f in found[: limit * 2]]
+    entries = sorted(found, key=lambda e: e["title"].lower())[: limit * 2]
     states = await _states(user, entries, member)
     out = []
     for e in entries:
@@ -2655,17 +2724,19 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
                       include_catalog: bool = False, max_suggestions: int = 3, render: bool = False) -> dict:
     """Konnektoren zur Nachricht bzw. zum Modell, auf die die Person keinen Zugriff hat; ab 2.1.0
     optional passende Katalogeinträge (include_catalog) und die fertige Karte (render)."""
-    v, off = await _chat_settings()
+    v, off = await _chat_settings("")
+    catalog_on = bool(v) and include_catalog and _kind_enabled("access", v)
+    if v is not None and not catalog_on:  # Vorschläge brauchen nur den Katalog, alles andere die Konnektor-Anträge
+        v, off = await _chat_settings()
     if v is None:
         return {"enabled": False, "reason": off, "hints": [], "suggestions": []}
     portal = f"{_chat_portal()}#connectors"
     norm, stems = _chat_norm(text), _chat_stems(text)
     model_tools, model_name = _chat_model_tool_ids(model) if check_model else (set(), "")
-    index = [i for i in await _chat_index() if i["enabled"] and i["chat"]]
+    index = [i for i in await _chat_index() if i["enabled"] and i["chat"]] if _kind_enabled("connector", v) else []
     # Erster Durchlauf ohne Person: Die meisten Nachrichten treffen nichts und kosten keine Abfrage.
     rough = [i for i in index if i["tool_id"] in model_tools
              or _chat_match(i, norm, stems, True, use_description, min_description_hits)]
-    catalog_on = include_catalog and _kind_enabled("access", v)
     rough_cat = catalog_on and any(_chat_has(norm, x["title"]) for x in (await _chat_load())["entries"]
                                    if x["e"]["item_type"] != "connector")
     if not rough and not rough_cat:
@@ -2674,19 +2745,18 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "hints": [], "suggestions": []}
     member = await _member_ids(user)
-    pending = await _chat_pending(user) if rough else set()
+    pending = await _pending_connectors(user) if rough else set()
     hints = []
     for i in rough:
         if await _conn_access(user, i["conn"], member) or i["hidden"]:
             continue  # nutzbar, oder verborgen: Verborgene sieht nur, wer Zugriff hat
         catalog_ok = bool(i["entry"]) and _visible(i["entry"], member)
-        if i["tool_id"] in model_tools:
-            reason, matched = "model", model_name
-        else:
-            found = _chat_match(i, norm, stems, catalog_ok, use_description, min_description_hits)
-            if found is None:  # traf nur über einen Katalogeintrag, den die Person nicht sieht
-                continue
-            reason, matched = found
+        # Bezug zur Nachricht geht vor: "model" heißt nur am Modell hinterlegt, ohne Bezug
+        on_model = i["tool_id"] in model_tools
+        found = _chat_match(i, norm, stems, catalog_ok, use_description, min_description_hits)
+        if found is None and not on_model:  # traf nur über einen Katalogeintrag, den die Person nicht sieht
+            continue
+        reason, matched = found or ("model", model_name)
         blocked = _chat_blocked(i)
         hints.append({
             "key": i["key"],
@@ -2697,25 +2767,31 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
             "notes": i["notes"],
             "reason": reason,
             "matched": matched,
+            "model": model_name if on_model else "",
             "state": "pending" if i["key"] in pending else ("blocked" if blocked else "requestable"),
             "blocked_reason": blocked,
             "auth_label": AUTH_LABEL.get(i["auth_type"], i["auth_type"]),
-            "personal_login": i["auth_type"] in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "personal_login": i["auth_type"] in PERSONAL_AUTH,
             "target": _ui_target_connector(i["key"]),
         })
-    order = {"model": 0, "name": 1, "catalog": 2, "description": 3}
+    if any(h["reason"] in ("name", "catalog") for h in hints):  # beim Namen genannt: Wortähnlichkeit zählt nicht
+        hints = [h for h in hints if h["reason"] != "description" or h["model"]]
+        for h in hints:
+            if h["reason"] == "description":
+                h["reason"], h["matched"] = "model", h["model"]
+    order = {"name": 0, "catalog": 1, "description": 2, "model": 3}
     hints.sort(key=lambda h: order[h["reason"]])
     hints = hints[:max(1, limit)]
     suggestions = await _chat_suggestions(user, member, norm, max(1, max_suggestions)) if rough_cat else []
     out = {"enabled": True, "portal": portal, "hints": hints, "suggestions": suggestions}
-    if render and (hints or suggestions):
+    if render and (suggestions or any(h["reason"] != "model" for h in hints)):
         out["html"] = _chat_hint_html(hints, suggestions)
     return out
 
 
 def _chat_hint_html(hints: list[dict], suggestions: list[dict], only: Optional[list] = None) -> str:
-    """Karte zum Hinweis; only = Teilmenge der Konnektoren (Filter: Modell-Treffer nur zu Beginn)."""
-    shown = hints if only is None else only
+    """Karte zum Hinweis, nur Konnektoren mit Bezug zur Nachricht; only = Teilmenge davon."""
+    shown = [h for h in (hints if only is None else only) if h["reason"] != "model"]
     rows = [{**h, "name": h["display_name"], "description": h["display_description"]} for h in shown]
     return _ui_hint_card(rows, suggestions, _chat_portal())
 
@@ -2729,13 +2805,13 @@ async def _chat_form(user_id: str, text: str = "", model: Optional[dict] = None,
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "hints": [], "options": [],
                 "groups": [], "pending": [], "blocked": [], "detected": False}
-    hints = found["hints"]
+    hints = [h for h in found["hints"] if h["reason"] != "model"] or found["hints"]
     options = [{"key": h["key"], "name": h["name"], "description": h["description"]}
                for h in hints if h["state"] == "requestable"]
     detected = bool(options)
     if not options and _persistent_connections():
         member = await _member_ids(user)
-        pending = await _chat_pending(user)
+        pending = await _pending_connectors(user)
         for i in await _chat_index():
             if (i["enabled"] and not i["hidden"] and i["requestable"] and i["key"] not in pending
                     and not await _conn_access(user, i["conn"], member)):
@@ -2826,26 +2902,26 @@ async def _chat_discover(user_id: str, query: str = "", item_type: str = "", lim
                  "title_stems": set(), "tag_stems": set(), "summary_stems": i["stems"]}
             score, why = _chat_score(x, norm, stems) if query else (1, "")
             if score >= (CHAT_MIN_SCORE if query else 1):
-                conns.append((score, i, why))
+                access = await _conn_access(user, i["conn"], member)
+                if access or not i["hidden"]:  # verborgene zählen auch nicht als bester Treffer
+                    conns.append((score, i, why, access))
+    if query:  # nur, was dem besten Treffer nahekommt: „Jira Tickets“ soll nicht jeden Konnektor mit „Tickets“ zeigen
+        floor = CHAT_SCORE_SHARE * max([s[0] for s in scored + conns], default=0)
+        scored, conns = [s for s in scored if s[0] >= floor], [s for s in conns if s[0] >= floor]
     scored.sort(key=lambda s: (-s[0], s[1]["title"].lower()))
     conns.sort(key=lambda s: (-s[0], s[1]["name"].lower()))
     entries = [s[1] for s in scored[:limit]]
     states = await _states(user, entries, member) if entries else {}
-    results = [{**_chat_entry_public(e, states[e["id"]]), "score": s, "matched": why}
-               for (s, e, why) in scored[:limit]]
-    by_key = {i["key"]: i for i in load["items"]}
-    for (s, e, why), r in zip(scored[:limit], results):  # Konnektor-Einträge: Stand wie im Reiter Konnektoren
+    by_key, results = {i["key"]: i for i in load["items"]}, []
+    for s, e, why in scored[:limit]:
+        r = {**_chat_entry_public(e, states[e["id"]]), "score": s, "matched": why}
         i = by_key.get(e["object_id"]) if e["item_type"] == "connector" else None
-        if i is not None and r["state"] == "available" and _chat_blocked(i):
+        if i is not None and r["state"] == "available" and _chat_blocked(i):  # Stand wie im Reiter Konnektoren
             r["state"] = "blocked"
+        results.append(r)
     if conns and len(results) < limit:
-        pending = await _chat_pending(user)
-        for s, i, why in conns:
-            if len(results) >= limit:
-                break
-            access = await _conn_access(user, i["conn"], member)
-            if i["hidden"] and not access:
-                continue
+        pending = await _pending_connectors(user)
+        for s, i, why, access in conns[:limit - len(results)]:
             state = ("ready" if access else "pending" if i["key"] in pending
                      else "blocked" if _chat_blocked(i) else "requestable")
             results.append({"catalog_id": None, "item_type": "connector", "type_label": ITEM_LABEL["connector"],
@@ -2867,7 +2943,7 @@ async def _chat_connectors(user_id: str, render: bool = True) -> dict:
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "items": []}
     member = await _member_ids(user)
-    pending = await _chat_pending(user)
+    pending = await _pending_connectors(user)
     items = []
     for i in await _chat_index():
         if not i["enabled"]:
@@ -2877,7 +2953,7 @@ async def _chat_connectors(user_id: str, render: bool = True) -> dict:
             continue
         state = ("ready" if access else "pending" if i["key"] in pending
                  else "blocked" if _chat_blocked(i) else "requestable")
-        personal = i["auth_type"] in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd")
+        personal = i["auth_type"] in PERSONAL_AUTH
         items.append({"key": i["key"], "name": i["name"], "description": i["description"], "state": state,
                       "blocked_reason": _chat_blocked(i) if state == "blocked" else None,
                       "meta": "Persönliche Anmeldung beim ersten Aufruf" if personal else "",
@@ -3152,13 +3228,13 @@ async def _publish_copy(request: Request, approver, rec: dict, audience: list, v
                          access_grants=_grants(audience), commit_message=message)
         model = await Models.insert_new_model(form, owner)
         added = _grants(audience)
-        event = getattr(EVENTS, "MODEL_CREATED", None)
+        event = EVENTS.MODEL_CREATED
     else:
         form = ModelForm(id=pid, base_model_id=snap["base_model_id"], name=snap["name"], meta=meta, params=snap["params"],
                          commit_message=message)
         model = await Models.update_model_by_id(pid, form)  # Owner bleibt; Open WebUI legt einen Historien-Eintrag an
         added = await _grant_each("model", pid, _grants(audience), set(_grant_tuples(existing.access_grants)))
-        event = getattr(EVENTS, "MODEL_ACCESS_UPDATED", None)
+        event = EVENTS.MODEL_ACCESS_UPDATED
     if model is None:
         raise RuntimeError("Modellkopie konnte nicht geschrieben werden")
     baseline = _item_hash("model", model)
@@ -3168,12 +3244,11 @@ async def _publish_copy(request: Request, approver, rec: dict, audience: list, v
         if op.get("published_id") == pid:
             op.update(baseline=baseline, baseline_at=_now(), version=version)
             await _set_values(old["id"], {"payload": op})
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=pid, source=SOURCE,
-                                data={"name": snap["name"], "request_id": rec["id"], "version": version})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:
+        await publish_event(request, event, actor=approver, subject_id=pid, source=SOURCE,
+                            data={"name": snap["name"], "request_id": rec["id"], "version": version})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     payload = {**p, "granted": added, "baseline": baseline, "baseline_at": _now(), "version": version}
     return {
         "values": {"payload": payload},
@@ -3204,13 +3279,12 @@ async def _do_share(request: Request, approver, rec: dict, audience: list, v: di
             await Models.update_model_updated_at_by_id(rec["target_id"])
         except Exception as e:
             log.warning("self-service: updated_at nicht gesetzt: %s", e)
-    event = getattr(EVENTS, "MODEL_ACCESS_UPDATED" if rec["target_type"] == "model" else "SKILL_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=rec["target_id"], source=SOURCE,
-                                data={"name": rec["name"], "request_id": rec["id"]})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:
+        await publish_event(request, EVENTS.MODEL_ACCESS_UPDATED if rec["target_type"] == "model" else EVENTS.SKILL_UPDATED,
+                            actor=approver, subject_id=rec["target_id"], source=SOURCE,
+                            data={"name": rec["name"], "request_id": rec["id"]})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     payload = {**(rec.get("payload") or {}), "granted": added, "baseline": _item_hash(rec["target_type"], item),
                "baseline_at": _now()}
     return {
@@ -3307,7 +3381,9 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
 # from ..core import SOURCE, log
 # from ..access import _grants
 # from ..security import _audit
-# from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections
+# from ..connectors import (
+#     CONNECTIONS_KEY, _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections,
+# )
 # from ..notify import _describe
 
 
@@ -3334,9 +3410,7 @@ async def _connector_status(key: str) -> tuple[Optional[dict], Optional[str]]:
 
 
 async def _do_connector(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
-    from open_webui.models.config import Config
-
-    if not Config.persistent_enabled_for("tool_server.connections"):
+    if not _persistent_connections():
         raise PermissionError("Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False).")
     personal = bool((rec.get("payload") or {}).get("personal"))
     wanted = _connector_wanted(rec, audience)
@@ -3357,14 +3431,13 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
     # Nur die Freigaben dieser einen Verbindung ändern, gesperrt gegen parallele Schreiber.
     await _edit_connection(rec["target_id"], add, audit)
     # Zugriff wird bei jedem Aufruf live aus der Config geprüft -> wirkt sofort auf allen Replicas.
-    event = getattr(EVENTS, "CONFIG_TOOL_SERVERS_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id="tool_server.connections", subject_type="config",
-                                source=SOURCE, data={"connector": rec["target_id"], "request_id": rec["id"]})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
-    who = "Sie" if personal else "die gewählten Gruppen"
+    try:
+        await publish_event(request, EVENTS.CONFIG_TOOL_SERVERS_UPDATED, actor=approver, subject_id=CONNECTIONS_KEY,
+                            subject_type="config", source=SOURCE,
+                            data={"connector": rec["target_id"], "request_id": rec["id"]})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
+    who = "Sie" if personal else "Die gewählten Gruppen"
     return {"values": {"payload": {**(rec.get("payload") or {}), "granted": wanted}},
             "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. {who} können ihn jetzt im Chat nutzen."}
 
@@ -3408,13 +3481,12 @@ async def _do_access(request: Request, approver, rec: dict, audience: list, v: d
         except Exception as e:
             log.warning("self-service: updated_at nicht gesetzt: %s", e)
     name = item_type.upper()
-    event = getattr(EVENTS, f"{name}_ACCESS_UPDATED", None) or getattr(EVENTS, f"{name}_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=object_id, source=SOURCE,
-                                data={"name": rec["name"], "request_id": rec["id"], "catalog_id": p.get("catalog_id")})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:  # für Skills kennt Open WebUI kein eigenes ACCESS_UPDATED
+        event = getattr(EVENTS, "SKILL_UPDATED" if item_type == "skill" else f"{name}_ACCESS_UPDATED")
+        await publish_event(request, event, actor=approver, subject_id=object_id, source=SOURCE,
+                            data={"name": rec["name"], "request_id": rec["id"], "catalog_id": p.get("catalog_id")})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     who = "Sie" if p.get("personal") else "Die gewählten Gruppen und Teams"
     return {"values": {"payload": {**p, "granted": wanted, "added": added}},
             "message": f"Ihr Antrag auf „{rec['name']}“ wurde freigegeben. {who} haben jetzt Lesezugriff, "
@@ -3674,7 +3746,7 @@ async def _reject(approver, rec: dict, comment: str, v: dict):
 
 # from .core import RECOVERY_AFTER, _STATE, log, _now
 # from .db import T, _list, _state_claim, _transition
-# from .access import _audience_names, _group_member_ids, _member_ids, _responsibilities
+# from .access import _admin_user_ids, _audience_names, _group_member_ids, _member_ids, _responsibilities
 # from .security import _audit
 # from .connectors import _edit_connection
 # from .notify import _inbox
@@ -3801,7 +3873,7 @@ async def _recert_remind(v: dict) -> int:
         owners = resp.get(("connector", key))
         if not owners or not await _state_claim(f"recert:{key}", days * 86400):
             continue
-        await _inbox(await _group_member_ids(owners), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
+        await _inbox(await _group_member_ids(owners) or await _admin_user_ids(), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
                      f"Bitte prüfen, ob sie noch nötig sind: {_STATE['prefix']}#recert", f"wss:recert:{key}:{_now()}", v)
         sent += 1
     return sent
@@ -4068,6 +4140,16 @@ POLICY_FORBIDDEN = ("workspace.tools", "workspace.tools_import", "sharing.models
                     "sharing.skills", "sharing.public_skills")
 POLICY_AUTHORS = ("workspace.models", "workspace.models_import", "workspace.skills", "workspace.skills_import")
 POLICY_MAINTAINERS = ("workspace.knowledge",)
+# Ab 2.1.1. Geprüft nur, wenn die Funktion global an ist (Config-Schlüssel), und abschaltbar über das Valve
+# policy_exempt_permissions, wenn ein Recht bewusst freigegeben ist.
+POLICY_OPTIONAL = {
+    # Über Tether eingebundene MCP- und OpenAPI-Server sieht nur die Person selbst: an Katalog und Freigabe vorbei.
+    "features.tether": ("tether.enable", "umgeht Konnektor-Katalog und Freigabe"),
+    "sharing.canvas": ("canvas.enable", "Teilen ohne Freigabeweg"),
+    "sharing.public_canvas": ("canvas.enable", "Teilen ohne Freigabeweg"),
+    "sharing.artifacts": ("artifacts.enable", "Teilen ohne Freigabeweg"),
+    "sharing.public_artifacts": ("artifacts.enable", "Teilen ohne Freigabeweg"),
+}
 
 
 def _perm(perms: dict, dotted: str) -> bool:
@@ -4095,6 +4177,10 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
         pass
     authors = set(_csv(v.get("author_group_ids", "")))
     maintainers = set(_csv(v.get("maintainer_group_id", ""))) | set(_csv(v.get("approver_group_ids", "")))
+    exempt = set(_csv(v.get("policy_exempt_permissions", "")))
+    # Funktion global aus: das Recht wirkt nicht und wird nicht gemeldet.
+    gates = {gate: bool(await Config.get(gate, False)) for gate, _ in POLICY_OPTIONAL.values()}
+    optional = {key: rule for key, (gate, rule) in POLICY_OPTIONAL.items() if gates[gate] and key not in exempt}
     violations = []
 
     def check(scope: str, perms: dict, gid: Optional[str]):
@@ -4108,6 +4194,9 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
             if _perm(perms, key) and gid not in maintainers:
                 violations.append({"scope": scope, "group_id": gid, "permission": key,
                                    "rule": "nur KB-Pflege und Approver"})
+        for key, rule in optional.items():
+            if _perm(perms, key):
+                violations.append({"scope": scope, "group_id": gid, "permission": key, "rule": rule})
 
     check("Standardrechte", defaults, None)
     for g in await Groups.get_all_groups():
@@ -4125,6 +4214,55 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
                          f"{first['permission']} ({first['rule']}). Details unter {_STATE['prefix']}#status",
                          f"wss:policy:{sig}", v)
     return result
+
+
+# ===========================================================================
+# src/wss/ops/archived.py
+# ===========================================================================
+# Archivierte Konten: offene Anträge schließen.
+#
+# Archivierte Personen können sich nicht mehr anmelden, ihre Anträge blieben sonst offen und zählten weiter
+# gegen das Limit, wenn das Konto wiederhergestellt wird. Auslöser ist das Event user.archived, die stündliche
+# Wartung fängt verpasste Events ab.
+
+# from typing import Optional
+
+# from open_webui.models.users import Users
+
+# from ..core import OPEN_STATES, log, _now
+# from ..db import T, _list, _transition
+# from ..security import _audit
+
+
+async def _archived_ids(user_ids) -> set[str]:
+    ids = list({u for u in user_ids if u})
+    if not ids:
+        return set()
+    try:
+        users = await Users.get_users_by_user_ids(ids)
+    except Exception as e:
+        log.debug("self-service: Archivstatus nicht lesbar: %s", e)
+        return set()
+    return {u.id for u in users if u.archived_at}
+
+
+async def _close_archived_requests(user_id: Optional[str] = None) -> int:
+    """Offene Anträge archivierter Konten zurückziehen: nach dem Event für eine Person, in der Wartung für alle."""
+    where = [T.c.status.in_(OPEN_STATES)] + ([T.c.user_id == user_id] if user_id else [])
+    recs = await _list(*where, limit=1000)
+    archived = await _archived_ids(r["user_id"] for r in recs)
+    closed = 0
+    for rec in recs:
+        if rec["user_id"] not in archived:
+            continue
+        done = await _transition(rec["id"], OPEN_STATES, {"status": "withdrawn", "decided_at": _now(),
+                                                          "decision_comment": "Konto archiviert"})
+        if done:
+            _audit("withdrawn", done, None, reason="user_archived")
+            closed += 1
+    if closed:
+        log.info("self-service: %d offene(r) Antrag/Anträge archivierter Konten zurückgezogen", closed)
+    return closed
 
 
 # ===========================================================================
@@ -4172,7 +4310,7 @@ async def _purge(v: dict) -> int:
 # Jede Minute (SIDEBAR_INTERVAL): Eintrag in der Seitenleiste prüfen. Alle MAINT_INTERVAL Sekunden:
 # Abgleich hängender Freigaben, Fortsetzen abgebrochener Entzüge.
 # Stündlich zusätzlich Drift, Konnektor-Grants, Erinnerungen zur Rezertifizierung, Compliance-Check,
-# Aufbewahrung und (ab 2.0) der geprüfte Stand der Katalogeinträge.
+# Aufbewahrung, (ab 2.0) der geprüfte Stand der Katalogeinträge und (ab 2.1.1) offene Anträge archivierter Konten.
 
 # import asyncio
 # import time
@@ -4184,6 +4322,7 @@ async def _purge(v: dict) -> int:
 # from .recovery import _reconcile
 # from .drift import _check_connector_grants, _sweep_share_drift
 # from .policy import _policy_check
+# from .archived import _close_archived_requests
 # from .retention import _purge
 # from ..catalog import _catalog_sweep
 
@@ -4198,6 +4337,7 @@ async def _maintenance_once(v: dict, hourly: bool) -> dict:
         if v.get("policy_check", True):
             out["policy_violations"] = len((await _policy_check(v))["violations"])
         out["purged"] = await _purge(v)
+        out["archived_closed"] = await _close_archived_requests()
         if _kind_enabled("access", v):
             out["catalog_review"] = await _catalog_sweep(v)
     _STATE["maintenance"] = {"at": _now(), **out}
@@ -4590,9 +4730,9 @@ from fastapi import Depends, HTTPException, Request
 # from ..settings import _kind_enabled, _settings
 # from ..sidebar import _sidebar_label
 # from ..access import (
-#     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
+#     _audience_names, _decide_ctx, _decides_any, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
 # )
-# from ..security import _audit, _require_bearer
+# from ..security import _audit, _require_write_auth
 # from ..items import _owned_items
 # from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
 # from ..kinds.share import _release_id, _release_meta, _release_of
@@ -4609,14 +4749,13 @@ def _routes_portal(router, prefix: str) -> None:
     async def me(user=Depends(_active_user)):
         v, _ = await _settings()
         ctx = await _decide_ctx(user, v)
-        dept = any(st == "group" and gid in ctx["member"] for (st, _sid), gid in ctx["resp"].items())
         catalog = {"enabled": _kind_enabled("access", v), "provider": False, "visible": 0}
         if catalog["enabled"]:  # Reiter „Plugins“: für Anbieter immer, sonst sobald etwas sichtbar ist
             pctx = await _provider_ctx(user, v)
             catalog["provider"] = _is_provider(pctx)
             catalog["visible"] = sum(1 for e in await _cat_list() if _visible(e, pctx["member"]))
         return {
-            "is_approver": ctx["central"] or dept or bool(ctx["providers"]),
+            "is_approver": _decides_any(ctx),  # Reiter „Zu prüfen“
             "catalog": catalog,
             "recert": user.role == "admin" or bool(await _recert_scope(user)),
             "share_mode": v.get("share_mode", "copy"),
@@ -4651,7 +4790,7 @@ def _routes_portal(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/connectors/meta", include_in_schema=False)
     async def connector_meta(request: Request, body: ConnectorMetaBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if not _is_admin_reviewer(user):
             raise HTTPException(status_code=403, detail="Nur Admins pflegen den Katalog.")
         conns = await _connections()
@@ -4702,9 +4841,9 @@ from sqlalchemy import or_
 # from ..db import T, _count, _get, _list_light, _transition
 # from ..settings import _kind_enabled, _settings
 # from ..access import (
-#     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types,
+#     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _decides_any, _grant_tuples, _share_types,
 # )
-# from ..security import _audit, _rate_limit, _require_bearer
+# from ..security import _audit, _rate_limit, _require_write_auth
 # from ..items import _get_item
 # from ..analysis.tool import _analyze_tool
 # from ..analysis.skill import _analyze_skill
@@ -4727,8 +4866,7 @@ def _routes_requests(router, prefix: str) -> None:
         if scope == "pending":
             # Erst die Rolle, dann die Datenbank (S34): Wer nichts entscheidet, löst keine Abfrage aus.
             ctx = await _decide_ctx(user, v)
-            if not (ctx["central"] or ctx["admin"] or ctx["providers"]
-                    or any(gid in ctx["member"] for gid in ctx["resp"].values())):
+            if not (ctx["admin"] or _decides_any(ctx)):
                 raise HTTPException(status_code=403)
             # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche) in Python; offene Anträge
             # sind wenige Hundert und werden ohne Code, Dateien und Snapshots geladen.
@@ -4776,7 +4914,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/tools/analyze", include_in_schema=False)
     async def analyze(request: Request, body: AnalyzeBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "analyze", v)
         if len(body.content.encode()) > int(v["tool_max_kb"]) * 1024:
@@ -4785,7 +4923,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/skills/analyze", include_in_schema=False)
     async def analyze_skill(request: Request, body: SkillAnalyzeBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "analyze", v)
         files, _meta = await _skill_files_for(user, body.source_skill_id, body.content, v)
@@ -4793,7 +4931,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests", include_in_schema=False)
     async def create(request: Request, body: RequestBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         await _rate_limit(request, user, "write", v)
         if not _kind_enabled(body.kind, v):
@@ -4886,7 +5024,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/approve", include_in_schema=False)
     async def approve(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _load_for_decision(req_id, user, v)
         done = await _approve(request, user, rec, body.comment, body.audience, v, confirm=body.confirm)
@@ -4894,7 +5032,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/reject", include_in_schema=False)
     async def reject(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _load_for_decision(req_id, user, v)
         await _reject(user, rec, body.comment, v)
@@ -4902,7 +5040,7 @@ def _routes_requests(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/requests/{{req_id}}/withdraw", include_in_schema=False)
     async def withdraw(request: Request, req_id: str, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         rec = await _get(req_id)
         if rec is None or rec["user_id"] != user.id:
             raise HTTPException(status_code=404)
@@ -4928,7 +5066,7 @@ from sqlalchemy import insert
 # from ..db import T, T_RESP, _count
 # from ..settings import _kind_enabled, _settings
 # from ..access import _audience_names, _responsibilities
-# from ..security import _audit, _require_bearer
+# from ..security import _audit, _require_write_auth
 # from ..connectors import _catalog
 # from ..ops.policy import _policy_check
 # from ..ops.maintenance import _maintenance_once
@@ -4956,7 +5094,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/policy-check", include_in_schema=False)
     async def admin_policy_check(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         v, _ = await _settings()
@@ -4980,7 +5118,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/admin/responsibilities", include_in_schema=False)
     async def set_responsibility(request: Request, body: ResponsibilityBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         names = await _audience_names()
@@ -5002,7 +5140,7 @@ def _routes_admin(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/maintenance", include_in_schema=False)
     async def admin_maintenance(request: Request, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if user.role != "admin":
             raise HTTPException(status_code=403)
         v, _ = await _settings()
@@ -5018,7 +5156,7 @@ def _routes_admin(router, prefix: str) -> None:
 
 # from ..db import _get
 # from ..settings import _settings
-# from ..security import _require_bearer
+# from ..security import _require_write_auth
 # from ..recert import _recert_list, _recert_revoke, _recert_scope
 # from .schemas import DecisionBody
 # from .common import _active_user
@@ -5033,7 +5171,7 @@ def _routes_recert(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/recert/{{req_id}}/revoke", include_in_schema=False)
     async def recert_revoke(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _get(req_id)
         if rec is None or rec["kind"] != "connector":
@@ -5055,8 +5193,8 @@ from fastapi import Depends, HTTPException, Query, Request
 # from ..core import _STATE, ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
 # from ..db import T
 # from ..settings import _kind_enabled, _settings
-# from ..access import _admin_user_ids, _approver_user_ids, _audience_names, _group_member_ids, _member_ids, _user_audiences
-# from ..security import _audit, _rate_limit, _require_bearer
+# from ..access import _access_reviewers, _admin_user_ids, _audience_names, _member_ids, _user_audiences
+# from ..security import _audit, _rate_limit, _require_write_auth
 # from ..connectors import _conn_metas
 # from ..notify import _inbox
 # from ..submit import _create_request, _submit_connector
@@ -5065,10 +5203,10 @@ from fastapi import Depends, HTTPException, Query, Request
 #     _eligible, _entry_public, _is_provider, _matches, _object, _object_details, _open_access_requests,
 #     _outside_visibility, _provider_ctx, _provider_of, _states, _trust_issue, _visible,
 # )
-
-REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 # from .schemas import CatalogEntryBody, InstallBody
 # from .common import _active_user
+
+REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 
 
 async def _catalog_on() -> dict:
@@ -5177,7 +5315,7 @@ def _routes_catalog(router, prefix: str) -> None:
     async def catalog_install(request: Request, entry_id: str, body: InstallBody, user=Depends(_active_user)):
         # Phase 1: Hinzufügen ist immer ein Antrag. Er geht an die Anbietergruppe des Eintrags,
         # bei Konnektoren an die Zuständigen wie im Reiter Konnektoren.
-        _require_bearer(request)
+        _require_write_auth(request)
         v = await _catalog_on()
         await _rate_limit(request, user, "write", v)
         member = await _member_ids(user)
@@ -5250,7 +5388,7 @@ def _routes_catalog(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/admin/catalog", include_in_schema=False)
     async def catalog_create(request: Request, body: CatalogEntryBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, pctx = await _maintainer(user)
         await _rate_limit(request, user, "write", v)
         values = _clean_entry(body, pctx, await _audience_names())
@@ -5270,7 +5408,7 @@ def _routes_catalog(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/admin/catalog/{{entry_id}}", include_in_schema=False)
     async def catalog_update(request: Request, entry_id: str, body: CatalogEntryBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, pctx = await _maintainer(user)
         await _rate_limit(request, user, "write", v)
         e = await _cat_get(entry_id)
@@ -5303,8 +5441,9 @@ def _routes_catalog(router, prefix: str) -> None:
         if old_pg != new_pg:  # S02: offene Anträge liegen ab jetzt bei der neuen Zuständigkeit
             open_ = await _open_access_requests(entry_id)
             if open_:
-                who = (await _group_member_ids(new_pg) if new_pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
-                await _inbox(who, f"{len(open_)} offene Anträge auf „{rec['title']}“ liegen jetzt bei Ihnen. Prüfung unter "
+                what = "Ein offener Antrag" if len(open_) == 1 else f"{len(open_)} offene Anträge"
+                await _inbox(await _access_reviewers(new_pg, v),
+                             f"{what} auf „{rec['title']}“ {'liegt' if len(open_) == 1 else 'liegen'} jetzt bei Ihnen. Prüfung unter "
                                   f"{_STATE['prefix']}#review", f"wss:catalog:{entry_id}:provider:{new_pg}:{rec['updated_at']}", v)
         _audit("catalog_publish", _cat_audit(rec), user, change="updated",
                before={k: e.get(k) for k in ("status", "visibility", "provider_group_id", "version", "review_reason")},
@@ -5315,7 +5454,7 @@ def _routes_catalog(router, prefix: str) -> None:
     @router.delete(f"{prefix}/api/admin/catalog/{{entry_id}}", include_in_schema=False)
     async def catalog_delete(request: Request, entry_id: str, user=Depends(_active_user)):
         # Entfernt nur den Eintrag. Erteilte Zugriffe bleiben, offene Anträge darauf lassen sich nur noch ablehnen.
-        _require_bearer(request)
+        _require_write_auth(request)
         _v, pctx = await _maintainer(user)
         e = await _cat_get(entry_id)
         if e is None or not _can_maintain(pctx, e):
@@ -5461,6 +5600,7 @@ from open_webui.events import EVENTS
 # from .chat import _chat_register, _chat_reset
 # from .ops.drift import _check_connector_grants, _check_share_drift
 # from .ops.policy import _policy_check
+# from .ops.archived import _close_archived_requests
 # from .ops.maintenance import _start_maintenance
 # from .web.mount import _mount
 
@@ -5484,9 +5624,9 @@ class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
         portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
-        sidebar_enabled: bool = Field(default=False, description="Ab 2.0 (Spike): Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
+        sidebar_enabled: bool = Field(default=False, description="Ab 2.0: Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
         sidebar_label: str = Field(default="Plugins", description="Beschriftung des Eintrags in der Seitenleiste, höchstens 40 Zeichen.")
-        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
+        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“, Tool „Plugin Discovery“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
         enable_access: bool = Field(default=True, description="Ab 2.0: Katalog (Reiter „Plugins“) mit Zugriffsanträgen auf geprüfte Modelle, Skills, Prompts, Wissensdatenbanken, Tools und Konnektoren.")
         catalog_provider_group_ids: str = Field(default="", description="Ab 2.0: Kommagetrennte Gruppen-IDs der Anbieter (anfangs das AI-Team). Mitglieder nehmen Objekte in den Katalog auf, pflegen die Einträge ihrer Gruppe und entscheiden Zugriffsanträge darauf.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
@@ -5511,6 +5651,7 @@ class Event:
         author_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs, die eigene Modelle und Skills bauen dürfen (für den Compliance-Check).")
         share_drift_action: Literal["revoke", "notify"] = Field(default="revoke", description="Geteiltes Modell/Skill nach der Freigabe geändert: revoke = Freigabe entziehen, notify = nur melden.")
         policy_check: bool = Field(default=True, description="Standardrechte und Gruppen stündlich und bei Änderungen gegen die Rechte-Policy prüfen.")
+        policy_exempt_permissions: str = Field(default="", description="Ab 2.1.1: Kommagetrennte Rechte, die der Compliance-Check nicht meldet, weil sie bewusst freigegeben sind. Nur für features.tether, sharing.canvas, sharing.public_canvas, sharing.artifacts und sharing.public_artifacts.")
         skill_allowed_extensions: str = Field(default=".md,.txt,.py,.json,.yaml,.yml,.csv", description="Erlaubte Dateiendungen in Skills, kommagetrennt.")
         skill_allow_binary: bool = Field(default=False, description="Binärdateien in Skills zulassen (Inhalt nicht prüfbar).")
         skill_max_files: int = Field(default=50, ge=1, description="Maximale Anzahl Dateien je Skill.")
@@ -5537,12 +5678,11 @@ class Event:
         if name == "system.startup.completed":  # feuert auf jeder Replica
             await _init(__app__, valves)
             return
-        # 0.13.x: function.enable_started; 0.14: function.enabling
-        if own and name in ("function.enable_started", "function.enabling", "function.valves_updated", "function.updated"):
+        if own and name in (EVENTS.FUNCTION_ENABLING.name, EVENTS.FUNCTION_VALVES_UPDATED.name, EVENTS.FUNCTION_UPDATED.name):
             _STATE["cache"] = {}
             await _init(__app__, valves, force=True)
             return
-        if own and name in ("function.disable_started", "function.disabling"):
+        if own and name == EVENTS.FUNCTION_DISABLING.name:
             _STATE["cache"] = {}
             _sidebar_sync(valves, active=False)  # andere Replicas: das Skript blendet den Eintrag aus, die Wartung räumt auf
             return
@@ -5553,16 +5693,14 @@ class Event:
 
 async def _on_event(name: str, subject_id: Optional[str]) -> None:
     """Fremde Änderungen sofort prüfen. Events kommen ohne Wiederholung, der stündliche Abgleich fängt Lücken."""
-    def ev(attr: str, fallback: str) -> str:  # Namen aus dem Katalog, damit Umbenennungen auffallen
-        return getattr(getattr(EVENTS, attr, None), "name", fallback)
-
-    model_upd, skill_upd = ev("MODEL_UPDATED", "model.updated"), ev("SKILL_UPDATED", "skill.updated")
-    servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
-    policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
-                     ev("GROUP_CREATED", "group.created")}
+    # Namen aus dem Katalog von Open WebUI 0.14.3, Umbenennungen fallen im Integrationstest auf
+    model_upd, skill_upd = EVENTS.MODEL_UPDATED.name, EVENTS.SKILL_UPDATED.name
+    servers_upd = EVENTS.CONFIG_TOOL_SERVERS_UPDATED.name
+    policy_events = {EVENTS.USER_PERMISSIONS_UPDATED.name, EVENTS.GROUP_UPDATED.name, EVENTS.GROUP_CREATED.name}
+    user_archived = EVENTS.USER_ARCHIVED.name
     if name == servers_upd:  # Chat-Hinweis: Verbindungen geändert, Index sofort neu aufbauen
         _chat_reset()
-    if name not in {model_upd, skill_upd, servers_upd} | policy_events:
+    if name not in {model_upd, skill_upd, servers_upd, user_archived} | policy_events:
         return
     try:
         v, active = await _settings()
@@ -5574,6 +5712,8 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
             await _check_connector_grants(v)
         elif name in policy_events and v.get("policy_check", True):
             await _policy_check(v)
+        elif name == user_archived and subject_id:
+            await _close_archived_requests(subject_id)
     except Exception as e:
         log.warning("self-service: Prüfung nach %s fehlgeschlagen: %s", name, e)
 
@@ -5737,18 +5877,33 @@ button.tile strong{font-size:15px}button.tile .sum{font-size:13px}
 </main><script>
 (function(){
 const P=__PREFIX_JSON__;
-const token=localStorage.getItem('token');
+// Anmeldung über das Cookie von Open WebUI (gleiche Herkunft, ab 2.1.1). Open WebUI legt im Browser kein Token im
+// localStorage ab; das HttpOnly-Cookie "token" setzt es bei jeder Erneuerung neu.
+const EMBEDDED=window.self!==window.top;
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
-const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
+const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Portal aus, Guard blockiert',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\\u00e4ndig (auto_migrate aus, sql/ einspielen)',revocation_stuck:'Entzug eines Konnektor-Zugriffs h\\u00e4ngt, siehe Log',sidebar_not_installed:'Skript in static/loader.js nicht geschrieben (Seitenleiste, Links aus Karten)'};
 const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff',access:'Katalog'};
 const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
 let me=null,items=[],current='mine',conns=[],focusConn='',focusEntry='';
-async function api(path,opts){
+// Zugangstoken leben standardmäßig 15 Minuten (ACCESS_TOKEN_MAX_AGE). Im Overlay erneuert Open WebUI die Sitzung über den
+// eigenen fetch-Wrapper im Elternfenster; ein Aufruf darüber setzt auch das Cookie neu. Als eigene Seite geht das
+// nicht (dafür braucht es den Browser-Schlüssel von Open WebUI), dann führt der Weg über die Startseite.
+async function renew(){
+  if(!EMBEDDED)return false;
+  try{await window.parent.fetch('/api/v1/auths/',{cache:'no-store'});return true;}catch(e){return false;}
+}
+function relogin(){
+  if(EMBEDDED){try{window.top.location.reload();return;}catch(e){}}
+  location.href='/';
+}
+async function api(path,opts,retried){
   opts=opts||{};
-  const r=await fetch(P+'/api'+path,Object.assign({},opts,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token}}));
+  const r=await fetch(P+'/api'+path,Object.assign({},opts,{credentials:'same-origin',headers:{'Content-Type':'application/json'}}));
+  if(r.status===401&&!retried&&await renew())return api(path,opts,true);
+  if(r.status===401){relogin();throw new Error('Sitzung abgelaufen, bitte neu anmelden.');}
   const d=await r.json().catch(function(){return {};});
   if(!r.ok) throw new Error(typeof d.detail==='string'?d.detail:('HTTP '+r.status));
   return d;
@@ -6372,23 +6527,38 @@ function lookFont(v){v=typeof v==='string'?v.replace(/[\\u0000-\\u001f\\u007f]/g
 function lookScale(v){const n=parseFloat(v);if(n>=0.5&&n<=3)document.documentElement.style.setProperty('--app-text-scale',String(n));}
 function lookTheme(dark){document.documentElement.classList.add(dark?'dark':'light');}
 async function look(){
-  let src=null;try{if(window.self!==window.top)src=window.parent.document.documentElement;}catch(e){}
+  let src=null;try{if(EMBEDDED)src=window.parent.document.documentElement;}catch(e){}
   if(src){const cs=getComputedStyle(src),f=cs.getPropertyValue('--app-font-family').trim(),sc=cs.getPropertyValue('--app-text-scale').trim();
     if(f)document.documentElement.style.setProperty('--app-font-family',f);lookScale(sc);
     if(src.classList.contains('dark'))lookTheme(true);else if(src.classList.contains('light'))lookTheme(false);return;}
   let t='';try{t=localStorage.getItem('theme')||'';}catch(e){}
   if(t==='light')lookTheme(false);else if(t==='dark'||t==='oled-dark')lookTheme(true);
-  try{const r=await fetch('/api/v1/users/user/settings',{headers:{Authorization:'Bearer '+token}});
+  try{const r=await fetch('/api/v1/users/user/settings',{credentials:'same-origin'});
     if(r.ok){const ui=((await r.json())||{}).ui||{};lookFont(ui.fontFamily);lookScale(ui.textScale);}}catch(e){}
 }
 look();
 // Im Overlay aus der Seitenleiste (ab 2.0): kein Rücklink, Esc schließt das Overlay.
-if(window.self!==window.top){
+if(EMBEDDED){
   document.body.classList.add('embedded');
   document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
 }
+// Abmeldung bei Inaktivität (BROWSER_SESSION_IDLE_TIMEOUT): Open WebUI zählt nur Eingaben im
+// eigenen Fenster, Eingaben im Portal sieht es nicht. Wie Open WebUI selbst höchstens alle 30 Sekunden melden und
+// die anderen Fenster über den Kanal "webui-session" informieren. Ab- und Anmeldung in einem anderen Tab gelten auch hier.
+(function(){
+  const GAP=30000;let last=-Infinity,bc=null;
+  try{bc=new BroadcastChannel('webui-session');
+    bc.onmessage=function(e){if(e.data==='logout')relogin();else if(e.data==='login')location.reload();};}catch(e){}
+  async function seen(ev){
+    if(!ev.isTrusted||document.hidden)return;
+    const now=performance.now();if(now-last<GAP)return;last=now;
+    try{const r=await fetch('/api/v1/auths/sessions/activity',{method:'POST',credentials:'same-origin',cache:'no-store'});
+      if(r.ok&&bc)bc.postMessage('activity');
+    }catch(e){last=now-GAP+1000;}
+  }
+  ['pointerdown','keydown','wheel','touchmove'].forEach(function(t){window.addEventListener(t,seen,{capture:true,passive:true});});
+})();
 (async function(){
-  if(!token){location.href='/';return;}
   try{me=await api('/me');tabs();audiencePickers();
     const first=me.enabled.knowledge?'knowledge':(me.enabled.share&&me.share_types.length)?'share':me.enabled.tool?'tool':me.enabled.skill?'skill':'mine';
     const plugins=!!document.querySelector('#tabs button[data-tab="plugins"]');
@@ -6420,36 +6590,48 @@ _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Serv
   const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9M8 5.25l8 4.5"/></svg>';
-  const state = { token: undefined, allowed: false, embed: true, busy: false, next: 0 };
+  const state = { allowed: false, embed: true, busy: false, next: 0, miss: 0 };
   const OK_AFTER = 300000, RETRY_AFTER = 10000;  // ms: erneut fragen nach Erfolg bzw. nach einem vorübergehenden Fehler
+  const AUTH_RETRY = 2000, AUTH_TRIES = 5;      // 401 beim Laden: Open WebUI erneuert die Sitzung evtl. gerade
 
-  // Darf die Person den Eintrag sehen? Je Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
+  // An- und Abmeldung (ab 2.1.1): Open WebUI legt kein Token im localStorage ab, angemeldet wird per
+  // HttpOnly-Cookie. Den Stand verwirft deshalb die Anmeldeseite (/auth) und der Kanal "webui-session", über den
+  // Open WebUI An- und Abmeldungen an alle Fenster meldet. Danach wird sofort neu gefragt.
+  const onAuthPage = () => location.pathname === "/auth" || location.pathname.startsWith("/auth/");
+  function reset() { state.allowed = false; state.next = 0; state.miss = 0; }
+  try {
+    new BroadcastChannel("webui-session").onmessage = e => {
+      if (e.data === "login" || e.data === "logout") { reset(); schedule(); }
+    };
+  } catch (e) { /* ohne BroadcastChannel: Anmeldeseite und Fünf-Minuten-Takt reichen */ }
+
+  // Darf die Person den Eintrag sehen? Nach jeder Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
   // Vorübergehende Fehler (Netz, 5xx, Neustart) lassen den bisherigen Stand stehen und fragen nach 10 s erneut.
   async function check() {
-    const token = localStorage.getItem("token");
-    if (state.busy || (token === state.token && Date.now() < state.next)) return;
+    if (onAuthPage()) { reset(); return; }
+    if (state.busy || Date.now() < state.next) return;
     state.busy = true;
     let wait = OK_AFTER;
     try {
-      if (token !== state.token) state.allowed = false;
-      if (token) {
-        const r = await fetch(CFG.prefix + "/api/sidebar", { headers: { Authorization: "Bearer " + token } });
-        if (r.ok) {
-          state.allowed = (await r.json()).enabled === true;
-          // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
-          const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
-          const csp = r.headers.get("content-security-policy") || "";
-          state.embed = xfo !== "DENY" && !/frame-ancestors\\s+'none'/i.test(csp);
-        } else if (r.status === 401 || r.status === 403 || r.status === 404) {
-          state.allowed = false;  // abgemeldet, Portal aus oder Function inaktiv: eindeutige Antwort
-        } else {
-          wait = RETRY_AFTER;
-        }
+      const r = await fetch(CFG.prefix + "/api/sidebar", { credentials: "same-origin", cache: "no-store" });
+      if (r.ok) {
+        state.miss = 0;
+        state.allowed = (await r.json()).enabled === true;
+        // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
+        const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
+        const csp = r.headers.get("content-security-policy") || "";
+        state.embed = xfo !== "DENY" && !/frame-ancestors\\s+'none'/i.test(csp);
+      } else if (r.status === 401) {
+        state.allowed = false;  // abgemeldet oder Zugangstoken gerade abgelaufen: erst kurz, dann im normalen Takt
+        if (state.miss++ < AUTH_TRIES) wait = AUTH_RETRY;
+      } else if (r.status === 403 || r.status === 404) {
+        state.allowed = false;  // Portal aus oder Function inaktiv: eindeutige Antwort
+      } else {
+        wait = RETRY_AFTER;
       }
     } catch (e) {
       wait = RETRY_AFTER;
     } finally {
-      state.token = token;
       state.next = Date.now() + wait;
       state.busy = false;
       setTimeout(schedule, wait + 50);

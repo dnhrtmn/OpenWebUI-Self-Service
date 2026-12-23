@@ -7,9 +7,11 @@ app.state.wss_chat ab, die Plugins erreichen es über __request__.app.state. Kei
 keine zweite Datenhaltung: Erkennung, Rechte, Anträge und die Karten (rich_ui.py) bleiben hier.
 
 Erkannt wird
+- ein Konnektor ohne Zugriff an der Nachricht: Name, ID, Suchbegriffe der Admins, Titel und
+  Schlagworte eines sichtbaren Katalogeintrags als ganze Wörter, optional Wörter aus der
+  Beschreibung. Begriffe, die viele Konnektoren teilen, zählen nicht (ab 2.1.1);
 - ein Konnektor ohne Zugriff am Modell (meta.toolIds; Open WebUI überspringt ihn sonst ohne
-  Hinweis) oder an der Nachricht: Name, ID, Suchbegriffe der Admins, Titel und Schlagworte eines
-  sichtbaren Katalogeintrags als ganze Wörter, optional Wörter aus der Beschreibung;
+  Hinweis). Ohne Bezug zur Nachricht steht er nur im Hinweis an das Modell, nie auf der Karte;
 - ab 2.1.0 ein Katalogeintrag (Skill, Modell, Wissensdatenbank, Tool, Prompt-Vorlage), den die
   Person sehen, aber noch nicht nutzen kann: Titel als ganze Wörter. Themen (Schlagworte,
   Kategorien) sucht das Tool „Plugin Discovery“ auf Nachfrage des Modells.
@@ -24,19 +26,21 @@ Hinweis stammen von den Admins)."""
 import re
 import time
 import unicodedata
+from collections import Counter
 from typing import Optional
 
 from fastapi import HTTPException
 
 from open_webui.models.users import Users
 
-from .core import AUTH_LABEL, ITEM_LABEL, LIMIT_STATES, VERIFIED_ROLES, VERSION, _STATE, log
+from .core import AUTH_LABEL, ITEM_LABEL, PERSONAL_AUTH, VERIFIED_ROLES, VERSION, _STATE, log
 from .db import T, _list
 from .settings import _kind_enabled, _settings
 from .access import _member_ids, _user_audiences
 from .security import _rate_limit
 from .connectors import (
-    _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _persistent_connections,
+    _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _pending_connectors,
+    _persistent_connections,
 )
 from .catalog import _cat_list, _states, _visible
 from .submit import _submit_connector
@@ -45,13 +49,17 @@ from .rich_ui import (
 )
 
 
-CHAT_API = 2  # 1: Hinweis, Formular, Antrag; 2 (ab 2.1.0): Discovery, Konnektoren, Anträge, Karten
+# 1: Hinweis, Formular, Antrag; 2 (ab 2.1.0): Discovery, Konnektoren, Anträge, Karten; 3 (ab 2.1.1): Grund "model" heißt
+# nur noch „am Modell hinterlegt, ohne Bezug zur Nachricht“. Filter, Tool und Action verlangen dieselbe Nummer (MIN_API).
+CHAT_API = 3
 CHAT_STATE_ATTR = "wss_chat"  # app.state.wss_chat
 CHAT_INDEX_TTL = 60  # Sekunden; Verbindungen, Katalogangaben und Katalog je Replica
 CHAT_MIN_PHRASE = 3  # kürzere Namen und IDs erkennt der Hinweis nicht als Wort
 CHAT_MIN_WORD = 5  # Wörter aus Beschreibungen
 CHAT_STEM = 6  # Wörter ab dieser Länge vergleicht der Hinweis über ihren Anfang (Kundendaten ~ Kundendatenbank)
+CHAT_COMMON = 2  # Suchbegriffe und Beschreibungswörter an mehr Konnektoren unterscheiden nichts und zählen nicht
 CHAT_MIN_SCORE = 25  # Discovery: Mindestpunkte für einen Treffer
+CHAT_SCORE_SHARE = 0.5  # Discovery: Treffer unter diesem Anteil des besten fallen weg
 # Discovery: Punkte je Fundstelle (ganze Wörter bzw. Wortanfänge)
 CHAT_WEIGHT = {"alias": 100, "title": 80, "tag": 60, "category": 40, "title_word": 30, "tag_word": 20, "summary_word": 15}
 _CHAT_FOLD = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
@@ -150,12 +158,15 @@ async def _chat_load() -> dict:
             "requestable": meta.get("requestable", True) is not False,
             "notes": (meta.get("notes") or "")[:300],
             "auth_type": raw.get("auth_type") or "bearer",
-            "phrases": _chat_phrases([name, info.get("id") or ""] + _chat_split(meta.get("keywords"))),
+            "own": _chat_phrases([name, info.get("id") or ""]),
+            "keywords": _chat_phrases(_chat_split(meta.get("keywords"))),
             "stems": _chat_stems(info.get("description") or ""),
             "entry": entry,
-            "cat_phrases": _chat_phrases([entry["title"]] + list(entry["tags"])) if entry else set(),
+            "cat_title": _chat_phrases([entry["title"]]) if entry else set(),
+            "cat_tags": _chat_phrases(entry["tags"]) if entry else set(),
             "cat_stems": _chat_stems(entry.get("summary") or "") if entry else set(),
         })
+    _chat_distinct(items)
     aliases = {i["key"]: i["phrases"] for i in items}
     entries = []
     for e in catalog:
@@ -174,6 +185,21 @@ async def _chat_load() -> dict:
     c = {"at": time.monotonic(), "items": items, "entries": entries}
     _STATE["chat_index"] = c
     return c
+
+
+def _chat_distinct(items: list[dict]) -> None:
+    """Nur unterscheidende Begriffe behalten. „Projekte“ oder „Dokumente“ in fast jeder Beschreibung und
+    ein Schlagwort wie „Intranet“ an allen Konnektoren träfen sonst jede Nachricht. Eigener Name, ID und
+    Katalogtitel gelten immer, Schlagworte nur an einem einzigen Konnektor (Themen sucht die Discovery)."""
+    def rare(fields: tuple, most: int) -> set:
+        n = Counter(w for i in items if i["enabled"] for w in set().union(*(i[f] for f in fields)))
+        return {w for w, k in n.items() if k <= most}
+    keywords, tags = rare(("keywords",), CHAT_COMMON), rare(("cat_tags",), 1)
+    stems = rare(("stems", "cat_stems"), CHAT_COMMON)
+    for i in items:
+        i["phrases"] = i["own"] | (i["keywords"] & keywords)
+        i["cat_phrases"] = i["cat_title"] | (i["cat_tags"] & tags)
+        i["stems"], i["cat_stems"] = i["stems"] & stems, i["cat_stems"] & stems
 
 
 async def _chat_index() -> list[dict]:
@@ -226,11 +252,6 @@ def _chat_portal() -> str:
     return _STATE["prefix"] or "/self-service"
 
 
-async def _chat_pending(user) -> set:
-    return {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector",
-                                                T.c.status.in_(LIMIT_STATES), limit=50)}
-
-
 def _chat_blocked(item: dict) -> Optional[str]:
     if not item["requestable"]:
         return "Für diesen Konnektor nimmt das Admin-Team keine Anträge an."
@@ -249,13 +270,11 @@ async def _chat_suggestions(user, member: set, norm: str, limit: int) -> list[di
         e = x["e"]
         if e["item_type"] == "connector" or not _visible(e, member):
             continue
-        hit = _chat_has(norm, x["title"])
-        if hit:
-            found.append((0, e, hit))
+        if _chat_has(norm, x["title"]):
+            found.append(e)
     if not found:
         return []
-    found.sort(key=lambda f: (f[0], f[1]["title"].lower()))
-    entries = [f[1] for f in found[: limit * 2]]
+    entries = sorted(found, key=lambda e: e["title"].lower())[: limit * 2]
     states = await _states(user, entries, member)
     out = []
     for e in entries:
@@ -276,17 +295,19 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
                       include_catalog: bool = False, max_suggestions: int = 3, render: bool = False) -> dict:
     """Konnektoren zur Nachricht bzw. zum Modell, auf die die Person keinen Zugriff hat; ab 2.1.0
     optional passende Katalogeinträge (include_catalog) und die fertige Karte (render)."""
-    v, off = await _chat_settings()
+    v, off = await _chat_settings("")
+    catalog_on = bool(v) and include_catalog and _kind_enabled("access", v)
+    if v is not None and not catalog_on:  # Vorschläge brauchen nur den Katalog, alles andere die Konnektor-Anträge
+        v, off = await _chat_settings()
     if v is None:
         return {"enabled": False, "reason": off, "hints": [], "suggestions": []}
     portal = f"{_chat_portal()}#connectors"
     norm, stems = _chat_norm(text), _chat_stems(text)
     model_tools, model_name = _chat_model_tool_ids(model) if check_model else (set(), "")
-    index = [i for i in await _chat_index() if i["enabled"] and i["chat"]]
+    index = [i for i in await _chat_index() if i["enabled"] and i["chat"]] if _kind_enabled("connector", v) else []
     # Erster Durchlauf ohne Person: Die meisten Nachrichten treffen nichts und kosten keine Abfrage.
     rough = [i for i in index if i["tool_id"] in model_tools
              or _chat_match(i, norm, stems, True, use_description, min_description_hits)]
-    catalog_on = include_catalog and _kind_enabled("access", v)
     rough_cat = catalog_on and any(_chat_has(norm, x["title"]) for x in (await _chat_load())["entries"]
                                    if x["e"]["item_type"] != "connector")
     if not rough and not rough_cat:
@@ -295,19 +316,18 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "hints": [], "suggestions": []}
     member = await _member_ids(user)
-    pending = await _chat_pending(user) if rough else set()
+    pending = await _pending_connectors(user) if rough else set()
     hints = []
     for i in rough:
         if await _conn_access(user, i["conn"], member) or i["hidden"]:
             continue  # nutzbar, oder verborgen: Verborgene sieht nur, wer Zugriff hat
         catalog_ok = bool(i["entry"]) and _visible(i["entry"], member)
-        if i["tool_id"] in model_tools:
-            reason, matched = "model", model_name
-        else:
-            found = _chat_match(i, norm, stems, catalog_ok, use_description, min_description_hits)
-            if found is None:  # traf nur über einen Katalogeintrag, den die Person nicht sieht
-                continue
-            reason, matched = found
+        # Bezug zur Nachricht geht vor: "model" heißt nur am Modell hinterlegt, ohne Bezug
+        on_model = i["tool_id"] in model_tools
+        found = _chat_match(i, norm, stems, catalog_ok, use_description, min_description_hits)
+        if found is None and not on_model:  # traf nur über einen Katalogeintrag, den die Person nicht sieht
+            continue
+        reason, matched = found or ("model", model_name)
         blocked = _chat_blocked(i)
         hints.append({
             "key": i["key"],
@@ -318,25 +338,31 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
             "notes": i["notes"],
             "reason": reason,
             "matched": matched,
+            "model": model_name if on_model else "",
             "state": "pending" if i["key"] in pending else ("blocked" if blocked else "requestable"),
             "blocked_reason": blocked,
             "auth_label": AUTH_LABEL.get(i["auth_type"], i["auth_type"]),
-            "personal_login": i["auth_type"] in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "personal_login": i["auth_type"] in PERSONAL_AUTH,
             "target": _ui_target_connector(i["key"]),
         })
-    order = {"model": 0, "name": 1, "catalog": 2, "description": 3}
+    if any(h["reason"] in ("name", "catalog") for h in hints):  # beim Namen genannt: Wortähnlichkeit zählt nicht
+        hints = [h for h in hints if h["reason"] != "description" or h["model"]]
+        for h in hints:
+            if h["reason"] == "description":
+                h["reason"], h["matched"] = "model", h["model"]
+    order = {"name": 0, "catalog": 1, "description": 2, "model": 3}
     hints.sort(key=lambda h: order[h["reason"]])
     hints = hints[:max(1, limit)]
     suggestions = await _chat_suggestions(user, member, norm, max(1, max_suggestions)) if rough_cat else []
     out = {"enabled": True, "portal": portal, "hints": hints, "suggestions": suggestions}
-    if render and (hints or suggestions):
+    if render and (suggestions or any(h["reason"] != "model" for h in hints)):
         out["html"] = _chat_hint_html(hints, suggestions)
     return out
 
 
 def _chat_hint_html(hints: list[dict], suggestions: list[dict], only: Optional[list] = None) -> str:
-    """Karte zum Hinweis; only = Teilmenge der Konnektoren (Filter: Modell-Treffer nur zu Beginn)."""
-    shown = hints if only is None else only
+    """Karte zum Hinweis, nur Konnektoren mit Bezug zur Nachricht; only = Teilmenge davon."""
+    shown = [h for h in (hints if only is None else only) if h["reason"] != "model"]
     rows = [{**h, "name": h["display_name"], "description": h["display_description"]} for h in shown]
     return _ui_hint_card(rows, suggestions, _chat_portal())
 
@@ -350,13 +376,13 @@ async def _chat_form(user_id: str, text: str = "", model: Optional[dict] = None,
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "hints": [], "options": [],
                 "groups": [], "pending": [], "blocked": [], "detected": False}
-    hints = found["hints"]
+    hints = [h for h in found["hints"] if h["reason"] != "model"] or found["hints"]
     options = [{"key": h["key"], "name": h["name"], "description": h["description"]}
                for h in hints if h["state"] == "requestable"]
     detected = bool(options)
     if not options and _persistent_connections():
         member = await _member_ids(user)
-        pending = await _chat_pending(user)
+        pending = await _pending_connectors(user)
         for i in await _chat_index():
             if (i["enabled"] and not i["hidden"] and i["requestable"] and i["key"] not in pending
                     and not await _conn_access(user, i["conn"], member)):
@@ -447,26 +473,26 @@ async def _chat_discover(user_id: str, query: str = "", item_type: str = "", lim
                  "title_stems": set(), "tag_stems": set(), "summary_stems": i["stems"]}
             score, why = _chat_score(x, norm, stems) if query else (1, "")
             if score >= (CHAT_MIN_SCORE if query else 1):
-                conns.append((score, i, why))
+                access = await _conn_access(user, i["conn"], member)
+                if access or not i["hidden"]:  # verborgene zählen auch nicht als bester Treffer
+                    conns.append((score, i, why, access))
+    if query:  # nur, was dem besten Treffer nahekommt: „Jira Tickets“ soll nicht jeden Konnektor mit „Tickets“ zeigen
+        floor = CHAT_SCORE_SHARE * max([s[0] for s in scored + conns], default=0)
+        scored, conns = [s for s in scored if s[0] >= floor], [s for s in conns if s[0] >= floor]
     scored.sort(key=lambda s: (-s[0], s[1]["title"].lower()))
     conns.sort(key=lambda s: (-s[0], s[1]["name"].lower()))
     entries = [s[1] for s in scored[:limit]]
     states = await _states(user, entries, member) if entries else {}
-    results = [{**_chat_entry_public(e, states[e["id"]]), "score": s, "matched": why}
-               for (s, e, why) in scored[:limit]]
-    by_key = {i["key"]: i for i in load["items"]}
-    for (s, e, why), r in zip(scored[:limit], results):  # Konnektor-Einträge: Stand wie im Reiter Konnektoren
+    by_key, results = {i["key"]: i for i in load["items"]}, []
+    for s, e, why in scored[:limit]:
+        r = {**_chat_entry_public(e, states[e["id"]]), "score": s, "matched": why}
         i = by_key.get(e["object_id"]) if e["item_type"] == "connector" else None
-        if i is not None and r["state"] == "available" and _chat_blocked(i):
+        if i is not None and r["state"] == "available" and _chat_blocked(i):  # Stand wie im Reiter Konnektoren
             r["state"] = "blocked"
+        results.append(r)
     if conns and len(results) < limit:
-        pending = await _chat_pending(user)
-        for s, i, why in conns:
-            if len(results) >= limit:
-                break
-            access = await _conn_access(user, i["conn"], member)
-            if i["hidden"] and not access:
-                continue
+        pending = await _pending_connectors(user)
+        for s, i, why, access in conns[:limit - len(results)]:
             state = ("ready" if access else "pending" if i["key"] in pending
                      else "blocked" if _chat_blocked(i) else "requestable")
             results.append({"catalog_id": None, "item_type": "connector", "type_label": ITEM_LABEL["connector"],
@@ -488,7 +514,7 @@ async def _chat_connectors(user_id: str, render: bool = True) -> dict:
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "items": []}
     member = await _member_ids(user)
-    pending = await _chat_pending(user)
+    pending = await _pending_connectors(user)
     items = []
     for i in await _chat_index():
         if not i["enabled"]:
@@ -498,7 +524,7 @@ async def _chat_connectors(user_id: str, render: bool = True) -> dict:
             continue
         state = ("ready" if access else "pending" if i["key"] in pending
                  else "blocked" if _chat_blocked(i) else "requestable")
-        personal = i["auth_type"] in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd")
+        personal = i["auth_type"] in PERSONAL_AUTH
         items.append({"key": i["key"], "name": i["name"], "description": i["description"], "state": state,
                       "blocked_reason": _chat_blocked(i) if state == "blocked" else None,
                       "meta": "Persönliche Anmeldung beim ersten Aufruf" if personal else "",

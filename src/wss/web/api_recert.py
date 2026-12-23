@@ -4,7 +4,7 @@ from fastapi import Depends, HTTPException, Request
 
 from ..db import _get
 from ..settings import _settings
-from ..security import _require_bearer
+from ..security import _require_write_auth
 from ..recert import _recert_list, _recert_revoke, _recert_scope
 from .schemas import DecisionBody
 from .common import _active_user
@@ -19,7 +19,7 @@ def _routes_recert(router, prefix: str) -> None:
 
     @router.post(f"{prefix}/api/recert/{{req_id}}/revoke", include_in_schema=False)
     async def recert_revoke(request: Request, req_id: str, body: DecisionBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         v, _ = await _settings()
         rec = await _get(req_id)
         if rec is None or rec["kind"] != "connector":

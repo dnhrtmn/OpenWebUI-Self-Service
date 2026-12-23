@@ -30,17 +30,17 @@ T = Table(
     Column("description", Text, nullable=False, default=""),
     Column("justification", Text, nullable=False, default=""),
     Column("audience", JSON, nullable=False),  # [{"type": "group"|"team", "id": ...}] mit Lesezugriff
-    Column("status", Text, nullable=False, index=True),  # pending|approving|approved|rejected|failed|withdrawn
-    Column("source", Text, nullable=False),  # portal|native
+    Column("status", Text, nullable=False, index=True),  # pending|approving|approved|rejected|failed|withdrawn|revoking|revoked
+    Column("source", Text, nullable=False),  # portal|native|catalog|chat
     Column("decided_by", Text, nullable=True),
     Column("decision_comment", Text, nullable=True),
     Column("knowledge_id", Text, nullable=True),
     Column("created_at", BigInteger, nullable=False),
     Column("decided_at", BigInteger, nullable=True),
     # ab 0.4.0
-    Column("kind", Text, nullable=True),  # knowledge|share|tool, NULL = knowledge (Altbestand)
-    Column("target_type", Text, nullable=True),  # share: model|skill, tool: tool, skill: skill
-    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool/skill: neue ID
+    Column("kind", Text, nullable=True),  # core.KINDS, NULL = knowledge (Altbestand)
+    Column("target_type", Text, nullable=True),  # share: model|skill, access: Inhaltstyp, sonst wie kind
+    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool/skill: neue ID, connector: Katalogschlüssel, access: Eintrag
     Column("payload", JSON, nullable=True),  # tool: {"content", "analysis"}, skill: {"files", "analysis", ...}
 )
 _ADDED_COLUMNS = {"kind": "TEXT", "target_type": "TEXT", "target_id": "TEXT", "payload": "JSON"}

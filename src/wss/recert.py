@@ -8,7 +8,7 @@ from fastapi import HTTPException, Request
 
 from .core import RECOVERY_AFTER, _STATE, log, _now
 from .db import T, _list, _state_claim, _transition
-from .access import _audience_names, _group_member_ids, _member_ids, _responsibilities
+from .access import _admin_user_ids, _audience_names, _group_member_ids, _member_ids, _responsibilities
 from .security import _audit
 from .connectors import _edit_connection
 from .notify import _inbox
@@ -135,7 +135,7 @@ async def _recert_remind(v: dict) -> int:
         owners = resp.get(("connector", key))
         if not owners or not await _state_claim(f"recert:{key}", days * 86400):
             continue
-        await _inbox(await _group_member_ids(owners), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
+        await _inbox(await _group_member_ids(owners) or await _admin_user_ids(), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
                      f"Bitte prüfen, ob sie noch nötig sind: {_STATE['prefix']}#recert", f"wss:recert:{key}:{_now()}", v)
         sent += 1
     return sent

@@ -29,15 +29,15 @@ functions/…service.py    gebaut, eingecheckt, wird eingespielt
 # 2. Bundle bauen
 python tools/build.py
 # 3. Prüfen: alles, was auch die CI prüft
-tools/check.sh                              # Build-Regeln, Build-Tests, SQL-Schema, Smoke-Tests 0.13 und 0.14
+tools/check.sh                              # Build-Regeln, Build-Tests, SQL-Schema, Smoke-Test Open WebUI 0.14.3
 # 4. Quellen und Bundle gemeinsam committen
 ```
 
-`tools/check.sh` nimmt `python3` für alles. Für die Smoke-Tests braucht jedes Profil `tests/requirements.txt` mit seiner FastAPI-Version (0.13: `fastapi==0.136.3`, 0.14: `fastapi==0.163.2`); mit `PY013=… PY014=… tools/check.sh` laufen sie in getrennten Umgebungen. Einzeln: `python tools/build.py --check`, `python tests/test_build.py`, `python tests/smoke_test.py --profile 0.14`.
+Testziel ist ab 2.1.1 nur noch Open WebUI 0.14.3. `tools/check.sh` nimmt `python3` für alles, eine andere Umgebung mit `PY=… tools/check.sh`. Smoke-Test und SQL-Schema brauchen `tests/requirements.txt` (FastAPI 0.163.2 und Pydantic 2.13.4 wie Open WebUI 0.14.3). Einzeln: `python tools/build.py --check`, `python tests/test_build.py`, `python tests/smoke_test.py`.
 
 ## CI
 
-`.github/workflows/ci.yml` führt bei jedem Push und Pull Request dieselben Schritte aus: Build und Build-Regeln, dann je Profil SQL-Schema und Smoke-Test. Für eine interne CI (GitLab, Jenkins) genügt ein Job, der `tools/check.sh` aufruft. Die Integrationstests unter `tests/integration/` brauchen echte Instanzen und laufen bei Releases und Open-WebUI-Upgrades, nicht bei jedem Commit.
+`.github/workflows/ci.yml` führt bei jedem Push und Pull Request dieselben Schritte aus: Build und Build-Regeln, dann SQL-Schema und Smoke-Test für Open WebUI 0.14.3. Für eine interne CI (GitLab, Jenkins) genügt ein Job, der `tools/check.sh` aufruft. Die Integrationstests unter `tests/integration/` brauchen echte Instanzen und laufen bei Releases und Open-WebUI-Upgrades, nicht bei jedem Commit.
 
 `python tools/build.py --check` ist rot, wenn das Bundle nicht zu den Quellen passt oder eine Regel verletzt ist. Ist `node` installiert, prüft er zusätzlich die Syntax von `ui/app.js` und `ui/loader.js`. Das Build-Skript braucht nur Python 3.11 oder neuer, keine Pakete.
 
@@ -49,12 +49,12 @@ Reihenfolge wie im Bundle (`MODULES` in `tools/build.py`):
 
 | Modul | Inhalt |
 |---|---|
-| `core.py` | Konstanten, Labels, Zustand je Replica (`_STATE`, `_RATE`), optionaler Import von `Teams` |
+| `core.py` | Konstanten, Labels, Zustand je Replica (`_STATE`, `_RATE`) |
 | `db.py` | Tabellen, Migration, atomare Zustandswechsel (`_insert_checked`, `_transition`) |
 | `settings.py` | Valves lesen, Routen-Präfix prüfen, Antragsarten an oder aus |
 | `sidebar.py` | Block in `static/loader.js` schreiben und entfernen (Seitenleiste „Plugins“, ab 2.0) |
 | `access.py` | Rollen, Zuständigkeiten, Zielgruppen, Hilfen für `access_grants` |
-| `security.py` | Bearer-Pflicht, Audit-Log, Inhalts-Hashes, Rate-Limit |
+| `security.py` | Herkunftsprüfung für schreibende Aufrufe, Audit-Log, Inhalts-Hashes, Rate-Limit |
 | `items.py` | eigene Modelle und Skills der Antragsteller:innen |
 | `connectors.py` | Konnektoren aus `tool_server.connections`, Katalog ohne Geheimnisse |
 | `catalog.py` | Katalog „Plugins“ (ab 2.0): Einträge, Sichtbarkeit, Pflegerechte, aufnehmbare Objekte, Stand je Person |
@@ -67,7 +67,7 @@ Reihenfolge wie im Bundle (`MODULES` in `tools/build.py`):
 | `kinds/knowledge.py`, `share.py`, `tool.py`, `skill.py`, `connector.py`, `access.py` | Fachlogik je Antragsart, aufgerufen über `HANDLERS` (`access`: Lesezugriff auf einen Katalogeintrag, ab 2.0) |
 | `approval.py` | Freigeben und Ablehnen, Prüfung zum Freigabezeitpunkt |
 | `recert.py` | Rezertifizierung von Konnektor-Zugriffen |
-| `ops/recovery.py`, `drift.py`, `policy.py`, `retention.py`, `maintenance.py`, `health.py` | Betrieb |
+| `ops/recovery.py`, `drift.py`, `policy.py`, `archived.py`, `retention.py`, `maintenance.py`, `health.py` | Betrieb (`archived.py` ab 2.1.1: offene Anträge archivierter Konten) |
 | `web/schemas.py`, `web/common.py` | Request-Bodies, gemeinsame Hilfen der Routen |
 | `web/page.py`, `api_portal.py`, `api_requests.py`, `api_admin.py`, `api_recert.py`, `api_catalog.py`, `guard.py` | Routengruppen (`_routes_*`) |
 | `web/mount.py` | Routen einhängen (Prune-Muster), Selbsttest des Guards |
@@ -88,7 +88,7 @@ Im Bundle teilen sich alle Module einen Namensraum. Die Quellen sollen trotzdem 
 7. **Die Seite hat genau ein `<style>` und ein `<script>`**, denn `_render_page` setzt die CSP-Nonce nur am ersten. Externe Ressourcen gibt es nicht.
 8. **Keine Zeichenfolgen `from utils`, `from apps`, `from main`, `from config`**, auch nicht in Kommentaren oder Texten. Open WebUI ersetzt sie beim Laden im ganzen Code (`upgrade_source`).
 
-Importe von Open WebUI, die es nur in manchen Versionen gibt, stehen als `try/except` im Modul. `Teams` in `core.py` ist das Beispiel.
+Importe von Open WebUI stehen direkt im Modul, seit 2.1.1 gibt es nur noch eine unterstützte Version. `try/except` umschließt nur, worauf die Function verzichten kann (z. B. `frontmatter`, `DEFAULT_USER_PERMISSIONS`).
 
 ## Fehlersuche: vom Traceback zur Quelle
 

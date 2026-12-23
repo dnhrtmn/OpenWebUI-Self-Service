@@ -13,6 +13,7 @@ from .sidebar import _sidebar_sync
 from .chat import _chat_register, _chat_reset
 from .ops.drift import _check_connector_grants, _check_share_drift
 from .ops.policy import _policy_check
+from .ops.archived import _close_archived_requests
 from .ops.maintenance import _start_maintenance
 from .web.mount import _mount
 
@@ -36,9 +37,9 @@ class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
         portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
-        sidebar_enabled: bool = Field(default=False, description="Ab 2.0 (Spike): Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
+        sidebar_enabled: bool = Field(default=False, description="Ab 2.0: Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
         sidebar_label: str = Field(default="Plugins", description="Beschriftung des Eintrags in der Seitenleiste, höchstens 40 Zeichen.")
-        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
+        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“, Tool „Plugin Discovery“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
         enable_access: bool = Field(default=True, description="Ab 2.0: Katalog (Reiter „Plugins“) mit Zugriffsanträgen auf geprüfte Modelle, Skills, Prompts, Wissensdatenbanken, Tools und Konnektoren.")
         catalog_provider_group_ids: str = Field(default="", description="Ab 2.0: Kommagetrennte Gruppen-IDs der Anbieter (anfangs das AI-Team). Mitglieder nehmen Objekte in den Katalog auf, pflegen die Einträge ihrer Gruppe und entscheiden Zugriffsanträge darauf.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
@@ -63,6 +64,7 @@ class Event:
         author_group_ids: str = Field(default="", description="Kommagetrennte Gruppen-IDs, die eigene Modelle und Skills bauen dürfen (für den Compliance-Check).")
         share_drift_action: Literal["revoke", "notify"] = Field(default="revoke", description="Geteiltes Modell/Skill nach der Freigabe geändert: revoke = Freigabe entziehen, notify = nur melden.")
         policy_check: bool = Field(default=True, description="Standardrechte und Gruppen stündlich und bei Änderungen gegen die Rechte-Policy prüfen.")
+        policy_exempt_permissions: str = Field(default="", description="Ab 2.1.1: Kommagetrennte Rechte, die der Compliance-Check nicht meldet, weil sie bewusst freigegeben sind. Nur für features.tether, sharing.canvas, sharing.public_canvas, sharing.artifacts und sharing.public_artifacts.")
         skill_allowed_extensions: str = Field(default=".md,.txt,.py,.json,.yaml,.yml,.csv", description="Erlaubte Dateiendungen in Skills, kommagetrennt.")
         skill_allow_binary: bool = Field(default=False, description="Binärdateien in Skills zulassen (Inhalt nicht prüfbar).")
         skill_max_files: int = Field(default=50, ge=1, description="Maximale Anzahl Dateien je Skill.")
@@ -89,12 +91,11 @@ class Event:
         if name == "system.startup.completed":  # feuert auf jeder Replica
             await _init(__app__, valves)
             return
-        # 0.13.x: function.enable_started; 0.14: function.enabling
-        if own and name in ("function.enable_started", "function.enabling", "function.valves_updated", "function.updated"):
+        if own and name in (EVENTS.FUNCTION_ENABLING.name, EVENTS.FUNCTION_VALVES_UPDATED.name, EVENTS.FUNCTION_UPDATED.name):
             _STATE["cache"] = {}
             await _init(__app__, valves, force=True)
             return
-        if own and name in ("function.disable_started", "function.disabling"):
+        if own and name == EVENTS.FUNCTION_DISABLING.name:
             _STATE["cache"] = {}
             _sidebar_sync(valves, active=False)  # andere Replicas: das Skript blendet den Eintrag aus, die Wartung räumt auf
             return
@@ -105,16 +106,14 @@ class Event:
 
 async def _on_event(name: str, subject_id: Optional[str]) -> None:
     """Fremde Änderungen sofort prüfen. Events kommen ohne Wiederholung, der stündliche Abgleich fängt Lücken."""
-    def ev(attr: str, fallback: str) -> str:  # Namen aus dem Katalog, damit Umbenennungen auffallen
-        return getattr(getattr(EVENTS, attr, None), "name", fallback)
-
-    model_upd, skill_upd = ev("MODEL_UPDATED", "model.updated"), ev("SKILL_UPDATED", "skill.updated")
-    servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
-    policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
-                     ev("GROUP_CREATED", "group.created")}
+    # Namen aus dem Katalog von Open WebUI 0.14.3, Umbenennungen fallen im Integrationstest auf
+    model_upd, skill_upd = EVENTS.MODEL_UPDATED.name, EVENTS.SKILL_UPDATED.name
+    servers_upd = EVENTS.CONFIG_TOOL_SERVERS_UPDATED.name
+    policy_events = {EVENTS.USER_PERMISSIONS_UPDATED.name, EVENTS.GROUP_UPDATED.name, EVENTS.GROUP_CREATED.name}
+    user_archived = EVENTS.USER_ARCHIVED.name
     if name == servers_upd:  # Chat-Hinweis: Verbindungen geändert, Index sofort neu aufbauen
         _chat_reset()
-    if name not in {model_upd, skill_upd, servers_upd} | policy_events:
+    if name not in {model_upd, skill_upd, servers_upd, user_archived} | policy_events:
         return
     try:
         v, active = await _settings()
@@ -126,5 +125,7 @@ async def _on_event(name: str, subject_id: Optional[str]) -> None:
             await _check_connector_grants(v)
         elif name in policy_events and v.get("policy_check", True):
             await _policy_check(v)
+        elif name == user_archived and subject_id:
+            await _close_archived_requests(subject_id)
     except Exception as e:
         log.warning("self-service: Prüfung nach %s fehlgeschlagen: %s", name, e)

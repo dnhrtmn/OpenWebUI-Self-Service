@@ -2,7 +2,7 @@
 # Testumgebung für die Integrationstests mit Podman: ein Pod mit PostgreSQL, Redis und zwei
 # Open-WebUI-Replicas (gemeinsame Datenbank, Redis für Websockets und Rate-Limit).
 #
-#   OWUI_IMAGE=registry.intern/open-webui:v0.14.0 \
+#   OWUI_IMAGE=registry.intern/open-webui:v0.14.3 \
 #   POSTGRES_IMAGE=registry.intern/postgres:16 REDIS_IMAGE=registry.intern/redis:7 \
 #   tests/integration/podman_env.sh up
 #   python tests/integration/run_integration.py --db-url postgresql://owui:owui@127.0.0.1:15432/owui
@@ -11,7 +11,7 @@
 # Nur für Testsysteme: Daten liegen in einem Volume, "down" löscht alles.
 set -euo pipefail
 POD=${POD:-wss-it}
-OWUI_IMAGE=${OWUI_IMAGE:?OWUI_IMAGE setzen, z. B. registry.intern/open-webui:v0.14.0}
+OWUI_IMAGE=${OWUI_IMAGE:?OWUI_IMAGE setzen, z. B. registry.intern/open-webui:v0.14.3}
 POSTGRES_IMAGE=${POSTGRES_IMAGE:-docker.io/library/postgres:16}
 REDIS_IMAGE=${REDIS_IMAGE:-docker.io/library/redis:7}
 
@@ -22,6 +22,7 @@ common_env=(
   -e WEBUI_SECRET_KEY=wss-integration
   -e OFFLINE_MODE=true -e HF_HUB_OFFLINE=1 -e RAG_EMBEDDING_MODEL_AUTO_UPDATE=false
   -e ENABLE_OLLAMA_API=false -e ENABLE_OPENAI_API=false -e ENABLE_VERSION_UPDATE_CHECK=false
+  -e ACCESS_TOKEN_MAX_AGE=4h  # Test-Clients melden sich einmal an, Standard sind 15 Minuten
 )
 
 wait_for() {  # URL

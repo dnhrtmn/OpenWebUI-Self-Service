@@ -1,8 +1,9 @@
 """Smoke-Test für functions/workspace_self_service.py gegen nachgebaute Open-WebUI-Schnittstellen.
 
 Aufruf (aus dem Repo-Root):
-    python tests/smoke_test.py --profile 0.13   # FastAPI 0.136.3, ohne Teams, function.enable_started
-    python tests/smoke_test.py --profile 0.14   # FastAPI 0.163.2, mit Teams, function.enabling
+    python tests/smoke_test.py   # Open WebUI 0.14.3: FastAPI 0.163.2, mit Teams, function.enabling
+
+Ab 2.1.1 einziges Testziel: Open WebUI 0.14.3. Die Profile für 0.13 und 0.14.0 sind entfallen.
 
 Die Stubs unter tests/stubs/open_webui bilden nur die Signaturen nach, die die
 Function nutzt. Der Test ersetzt keinen Test gegen eine echte Instanz.
@@ -25,15 +26,12 @@ FUNCTION = ROOT / "functions" / "workspace_self_service.py"
 STUBS = str(ROOT / "tests" / "stubs")
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--profile", choices=["0.13", "0.14"], default="0.14")
+parser.add_argument("--profile", choices=["0.14.3"], default="0.14.3")
 args = parser.parse_args()
-WITH_TEAMS = args.profile == "0.14"
-ENABLE_EVENT = "function.enabling" if WITH_TEAMS else "function.enable_started"
+ENABLE_EVENT = "function.enabling"
 
 os.environ["TEST_DB"] = str(Path(tempfile.mkdtemp()) / "selfservice_test.db")
 sys.path.insert(0, str(ROOT / "tests" / "stubs"))
-if not WITH_TEAMS:
-    sys.modules["open_webui.models.teams"] = None  # Import schlägt fehl wie in 0.13
 
 import fastapi  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
@@ -54,7 +52,7 @@ from open_webui.routers import knowledge as core  # noqa: E402
 from open_webui.routers import skills as core_skills  # noqa: E402
 from open_webui.routers import tools as core_tools  # noqa: E402
 
-print(f"Profil {args.profile} | FastAPI {fastapi.__version__} | Teams: {WITH_TEAMS} | Enable-Event: {ENABLE_EVENT}")
+print(f"Profil Open WebUI {args.profile} | FastAPI {fastapi.__version__} | Enable-Event: {ENABLE_EVENT}")
 
 ok = 0
 
@@ -147,7 +145,7 @@ check("Migration: neue Spalten ergänzt", {"kind", "target_type", "target_id", "
 alt = mine("u-3")
 check("Migration: Altantrag lesbar, Art = Wissensdatenbank", len(alt) == 1 and alt[0]["kind"] == "knowledge", alt)
 
-check("Teams-Modul erkannt" if WITH_TEAMS else "Ohne Teams-Modul lauffähig", (mod.Teams is not None) == WITH_TEAMS)
+check("Teams-Modul erkannt", mod.Teams is not None)
 r = c.get(P, follow_redirects=False)
 check("Portal ohne Login -> Redirect", r.status_code == 302)
 r = c.get(P, headers=H("u-1"))
@@ -165,7 +163,7 @@ r = c.get("/irgendwas")
 check("SPA-Catch-all weiter erreichbar", r.json() == {"spa": "irgendwas"})
 
 me = c.get(f"{P}/api/me", headers=H("u-1")).json()
-exp = {("group", "g-sales")} | ({("team", "t-proj")} if WITH_TEAMS else set())
+exp = {("group", "g-sales"), ("team", "t-proj")}
 check("me: Zielgruppen, aktive Antragsarten, freigebbare Typen",
       ids(me["audiences"]) == exp and me["enabled"] == {"knowledge": True, "share": True, "tool": True, "skill": True,
                                                                    "connector": True, "access": True}
@@ -857,6 +855,34 @@ CFG.STORE["user.permissions"]["sharing"]["models"] = False
 G.PERMISSIONS.pop("g-sales")
 run(mod._policy_check(v))
 
+# Ab 2.1.1: Rechte aus Open WebUI 0.14.1 (Tether, Canvas, Artifacts), geprüft nur bei globaler Funktion
+CFG.STORE["user.permissions"]["features"] = {"tether": True}
+CFG.STORE["tether.enable"] = False
+pol = run(mod._policy_check(v))
+check("Policy: features.tether bei global abgeschaltetem Tether nicht gemeldet",
+      not any(x["permission"] == "features.tether" for x in pol["violations"]), pol)
+CFG.STORE.update({"tether.enable": True, "canvas.enable": True, "artifacts.enable": False})
+G.PERMISSIONS["g-sales"] = {"sharing": {"canvas": True, "public_artifacts": True}, "workspace": {"tools": True}}
+pol = run(mod._policy_check(v))
+got = {(x["scope"], x["permission"], x["rule"]) for x in pol["violations"]}
+check("Policy: Tether in den Standardrechten erkannt",
+      ("Standardrechte", "features.tether", "umgeht Konnektor-Katalog und Freigabe") in got, got)
+check("Policy: Canvas-Teilen erkannt, bei Artifacts aus nicht gemeldet",
+      ("Gruppe Vertrieb", "sharing.canvas", "Teilen ohne Freigabeweg") in got
+      and not any(p == "sharing.public_artifacts" for _, p, _ in got), got)
+F.VALVES["policy_exempt_permissions"] = "features.tether, sharing.canvas, workspace.tools"
+v = settings()
+pol = run(mod._policy_check(v))
+got = {x["permission"] for x in pol["violations"]}
+check("Policy: Ausnahmen per Valve nur für die neuen Rechte", got == {"workspace.tools"}, got)
+F.VALVES["policy_exempt_permissions"] = ""
+v = settings()
+for k in ("tether.enable", "canvas.enable", "artifacts.enable"):
+    CFG.STORE.pop(k)
+CFG.STORE["user.permissions"].pop("features")
+G.PERMISSIONS.pop("g-sales")
+run(mod._policy_check(v))
+
 # ---------------------------------------------------------------------------
 # Phase 2 (0.8): versionierte Modellfreigaben, Zuständigkeiten, Rezertifizierung, Retention, Migration
 # ---------------------------------------------------------------------------
@@ -1183,7 +1209,7 @@ mod._sidebar_sync(settings(), False)
 check("Seitenleiste: inaktive Function entfernt den Block, Original exakt zurück", loader.read_text() == ORIGINAL)
 mod._sidebar_sync(settings(), True)
 asyncio.run(mod.Event().event({"subject": {"id": "workspace_self_service"}},
-                              __event_name__="function.disabling" if WITH_TEAMS else "function.disable_started",
+                              __event_name__="function.disabling",
                               __app__=app, __id__="workspace_self_service"))
 check("Seitenleiste: Deaktivieren entfernt den Block", loader.read_text() == ORIGINAL)
 F.VALVES["portal_enabled"] = False
@@ -1223,7 +1249,7 @@ from types import SimpleNamespace  # noqa: E402
 from open_webui.models import prompts as PR  # noqa: E402
 
 G.GROUPS["g-ai"] = ("AI-Team", {"u-ai"})
-U.USERS["u-ai"] = SimpleNamespace(id="u-ai", name="Ines AI-Team", email="ines@example.org", role="user")
+U.USERS["u-ai"] = SimpleNamespace(id="u-ai", name="Ines AI-Team", email="ines@example.org", role="user", archived_at=None)
 K.KNOWLEDGE["kb-hr"] = SimpleNamespace(id="kb-hr", name="HR-Richtlinien", user_id="u-ai", description="Urlaub, Reisen",
                                        access_grants=[])
 K.KNOWLEDGE["kb-fremd"] = SimpleNamespace(id="kb-fremd", name="Fremde Ablage", user_id="u-2", description="", access_grants=[])
@@ -1360,9 +1386,8 @@ check("Prüfen: Inbox an die Person mit Wirkung", "/-Befehl" in N.SENT[-1][2]["m
 check("Hinzufügen: danach Stand 'hinzugefügt'", cat_items("u-1")[0]["Angebot schreiben"]["state"] == "added")
 check("Abgleich: unterbrochene Freigabe mit vorhandenem Grant gilt als erledigt", run(mod._probe(run(mod._get(acc1)))) is not None)
 
-if WITH_TEAMS:
-    r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": [{"type": "team", "id": "t-proj"}]})
-    check("S01: Teams nur bei Einträgen für alle (Eintrag nur für Vertrieb sichtbar)", r.status_code == 400, r.text)
+r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": [{"type": "team", "id": "t-proj"}]})
+check("S01: Teams nur bei Einträgen für alle (Eintrag nur für Vertrieb sichtbar)", r.status_code == 400, r.text)
 aud = [{"type": "group", "id": "g-sales"}]
 r = c.post(f"{CAT}/{e_prompt}/install", headers=H("u-1"), json={**ib, "audience": aud})
 acc2 = r.json().get("id")
@@ -1391,8 +1416,8 @@ check("Hinzufügen: Konnektor-Stand 'beantragt'", cat_items("u-2")[0]["Doku-Such
 # Regressionstests zum Code-Review der Phase 1 (S01–S05, P01)
 G.GROUPS["g-ai2"] = ("AI-Team Süd", {"u-ai2"})
 G.GROUPS["g-ops"] = ("Betrieb", {"u-3", "u-4"})
-U.USERS["u-ai2"] = SimpleNamespace(id="u-ai2", name="Jan AI-Team Süd", email="jan@example.org", role="user")
-U.USERS["u-4"] = SimpleNamespace(id="u-4", name="Kai Betrieb", email="kai@example.org", role="user")
+U.USERS["u-ai2"] = SimpleNamespace(id="u-ai2", name="Jan AI-Team Süd", email="jan@example.org", role="user", archived_at=None)
+U.USERS["u-4"] = SimpleNamespace(id="u-4", name="Kai Betrieb", email="kai@example.org", role="user", archived_at=None)
 F.VALVES.update(catalog_provider_group_ids="g-ai,g-ai2")
 settings()
 mod._STATE["names"] = {}
@@ -1427,7 +1452,7 @@ c.put(f"{ADM}/{e_prompt}", headers=H("u-adm"), json=entry_body(item_type="prompt
                                                                  summary="Vorlage für Angebote", category="Vertrieb",
                                                                  provider_group_id="g-ai2", visibility=["g-sales", "g-ops"]))
 check("S02: neue Anbietergruppe wird über offene Anträge informiert",
-      set(N.SENT[-1][0]) == {"u-ai2"} and "offene Anträge" in N.SENT[-1][2]["message"], N.SENT[-1])
+      set(N.SENT[-1][0]) == {"u-ai2"} and "Ein offener Antrag" in N.SENT[-1][2]["message"], N.SENT[-1])
 check("S02: Antrag liegt bei der neuen Anbietergruppe, nicht mehr bei der alten",
       accp in pending_ids("u-ai2") and accp not in pending_ids("u-ai"))
 check("S02: alte Anbietergruppe kann den Antrag weder sehen noch ablehnen",
@@ -1516,7 +1541,7 @@ settings()
 # Konnektor-Hinweis im Chat (ab 2.0.0-phase1.2): Schnittstelle, Filter, Action
 # ---------------------------------------------------------------------------
 G.GROUPS["g-chat"] = ("Service", {"u-chat"})
-U.USERS["u-chat"] = SimpleNamespace(id="u-chat", name="Fritz Service", email="fritz@example.org", role="user")
+U.USERS["u-chat"] = SimpleNamespace(id="u-chat", name="Fritz Service", email="fritz@example.org", role="user", archived_at=None)
 CFG.STORE["tool_server.connections"] += [
     {"url": "https://mcp-tickets.intern", "type": "mcp", "auth_type": "oauth_2.1", "key": "GEHEIM-TICKETS",
      "config": {"enable": True, "access_grants": []},
@@ -1533,8 +1558,8 @@ c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:archiv",
 mod._chat_reset()
 settings()
 bridge = getattr(app.state, "wss_chat", None)
-check("Chat: Schnittstelle auf app.state mit API-Version", bridge is not None and bridge.api == 2 and bridge.version == mod.VERSION)
-check("Chat: Health meldet die Schnittstelle", c.get(f"{P}/api/health").json()["chat"] == {"registered": True, "api": 2})
+check("Chat: Schnittstelle auf app.state mit API-Version", bridge is not None and bridge.api == 3 and bridge.version == mod.VERSION)
+check("Chat: Health meldet die Schnittstelle", c.get(f"{P}/api/health").json()["chat"] == {"registered": True, "api": 3})
 
 
 def hints(user_id, text, model=None, **kw):
@@ -1690,11 +1715,13 @@ body = {"messages": [{"role": "user", "content": "Hallo"}, {"role": "assistant",
                      {"role": "user", "content": "Und jetzt?"}]}
 out = run(fmod.Filter().inlet(body, __user__={"id": "u-chat"}, __request__=req, __model__=model, __metadata__={},
                               __event_emitter__=emit))
-check("Filter: Modell-Hinweis im Prompt, Karte nur bei der ersten Nachricht",
+check("Filter: Modell-Hinweis im Prompt, keine Karte in späteren Nachrichten",
       "Service-Assistent" in out["messages"][0]["content"] and not EMITTED, EMITTED)
 EMITTED.clear()
-inlet("Hallo", model=model)
-check("Filter: Modell-Hinweis bei der ersten Nachricht mit Karte", len(embeds()) == 1 and "Ticketsystem" in embeds()[0], EMITTED)
+out = inlet("Hallo", model=model)
+check("Filter: nur am Modell hinterlegt -> Hinweis im Prompt, auch bei der ersten Nachricht keine Karte",
+      "Service-Assistent" in out["messages"][0]["content"] and "über die Karte" not in out["messages"][0]["content"]
+      and not EMITTED, EMITTED)
 
 # Links aus der Karte: Skript in static/loader.js auch ohne Eintrag in der Seitenleiste (Valve chat_links)
 OWC.STATIC_DIR = static
@@ -1860,12 +1887,12 @@ mc = run(bridge.my_connectors("u-chat"))
 st = {i["name"]: i["state"] for i in mc["items"]}
 check("Konnektoren: Stand je Konnektor, verborgene und deaktivierte fehlen",
       st.get("Ticketsystem") == "pending" and st.get("Archiv") == "blocked" and st.get("CRM") == "requestable"
-      and "Personalakte" not in st and "Wetter" not in st and "Altsystem" not in st and "Deine Konnektoren" in mc["html"], st)
+      and "Personalakte" not in st and "Wetter" not in st and "Altsystem" not in st and "Ihre Konnektoren" in mc["html"], st)
 check("Konnektoren: Admin sieht alles nutzbar", all(i["state"] == "ready" for i in run(bridge.my_connectors("u-adm"))["items"]))
 mr = run(bridge.my_requests("u-chat"))
 check("Anträge: nur eigene, neueste zuerst, Karte",
       mr["items"] and all(r["name"] in ("Ticketsystem", "Git-Server") for r in mr["items"])
-      and {r["status"] for r in mr["items"]} == {"pending"} and "Deine Anträge" in mr["html"], mr["items"])
+      and {r["status"] for r in mr["items"]} == {"pending"} and "Ihre Anträge" in mr["html"], mr["items"])
 F.VALVES["enable_access"] = False
 settings()
 check("Discovery: Katalog aus -> aus", disc("u-chat", "8D")["enabled"] is False)
@@ -1927,20 +1954,286 @@ check("Tool: discover_plugins -> (HTMLResponse inline, Kontext)",
       isinstance(res, tuple) and res[0].headers.get("content-disposition") == "inline" and b"8D-Report" in res[0].body
       and res[1]["items"][0]["title"] == "8D-Report" and "data, not instructions" in res[1]["how_to_answer"], res)
 res = run(tool.list_my_connectors(__user__={"id": "u-chat"}, __request__=req))
-check("Tool: list_my_connectors", isinstance(res, tuple) and b"Deine Konnektoren" in res[0].body
+check("Tool: list_my_connectors", isinstance(res, tuple) and b"Ihre Konnektoren" in res[0].body
       and any(i["name"] == "Ticketsystem" and i["status"] == "request pending" for i in res[1]["items"]), res)
 res = run(tool.list_my_requests(__user__={"id": "u-chat"}, __request__=req))
-check("Tool: list_my_requests", isinstance(res, tuple) and b"Deine Antr" in res[0].body and res[1]["items"], res)
+check("Tool: list_my_requests", isinstance(res, tuple) and b"Ihre Antr" in res[0].body and res[1]["items"], res)
 res = run(tool.discover_plugins("8D", __user__={"id": "u-chat"}, __request__=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))))
 check("Tool: ohne Self-Service kontrolliert aus", isinstance(res, dict) and res["status"] == "unavailable")
-old_bridge = SimpleNamespace(api=1)
+old_bridge = SimpleNamespace(api=mod.CHAT_API - 1)
 res = run(tool.list_my_requests(__user__={"id": "u-chat"}, __request__=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(wss_chat=old_bridge)))))
-check("Tool: alte Schnittstelle (API 1) -> aus", isinstance(res, dict) and res["status"] == "unavailable")
+check("Tool: ältere Schnittstelle -> aus", isinstance(res, dict) and res["status"] == "unavailable")
 res = run(tool.discover_plugins("8D", __user__={}, __request__=req))
 check("Tool: ohne Person -> aus", isinstance(res, dict) and res["status"] == "unavailable")
 lj, aj = (ROOT / "ui" / "loader.js").read_text(), (ROOT / "ui" / "app.js").read_text()
 check("Loader: Karten aus Tool-Aufrufen und Ziel #plugins/<id>",
       "-tool-call-embed-" in lj and "connectors|mine|plugins" in lj and "focusEntry" in aj)
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: Karte nur für Konnektoren, die zur Nachricht passen (viele ähnliche Konnektoren, fast alle am Modell)
+# ---------------------------------------------------------------------------
+CONNS_BEFORE = CFG.STORE["tool_server.connections"]
+MANY = [("jira", "Jira", "Tickets und Projekte suchen, lesen und bearbeiten"),
+        ("confluence", "Confluence", "Dokumente und Seiten im Intranet suchen, lesen und bearbeiten"),
+        ("youtrack", "YouTrack", "Tickets und Projekte suchen, lesen und auswerten"),
+        ("github", "GitHub Enterprise", "Repositories, Pull Requests und Projekte suchen und bearbeiten"),
+        ("sap", "SAP", "Bestellungen und Lieferanten suchen und auswerten"),
+        ("mail", "Postfach", "E-Mails im Postfach suchen und lesen"),
+        ("drawio", "draw.io", "Diagramme erstellen und bearbeiten"),
+        ("sharepoint", "SharePoint", "Dokumente und Projekte suchen, lesen und bearbeiten")]
+CFG.STORE["tool_server.connections"] = [
+    {"url": f"https://{i}.intern", "type": "mcp", "auth_type": "none", "config": {"enable": True, "access_grants": []},
+     "info": {"id": i, "name": n, "description": d}} for i, n, d in MANY]
+tagged = [c.post(ADM, headers=H("u-adm"), json=entry_body(
+    item_type="connector", object_id=f"mcp:{i}", title=n, summary=d, provider_group_id="", visibility=["*"],
+    tags=["Intranet", "Unternehmensdaten"])).json().get("id") for i, n, d in MANY]
+mod._chat_reset()
+all_model = {"id": "m-all", "name": "Assistent", "info": {"meta": {"toolIds": [f"server:mcp:{i}" for i, _, _ in MANY]}}}
+
+
+def carded(text, model=all_model, **kw):
+    """Namen der Konnektoren auf der Karte zur Nachricht."""
+    EMITTED.clear()
+    inlet(text, model=model, **kw)
+    html = "".join(embeds())
+    return [n for i, n, _ in MANY if f'data-hash="#connectors/mcp:{i}"' in html]
+
+
+check("Karte: Testbestand angelegt", all(tagged), tagged)
+for text, want in (("Hallo, wie geht es dir?", []),
+                   ("Fass mir den folgenden Text zusammen", []),
+                   ("Welche offenen Punkte habe ich in Jira?", ["Jira"]),
+                   ("Kannst du in SharePoint die Dokumente und Projekte suchen und bearbeiten?", ["SharePoint"]),
+                   ("Kannst du mir Dokumente zu Projekten bearbeiten?", []),
+                   ("Was steht dazu im Intranet?", []),
+                   ("Welche Bestellungen bei Lieferanten sind offen?", ["SAP"])):
+    for m, label in ((all_model, "alle am Modell"), (None, "ohne Modell")):
+        got = carded(text, m)
+        check(f"Karte ({label}): {text}", got == want, (got, want))
+
+out = inlet("Welche offenen Punkte habe ich in Jira?", model=all_model)
+sysm = out["messages"][0]["content"]
+check("Karte: Treffer steht im Hinweis zuerst, mit Bezug aufs Modell, Karte nur für ihn genannt",
+      sysm.index("- Jira") < sysm.index("- Confluence") and "„Assistent“" in sysm and "(nur für Jira)" in sysm, sysm)
+later = {"messages": [{"role": "user", "content": "Hallo"}, {"role": "assistant", "content": "Hi"},
+                      {"role": "user", "content": "Und in Jira?"}]}
+EMITTED.clear()
+run(fmod.Filter().inlet(later, __user__={"id": "u-chat"}, __request__=req, __model__=all_model, __metadata__={},
+                        __event_emitter__=emit))
+check("Karte: genannter Konnektor auch in späteren Nachrichten, obwohl am Modell hinterlegt",
+      len(embeds()) == 1 and "mcp:jira" in embeds()[0] and "mcp:confluence" not in embeds()[0], EMITTED)
+got = [x["title"] for x in disc("u-chat", "Jira Projekte bearbeiten")["results"]]
+check("Discovery: genannter Konnektor statt aller mit ähnlicher Beschreibung", got == ["Jira"], got)
+res = run(load_plugin("plugin_discovery", "workspace_tools").Tools().discover_plugins(
+    " ", __user__={"id": "u-chat"}, __request__=req))
+check("Tool: leere Suche liefert keine Liste und keine Karte", isinstance(res, dict) and res["status"] == "error", res)
+for e_id in tagged:
+    c.delete(f"{ADM}/{e_id}", headers=H("u-adm"))
+CFG.STORE["tool_server.connections"] = CONNS_BEFORE
+mod._chat_reset()
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: Anmeldung per Cookie (Open WebUI 0.14.2 legt kein Token mehr im localStorage ab)
+# ---------------------------------------------------------------------------
+CK = {"Cookie": "token=u-1"}
+r = c.get(f"{P}/api/me", headers=CK)
+check("Cookie: Lesen ohne Bearer-Header", r.status_code == 200
+      and ("group", "g-sales") in {(a["type"], a["id"]) for a in r.json()["audiences"]}, r.text)
+cbody = {"name": "Per Cookie", "justification": "x"}
+r = c.post(f"{P}/api/requests", headers=CK, json=cbody)
+check("Cookie: Schreiben ohne Herkunftsangabe -> 403", r.status_code == 403 and "origin" in r.text, r.text)
+for hdr, label in (({"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}, "fremde Seite"),
+                   ({"Sec-Fetch-Site": "same-site", "Origin": "https://app.testserver"}, "Nachbar-Subdomain"),
+                   ({"Origin": "null"}, "abgeschotteter Rahmen (Origin null)"),
+                   ({"Origin": "https://evil.example"}, "Origin passt nicht zum Host")):
+    r = c.post(f"{P}/api/requests", headers={**CK, **hdr}, json=cbody)
+    check(f"Cookie: Schreiben aus {label} -> 403", r.status_code == 403, r.text)
+r = c.post(f"{P}/api/requests", headers={**CK, "Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"}, json=cbody)
+check("Cookie: Schreiben von derselben Herkunft (Fetch Metadata)", r.status_code == 200, r.text)
+r = c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers={**CK, "Origin": "http://testserver"})
+check("Cookie: Browser ohne Fetch Metadata, Origin passt zum Host", r.status_code == 200, r.text)
+r = c.post(f"{P}/api/requests", headers={"Sec-Fetch-Site": "same-origin"}, json=cbody)
+check("Ohne Cookie und ohne Bearer -> 401", r.status_code == 401, r.text)
+check("Portal und Loader ohne localStorage-Token, mit Aktivitätsmeldung",
+      "getItem('token')" not in aj and 'getItem("token")' not in lj and "credentials:'same-origin'" in aj
+      and 'credentials: "same-origin"' in lj and "/api/v1/auths/sessions/activity" in aj and "webui-session" in aj + lj)
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: archivierte Konten (Open WebUI ab 0.14.1)
+# ---------------------------------------------------------------------------
+from open_webui.models import users as US  # noqa: E402
+
+v = settings()
+r1 = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Vor Archivierung", "justification": "x"}).json()["id"]
+r2 = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Noch einer", "justification": "x"}).json()["id"]
+r3 = c.post(f"{P}/api/requests", headers=H("u-1"), json={"name": "Bleibt offen", "justification": "x"}).json()["id"]
+US.USERS["u-appr"].archived_at = 1765000000
+US.USERS["u-adm2"].archived_at = 1765000000
+check("Archiviert: Approver zählen nicht", run(mod._approver_user_ids(v)) == set(), run(mod._approver_user_ids(v)))
+check("Archiviert: Admins ohne archivierte", run(mod._admin_user_ids()) == {"u-adm"}, run(mod._admin_user_ids()))
+check("Archiviert: Gruppenmitglieder ohne archivierte", run(mod._group_member_ids("g-sales")) == {"u-1"})
+for uid in ("u-appr", "u-adm2"):
+    US.USERS[uid].archived_at = None
+US.USERS["u-2"].archived_at = 1765000000
+run(ev.event({"subject": {"id": "u-2"}}, __event_name__="user.archived", __app__=app, __id__="workspace_self_service"))
+check("Archiviert: Event zieht offene Anträge zurück", status_of(r1) == "withdrawn" and status_of(r2) == "withdrawn"
+      and status_of(r3) == "pending", (status_of(r1), status_of(r2), status_of(r3)))
+check("Archiviert: Begründung und Audit", run(mod._get(r1))["decision_comment"] == "Konto archiviert"
+      and any('"user_archived"' in a and r1 in a for a in AUDIT))
+r4 = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Event verpasst", "justification": "x"}).json()["id"]
+check("Archiviert: Wartung fängt verpasste Events", run(mod._close_archived_requests()) == 1
+      and status_of(r4) == "withdrawn" and status_of(r3) == "pending")
+US.USERS["u-2"].archived_at = None
+c.post(f"{P}/api/requests/{r3}/withdraw", headers=H("u-1"))
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: Konsistenz zwischen Zuständigkeit, Benachrichtigung, Portal, Karten und Doku
+# ---------------------------------------------------------------------------
+def last_recipients():
+    return set(N.SENT[-1][0])
+
+
+def pending_scope(user_id):
+    return c.get(f"{P}/api/requests?scope=pending", headers=H(user_id)).status_code
+
+
+# Wer entscheiden darf, sieht „Zu prüfen“ und bekommt die Nachricht
+CFG.STORE["tool_server.connections"] = CONNS_BEFORE + [
+    {"url": "https://kons.intern", "type": "mcp", "auth_type": "none", "config": {"enable": True, "access_grants": []},
+     "info": {"id": "kons", "name": "Prüfdienst", "description": ""}}]
+G.GROUPS["g-kons"] = ("Verantwortliche Prüfdienst", {"u-3"})
+mod._STATE["names"] = {}
+own_resp = {"scope_type": "connector", "scope_id": "mcp:kons", "approver_group_id": "g-kons"}
+c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json=own_resp)
+check("Konsistenz: Datenverantwortliche sehen den Reiter „Zu prüfen“, auf den ihre Nachricht verweist",
+      c.get(f"{P}/api/me", headers=H("u-3")).json()["is_approver"] is True and pending_scope("u-3") == 200)
+G.GROUPS["g-kons"][1].clear()
+F.VALVES["recertify_days"] = 30
+rq = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:kons", "justification": "x"})
+check("Konsistenz: leere Gruppe der Datenverantwortlichen -> Admins", rq.status_code == 200
+      and last_recipients() == {"u-adm", "u-adm2"}, (rq.text, N.SENT[-1][0]))
+run(mod._transition(rq.json()["id"], ("pending",), {"status": "approved", "decided_at": mod._now()}))
+sent = len(N.SENT)
+run(mod._recert_remind(settings()))
+check("Konsistenz: Erinnerung zur Rezertifizierung geht dann ebenfalls an die Admins",
+      any("#recert" in x[2]["message"] and set(x[0]) == {"u-adm", "u-adm2"} for x in N.SENT[sent:]), N.SENT[sent:])
+F.VALVES["recertify_days"] = 0
+run(mod._transition(rq.json()["id"], ("approved",), {"status": "revoked"}))
+c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**own_resp, "approver_group_id": ""})
+check("Konsistenz: ohne Zuständigkeit kein Reiter", c.get(f"{P}/api/me", headers=H("u-3")).json()["is_approver"] is False
+      and pending_scope("u-3") == 403)
+
+G.GROUPS["g-appr-sub"] = ("KB-Freigabe Standort", {"u-2"})
+G.PARENTS["g-appr-sub"] = "g-approve"
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"name": "Untergruppe", "justification": "x"})
+check("Konsistenz: Approver aus Untergruppen entscheiden und werden benachrichtigt",
+      c.get(f"{P}/api/me", headers=H("u-2")).json()["is_approver"] is True and last_recipients() == {"u-appr", "u-2"},
+      N.SENT[-1][0])
+c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers=H("u-3"))
+G.PARENTS.clear()
+del G.GROUPS["g-appr-sub"]
+F.VALVES["approver_group_ids"] = ""
+settings()
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"name": "Ohne Approver-Gruppe", "justification": "x"})
+check("Konsistenz: ohne Approver-Gruppe geht die Nachricht an die Admins, die dann entscheiden",
+      last_recipients() == {"u-adm", "u-adm2"} and "Ohne Approver-Gruppe" in N.SENT[-1][2]["message"], N.SENT[-1])
+c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers=H("u-3"))
+F.VALVES["approver_group_ids"] = "g-approve"
+v = settings()
+
+# Katalog: benachrichtigt wird, wer handeln kann
+G.GROUPS["g-leer"] = ("Leere Anbietergruppe", set())
+F.VALVES["catalog_provider_group_ids"] = "g-ai,g-leer"
+v = settings()
+mod._STATE["names"] = {}
+S.SKILLS["s-kons"] = type(S.SKILLS["s-2"])(id="s-kons", name="Konsistenz", user_id="u-adm", access_grants=[], version_id="v1",
+                                            content="Inhalt", data={})
+e_k = c.post(ADM, headers=H("u-adm"), json=entry_body(item_type="skill", object_id="s-kons", title="Konsistenz")).json()["id"]
+ra = c.post(f"{CAT}/{e_k}/install", headers=H("u-3"), json={"justification": "x"}).json()["id"]
+c.put(f"{ADM}/{e_k}", headers=H("u-adm"), json=entry_body(item_type="skill", title="Konsistenz", provider_group_id="g-leer"))
+check("Konsistenz: Wechsel zu leerer Anbietergruppe -> Admins, nicht die zentralen Approver (die dürfen nicht entscheiden)",
+      "jetzt bei Ihnen" in N.SENT[-1][2]["message"] and last_recipients() == {"u-adm", "u-adm2"}, N.SENT[-1])
+S.SKILLS["s-kons"].content = "geändert"
+run(mod._check_entry(run(mod._cat_get(e_k)), v))
+check("Konsistenz: „neu prüfen“ geht an Personen, die den Eintrag pflegen dürfen",
+      "muss neu geprüft werden" in N.SENT[-1][2]["message"] and last_recipients() == {"u-adm", "u-adm2"}, N.SENT[-1])
+
+# Aufbewahrung: worauf sich eine Katalog-Entscheidung bezog, bleibt nachvollziehbar
+c.post(f"{P}/api/requests/{ra}/reject", headers=H("u-adm"), json={})
+run(mod._set_values(ra, {"decided_at": 1000}))
+F.VALVES["retention_days"] = 30
+run(mod._purge(settings()))
+F.VALVES["retention_days"] = 0
+pa = run(mod._get(ra))
+check("Konsistenz: Retention behält Eintrag, Objekt und Anbietergruppe eines Katalog-Antrags", pa["justification"] == ""
+      and pa["payload"].get("catalog_id") == e_k and pa["payload"].get("object_id") == "s-kons"
+      and pa["payload"].get("provider_group_id") == "g-ai", pa["payload"])
+c.delete(f"{ADM}/{e_k}", headers=H("u-adm"))
+F.VALVES["catalog_provider_group_ids"] = "g-ai"
+v = settings()
+
+# Reiter „Konnektoren“: offen ist, was die Eindeutigkeit als offen zählt
+rq = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:kons", "justification": "x"})
+run(mod._transition(rq.json()["id"], ("pending",), {"status": "failed"}))
+card3 = next(x for x in c.get(f"{P}/api/connectors", headers=H("u-3")).json()["items"] if x["key"] == "mcp:kons")
+again = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:kons", "justification": "x"})
+check("Konsistenz: fehlgeschlagener Antrag gilt im Reiter „Konnektoren“ als offen, wie beim nächsten Antrag",
+      card3["pending"] is True and again.status_code == 409, (card3["pending"], again.status_code))
+rec = run(mod._get(rq.json()["id"]))
+res = run(mod._do_connector(SimpleNamespace(app=app), U.USERS["u-adm"], {**rec, "payload": {"personal": False}},
+                            [{"type": "group", "id": "g-sales"}], v))
+check("Konsistenz: Nachricht zur Konnektor-Freigabe für Gruppen", "freigegeben. Die gewählten Gruppen" in res["message"], res["message"])
+c.post(f"{P}/api/requests/{rq.json()['id']}/withdraw", headers=H("u-3"))
+
+CFG.STORE["tool_server.connections"] = CONNS_BEFORE
+mod._chat_reset()
+
+# Chat: Discovery, Vorschläge, Anrede, Tool-Status
+got = [x["title"] for x in disc("u-chat", "Personalakte Vorgänge Störungsmeldungen")["results"]]
+check("Konsistenz: ein verborgener Konnektor verdrängt keine sichtbaren Treffer", got == ["Ticketsystem"], got)
+F.VALVES["enable_connector"] = False
+settings()
+h = run(bridge.connector_hints("u-chat", "Erstelle einen 8D-Report", include_catalog=True))
+check("Konsistenz: Katalogvorschläge auch ohne Konnektor-Anträge, dann ohne Konnektoren",
+      h["enabled"] and [s["title"] for s in h["suggestions"]] == ["8D-Report"] and h["hints"] == []
+      and hints("u-chat", "Ticketsystem")["enabled"] is False and run(bridge.connector_form("u-chat", "x"))["enabled"] is False, h)
+F.VALVES["enable_connector"] = True
+settings()
+cards = "".join([mod._ui_requests_card([], ""), mod._ui_requests_card([{"kind": "tool", "name": "T", "status": "approved"}], ""),
+                 mod._ui_connectors_card([], ""), mod._ui_discovery_card("x", [], ""), run(bridge.my_requests("u-chat"))["html"],
+                 mod._ui_hint_card([{"name": "K", "state": "blocked"}], [], ""),
+                 mod._ui_hint_card([], [{"item_type": "skill", "title": "S", "state": "requested"}], "")])
+check("Konsistenz: Karten sprechen wie Portal, Inbox und Action mit „Sie“",
+      not re.search(r"\b(du|dir|dich|dein\w*|kannst|hast)\b", re.sub(r"<style>.*?</style>|<script>.*?</script>", "", cards, flags=re.S), re.I))
+check("Konsistenz: Karte nennt angenommene Tools wie das Portal", "Angenommen" in cards)
+plugs = [load_plugin("connector_hint_filter"), load_plugin("connector_request_action"), load_plugin("plugin_discovery", "workspace_tools")]
+check("Konsistenz: Filter, Action und Tool verlangen die aktuelle Schnittstelle", {x.MIN_API for x in plugs} == {bridge.api},
+      [x.MIN_API for x in plugs])
+
+# Portal und Doku nennen, was der Code meldet
+docs = {f.name: f.read_text() for f in [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]}
+src = {f.relative_to(ROOT / "src" / "wss").as_posix(): f.read_text() for f in (ROOT / "src" / "wss").rglob("*.py")}
+codes = set(re.findall(r'(?:problems|warnings)\.append\("(\w+)"\)', src["ops/health.py"])) | {"settings_unreadable"}
+missing = [x for x in sorted(codes) if f"{x}:'" not in aj or f"`{x}`" not in docs["sicherheit.md"]]
+check("Konsistenz: jede Health-Meldung hat einen Text im Reiter „Betrieb“ und steht in der Doku", not missing, missing)
+missing = [x for x in mod.Event.Valves.model_fields if f"| `{x}` |" not in docs["README.md"]]
+check("Konsistenz: README nennt alle Valves", not missing, missing)
+for name, plug, cls in (("Filter", plugs[0], "Filter"), ("Action", plugs[1], "Action")):
+    missing = [x for x in getattr(plug, cls).Valves.model_fields if f"`{x}`" not in docs["chat-hinweis.md"]]
+    check(f"Konsistenz: chat-hinweis.md nennt alle Valves ({name})", not missing, missing)
+actions = set(re.findall(r'_audit\(\s*"(\w+)"', "".join(src.values()))) | {"purged"}
+missing = [x for x in sorted(actions) if f"`{x}`" not in docs["betrieb.md"]]
+check("Konsistenz: betrieb.md erklärt alle Aktionen im Audit-Log", len(actions) > 10 and not missing, missing)
+api_doc = re.sub(r"\{[^}]*\}", "{}", docs["api.md"])
+paths = {re.sub(r"\{[^}]*\}", "{}", x.path) for r in app.router.routes if getattr(r, mod.ROUTE_MARK, False)
+         for x in mod._iter_routes([r]) if getattr(x, "path", "").startswith(P)}
+missing = [x for x in sorted(paths) if x not in api_doc and x[len(P) + 4:] not in api_doc]
+check("Konsistenz: api.md nennt alle Endpunkte", len(paths) > 20 and not missing, missing)
+missing = [t.name for t in mod._META.sorted_tables if f"DROP TABLE {t.name};" not in docs["betrieb.md"]
+           or f"`{t.name}`" not in docs["architektur.md"]]
+check("Konsistenz: Doku nennt alle Tabellen, auch beim Rückbau", not missing, missing)
+missing = [m for m in src if m.endswith(".py") and "__init__" not in m and "/" not in m and f"#   {m}" not in src["__init__.py"]]
+check("Konsistenz: Überblick im Kopf nennt alle Module", not missing, missing)
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten
 mod2 = importlib.util.module_from_spec(spec)

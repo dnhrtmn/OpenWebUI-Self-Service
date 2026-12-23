@@ -115,13 +115,13 @@ async def _publish_copy(request: Request, approver, rec: dict, audience: list, v
                          access_grants=_grants(audience), commit_message=message)
         model = await Models.insert_new_model(form, owner)
         added = _grants(audience)
-        event = getattr(EVENTS, "MODEL_CREATED", None)
+        event = EVENTS.MODEL_CREATED
     else:
         form = ModelForm(id=pid, base_model_id=snap["base_model_id"], name=snap["name"], meta=meta, params=snap["params"],
                          commit_message=message)
         model = await Models.update_model_by_id(pid, form)  # Owner bleibt; Open WebUI legt einen Historien-Eintrag an
         added = await _grant_each("model", pid, _grants(audience), set(_grant_tuples(existing.access_grants)))
-        event = getattr(EVENTS, "MODEL_ACCESS_UPDATED", None)
+        event = EVENTS.MODEL_ACCESS_UPDATED
     if model is None:
         raise RuntimeError("Modellkopie konnte nicht geschrieben werden")
     baseline = _item_hash("model", model)
@@ -131,12 +131,11 @@ async def _publish_copy(request: Request, approver, rec: dict, audience: list, v
         if op.get("published_id") == pid:
             op.update(baseline=baseline, baseline_at=_now(), version=version)
             await _set_values(old["id"], {"payload": op})
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=pid, source=SOURCE,
-                                data={"name": snap["name"], "request_id": rec["id"], "version": version})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:
+        await publish_event(request, event, actor=approver, subject_id=pid, source=SOURCE,
+                            data={"name": snap["name"], "request_id": rec["id"], "version": version})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     payload = {**p, "granted": added, "baseline": baseline, "baseline_at": _now(), "version": version}
     return {
         "values": {"payload": payload},
@@ -167,13 +166,12 @@ async def _do_share(request: Request, approver, rec: dict, audience: list, v: di
             await Models.update_model_updated_at_by_id(rec["target_id"])
         except Exception as e:
             log.warning("self-service: updated_at nicht gesetzt: %s", e)
-    event = getattr(EVENTS, "MODEL_ACCESS_UPDATED" if rec["target_type"] == "model" else "SKILL_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=rec["target_id"], source=SOURCE,
-                                data={"name": rec["name"], "request_id": rec["id"]})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:
+        await publish_event(request, EVENTS.MODEL_ACCESS_UPDATED if rec["target_type"] == "model" else EVENTS.SKILL_UPDATED,
+                            actor=approver, subject_id=rec["target_id"], source=SOURCE,
+                            data={"name": rec["name"], "request_id": rec["id"]})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     payload = {**(rec.get("payload") or {}), "granted": added, "baseline": _item_hash(rec["target_type"], item),
                "baseline_at": _now()}
     return {

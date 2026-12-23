@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.1.1 – 2026-12-24 (Open WebUI 0.14.3)
+
+Mindestversion Open WebUI 0.14.3, ältere Versionen werden nicht mehr unterstützt (für 0.13.x und 0.14.0 bleibt 2.1.0). Update: [docs/betrieb.md](docs/betrieb.md#update-auf-211-open-webui-0143). Keine neuen Tabellen oder Spalten.
+
+- **Anmeldung per Cookie:** Ab Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage. Mit 2.1.0 leitete das Portal deshalb sofort auf `/` um, und der Eintrag in der Seitenleiste erschien nicht. Portal (`ui/app.js`) und Seitenleiste (`ui/loader.js`) melden sich jetzt mit dem HttpOnly-Cookie von Open WebUI an. Die Seitenleiste erkennt An- und Abmeldung über die Anmeldeseite und den Kanal `webui-session`.
+- **Herkunftsprüfung statt Bearer-Pflicht:** Schreibende Aufrufe brauchen den Bearer-Header (Skripte, API-Keys) oder kommen aus einer Seite derselben Herkunft (Fetch Metadata, `_require_write_auth` ersetzt `_require_bearer`). Fremde Seiten, Nachbar-Subdomains und abgeschottete Rahmen bekommen `403`.
+- **Sitzung im Overlay:** Läuft der Zugangstoken ab (ab 0.14.2 nach 15 Minuten), erneuert das Portal die Sitzung über Open WebUI im Elternfenster und wiederholt den Aufruf einmal. Eingaben im Portal zählen als Aktivität für `BROWSER_SESSION_IDLE_TIMEOUT`, Abmeldungen in anderen Tabs gelten auch im Portal.
+- **Compliance-Check:** prüft die Rechte aus Open WebUI 0.14.1 (`features.tether`, `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts`), solange die Funktion global an ist. Neues Valve `policy_exempt_permissions` für bewusst freigegebene Rechte.
+- **Archivierte Konten (Open WebUI ab 0.14.1):** Offene Anträge werden beim Event `user.archived` zurückgezogen, die stündliche Wartung fängt verpasste Events ab (`archived_closed`). Archivierte zählen nicht als Prüfende oder Empfänger:innen, damit der Rückfall auf die Admins greift. Neues Modul `src/wss/ops/archived.py`.
+- **Karte nur für den passenden Konnektor** (Filter 1.3.0, Plugin Discovery 1.1.0): Konnektoren, die nur am Modell hinterlegt sind, standen bei der ersten Nachricht ohne Bezug auf der Karte und verdrängten echte Treffer. Sie stehen jetzt nur noch im Hinweis an das Modell. Begriffe, die viele Konnektoren teilen („Projekte“, „Dokumente“), zählen nicht mehr. Ist ein Konnektor beim Namen genannt, entfallen Treffer über ähnliche Beschreibungen. Discovery zeigt nur Treffer nahe am besten, eine leere Suche liefert keine Liste, und `list_my_connectors` ist auf ausdrückliche Übersichtsfragen beschränkt. Event-Function, Filter und Tool gemeinsam aktualisieren.
+- **Zuständigkeit und Benachrichtigung passen zusammen** (Konsistenzprüfung des gesamten Codes):
+  - Datenverantwortliche eines Konnektors sehen den Reiter „Zu prüfen“. Bisher bekamen sie die Nachricht mit dem Link dorthin, der Reiter fehlte aber.
+  - Mitglieder von Untergruppen, die entscheiden dürfen, bekommen auch die Nachricht.
+  - Ohne Approver-Gruppe oder ohne deren Mitglieder gehen Anträge auf Wissensdatenbanken und Freigaben an die Admins statt an niemanden, ebenso die Erinnerung zur Rezertifizierung bei leerer Gruppe.
+  - „Neu prüfen“ und der Wechsel der Anbietergruppe benachrichtigen nur, wer handeln darf (Anbietergruppe, sonst Admins).
+- **Reiter „Konnektoren“:** Ein fehlgeschlagener oder gerade bearbeiteter Antrag gilt als offen. Bisher bot das Portal das Formular an, der Antrag endete dann mit `409`.
+- **Retention:** behält bei Katalog-Anträgen Eintrag, Objekt und Anbietergruppe. Bisher war danach nicht mehr erkennbar, worauf sich die Entscheidung bezog.
+- **Chat:** Ein verborgener Konnektor verdrängt in der Discovery keine sichtbaren Treffer. Katalogvorschläge des Filters funktionieren auch mit `enable_connector` aus. Karten sprechen wie Portal, Inbox und Action mit „Sie“ und nennen angenommene Tools „Angenommen“.
+- **Schnittstelle API 3:** Filter 1.3.0, Plugin Discovery 1.1.0 und Action 1.1.0 verlangen dieselbe Nummer, eine ältere Event-Function fällt damit auf. Vorher prüfte die Action nur API 1.
+- **Reiter „Betrieb“:** Texte für `revocation_stuck` und `sidebar_not_installed`, richtiger Text für `valves_invalid`.
+- **Nur noch Open WebUI 0.14.3:** `required_open_webui_version: 0.14.3` in allen vier Functions. Ausgebaut: optionale Teams-Erkennung, Events `function.enable_started`/`function.disable_started`, Rückfall-Namen für empfangene Events (jetzt direkt aus `EVENTS`), Rückfälle für fehlendes `archived_at` und den fehlenden Aktivitäts-Endpunkt. Admins werden über den Filter `archived: False` gelesen.
+- **Testziel nur noch Open WebUI 0.14.3:** Smoke-Test mit einem Profil (FastAPI 0.163.2, Pydantic 2.13.4), CI mit einem Job, `tools/check.sh` ohne `PY013`/`PY014`, `local_env.sh` installiert standardmäßig 0.14.3. Der Integrationstest bricht ab, wenn eine Replica eine andere Version hat (`--expect-version`).
+- **Doku:** Fundstellen auf 0.14.3 geprüft und korrigiert. Die Chat-Built-ins legen Modelle und Skills über `create_new_model` und `create_new_skill` an, die Skill-Liste kommt als verstecktes Tool-Ergebnis, Functions liegen unter `/admin/functions`. Überholte Aussagen berichtigt, u. a. Guard bei deaktivierter Function (blockiert), Tool-Annahme (installiert nichts), Entzug von Konnektor-Zugriffen im Portal, `frame-ancestors`, Rückbau mit `selfservice_catalog`; fehlende Valves, Health-Meldungen, Audit-Aktionen und API-Felder ergänzt.
+- **Integrationstest:** meldet sich im Browser über das Anmeldeformular an und prüft Aktivitätsmeldung und leeren localStorage. `local_env.sh` setzt `ACCESS_TOKEN_MAX_AGE=4h` für die Test-Clients.
+- **Tests:** Smoke-Test 486 Checks (0.14.3), darunter 24 zur Konsistenz. Sie vergleichen auch README und Doku mit dem Code: Valves, Endpunkte, Health-Meldungen, Audit-Aktionen, Tabellen, Module. Integrationstest gegen 0.14.3: 116 von 116, erstmals mit Chat-Hinweis im echten Chat, Untergruppen und echter Inbox. Vor der Umstellung zusätzlich gegen 0.14.0: 100 von 100.
+
 ## 2.1.0 – 2026-12-17 (Version 2 wird Standard)
 
 Erste Version 2 auf `main`, inhaltlich gleich 2.1.0-preview. Der Eintrag fasst die Vorabversionen seit 1.0.0 zusammen, Einzelheiten stehen darunter. Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210).

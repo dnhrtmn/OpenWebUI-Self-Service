@@ -86,6 +86,7 @@ MODULES = [
     "ops/recovery.py",
     "ops/drift.py",
     "ops/policy.py",
+    "ops/archived.py",
     "ops/retention.py",
     "ops/maintenance.py",
     "ops/health.py",

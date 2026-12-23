@@ -1,8 +1,8 @@
 """
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
-version: 2.1.0
-required_open_webui_version: 0.13.0
+version: 2.1.1
+required_open_webui_version: 0.14.3
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste und Karten im Chat (mit Filter und Tool). Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
@@ -51,8 +51,9 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   core.py         Konstanten, Labels, Zustand je Replica
 #   db.py           Tabellen, Migration, atomare Zustandswechsel
 #   settings.py     Valves, Präfix, Antragsarten an/aus
+#   sidebar.py      Block in static/loader.js: Seitenleiste und Links aus Karten (ab 2.0)
 #   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
-#   security.py     Bearer-Pflicht, Audit, Hashes, Rate-Limit
+#   security.py     Herkunftsprüfung, Audit, Hashes, Rate-Limit
 #   items.py        eigene Modelle und Skills
 #   connectors.py   Konnektoren und Katalog
 #   catalog.py      Katalog „Plugins“: Einträge, Sichtbarkeit, Pflegerechte (ab 2.0)
@@ -65,11 +66,11 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   kinds/          Fachlogik je Antragsart
 #   approval.py     Freigeben und Ablehnen
 #   recert.py       Rezertifizierung von Konnektor-Zugriffen
-#   ops/            Recovery, Drift, Compliance, Aufbewahrung, Hintergrund-Task, Health
+#   ops/            Recovery, Drift, Compliance, archivierte Konten, Aufbewahrung, Hintergrund-Task, Health
 #   web/            Seite, JSON-API, Guard, Einhängen der Routen
 #   event.py        Event-Function
 #   ui/             Portal-Seite (index.html, style.css, app.js), Seitenleiste (loader.js)
 #
-# Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
+# Mit Integrationstests gegen Open WebUI 0.14.3 geprüft (tests/integration/), Mindestversion ab 2.1.1.
 # Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
 # ---------------------------------------------------------------------------

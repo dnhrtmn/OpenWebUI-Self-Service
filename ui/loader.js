@@ -10,36 +10,48 @@
   const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9M8 5.25l8 4.5"/></svg>';
-  const state = { token: undefined, allowed: false, embed: true, busy: false, next: 0 };
+  const state = { allowed: false, embed: true, busy: false, next: 0, miss: 0 };
   const OK_AFTER = 300000, RETRY_AFTER = 10000;  // ms: erneut fragen nach Erfolg bzw. nach einem vorübergehenden Fehler
+  const AUTH_RETRY = 2000, AUTH_TRIES = 5;      // 401 beim Laden: Open WebUI erneuert die Sitzung evtl. gerade
 
-  // Darf die Person den Eintrag sehen? Je Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
+  // An- und Abmeldung (ab 2.1.1): Open WebUI legt kein Token im localStorage ab, angemeldet wird per
+  // HttpOnly-Cookie. Den Stand verwirft deshalb die Anmeldeseite (/auth) und der Kanal "webui-session", über den
+  // Open WebUI An- und Abmeldungen an alle Fenster meldet. Danach wird sofort neu gefragt.
+  const onAuthPage = () => location.pathname === "/auth" || location.pathname.startsWith("/auth/");
+  function reset() { state.allowed = false; state.next = 0; state.miss = 0; }
+  try {
+    new BroadcastChannel("webui-session").onmessage = e => {
+      if (e.data === "login" || e.data === "logout") { reset(); schedule(); }
+    };
+  } catch (e) { /* ohne BroadcastChannel: Anmeldeseite und Fünf-Minuten-Takt reichen */ }
+
+  // Darf die Person den Eintrag sehen? Nach jeder Anmeldung, danach alle fünf Minuten (Valves können sich ändern).
   // Vorübergehende Fehler (Netz, 5xx, Neustart) lassen den bisherigen Stand stehen und fragen nach 10 s erneut.
   async function check() {
-    const token = localStorage.getItem("token");
-    if (state.busy || (token === state.token && Date.now() < state.next)) return;
+    if (onAuthPage()) { reset(); return; }
+    if (state.busy || Date.now() < state.next) return;
     state.busy = true;
     let wait = OK_AFTER;
     try {
-      if (token !== state.token) state.allowed = false;
-      if (token) {
-        const r = await fetch(CFG.prefix + "/api/sidebar", { headers: { Authorization: "Bearer " + token } });
-        if (r.ok) {
-          state.allowed = (await r.json()).enabled === true;
-          // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
-          const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
-          const csp = r.headers.get("content-security-policy") || "";
-          state.embed = xfo !== "DENY" && !/frame-ancestors\s+'none'/i.test(csp);
-        } else if (r.status === 401 || r.status === 403 || r.status === 404) {
-          state.allowed = false;  // abgemeldet, Portal aus oder Function inaktiv: eindeutige Antwort
-        } else {
-          wait = RETRY_AFTER;
-        }
+      const r = await fetch(CFG.prefix + "/api/sidebar", { credentials: "same-origin", cache: "no-store" });
+      if (r.ok) {
+        state.miss = 0;
+        state.allowed = (await r.json()).enabled === true;
+        // Verbietet Open WebUI das Einbetten (XFRAME_OPTIONS, eigene CSP), öffnet der Eintrag eine eigene Seite.
+        const xfo = (r.headers.get("x-frame-options") || "").toUpperCase();
+        const csp = r.headers.get("content-security-policy") || "";
+        state.embed = xfo !== "DENY" && !/frame-ancestors\s+'none'/i.test(csp);
+      } else if (r.status === 401) {
+        state.allowed = false;  // abgemeldet oder Zugangstoken gerade abgelaufen: erst kurz, dann im normalen Takt
+        if (state.miss++ < AUTH_TRIES) wait = AUTH_RETRY;
+      } else if (r.status === 403 || r.status === 404) {
+        state.allowed = false;  // Portal aus oder Function inaktiv: eindeutige Antwort
+      } else {
+        wait = RETRY_AFTER;
       }
     } catch (e) {
       wait = RETRY_AFTER;
     } finally {
-      state.token = token;
       state.next = Date.now() + wait;
       state.busy = false;
       setTimeout(schedule, wait + 50);

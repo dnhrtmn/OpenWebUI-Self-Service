@@ -2,7 +2,7 @@
 
 ## Voraussetzungen
 
-- Open WebUI **0.13.x oder 0.14.0** (Event-Functions ab 0.10.0, getestete Schnittstellen 0.13.0/0.14.0)
+- Open WebUI **0.14.3** (Mindestversion ab 2.1.1, getestet). Für 0.13.x und 0.14.0 bleibt 2.1.0.
 - `ENABLE_FUNCTIONS` aktiv (Standard)
 - Inbox aktiv: `ENABLE_NOTIFICATIONS=True` (Standard), sonst gibt es keine Benachrichtigungen
 - PostgreSQL oder SQLite als Open-WebUI-Datenbank. Die Function legt ihre Tabelle selbst an und ergänzt bei Updates fehlende Spalten. Der DB-User braucht dafür `CREATE`- und `ALTER`-Rechte im Schema.
@@ -33,7 +33,7 @@ Eigene Modelle und Skills bauen nur ausgewählte Personen. Dafür je eine Gruppe
 | `sharing.skills`, `sharing.public_skills` | aus | aus | aus |
 
 - **Import-Rechte zählen mit:** Open WebUI lässt das Anlegen auch mit `*_import` zu. Für alle anderen müssen sie deshalb aus sein.
-- **Chat-Built-ins (0.14):** Das Anlegen von Skills und Modellen im Chat hängt an denselben Rechten, steht also nur den Autor:innen offen.
+- **Chat-Built-ins:** Das Anlegen von Skills und Modellen im Chat hängt an denselben Rechten, steht also nur den Autor:innen offen.
 - **Gruppenhierarchie:** Eine Autorengruppe nie über andere Gruppen hängen, sonst erben alle Mitglieder der Untergruppen die Autorenrechte.
 - **Teilen:** Modelle über den Freigabe-Antrag (Approver-Gruppe), Skills über die Skill-Einreichung (Admins). Private Skills werden nur in den eigenen Chats angeboten.
 
@@ -57,13 +57,13 @@ Verbindungen zu Tool-Servern (MCP, OpenAPI) legen nur Admins an. An den Rechten 
 - Bestehende Gruppenfreigaben bleiben, wie sie sind. Der Self-Service ergänzt nur.
 - Konnektoren mit sensiblen Daten in den Katalogangaben auf „keine Anträge“ stellen oder verbergen.
 - `ENABLE_PERSISTENT_CONFIG` muss an sein (Standard). Sonst kann die Function keine Freigaben speichern und sperrt Anträge.
-- Ab 0.14 braucht, wer ein Modell mit Konnektor speichert, selbst Zugriff auf den Konnektor. Autorengruppen also bei Bedarf freigeben lassen.
+- Wer ein Modell mit Konnektor speichert, braucht selbst Zugriff auf den Konnektor. Autorengruppen also bei Bedarf freigeben lassen.
 
 ### Allgemeine Hinweise
 
 - Rechte addieren sich: Open WebUI kombiniert Standardrechte und alle Gruppen, das großzügigste Recht gewinnt. **Keine Gruppe** außer Admins sollte Sharing-Rechte oder `workspace.tools` haben, sonst lässt sich der Freigabeschritt umgehen.
 - Mitglieder einer Untergruppe zählen auch zur übergeordneten Gruppe. KB-Pflege darf deshalb **nicht** unter KB-Freigabe hängen, sonst gelten alle Pflegenden als Approver.
-- Ab 0.14 gibt es zusätzlich `access_grants.allow_teams`. Für die Freigabe spielt es keine Rolle, weil die Prüfenden die Zielgruppe festlegen.
+- Zusätzlich gibt es `access_grants.allow_teams`. Für die Freigabe spielt es keine Rolle, weil die Prüfenden die Zielgruppe festlegen.
 
 ### Standardrechte per Umgebungsvariable
 
@@ -106,7 +106,7 @@ Für den Kopie-Modus zusätzlich ein Service-Konto anlegen (Admin-Panel → Benu
 **Neuinstallation:**
 
 1. Inhalt von `functions/workspace_self_service.py` kopieren.
-2. Open WebUI 0.13: *Admin-Panel → Functions → +*. Open WebUI 0.14: *Einstellungen → Functions → +*.
+2. *Admin-Panel → Functions → +* (`/admin/functions`).
 3. Einfügen, speichern. Open WebUI erkennt den Typ „Event“ an der Klasse `Event`.
 4. Function **aktivieren**.
 
@@ -127,6 +127,7 @@ Für den Kopie-Modus zusätzlich ein Service-Konto anlegen (Admin-Panel → Benu
 | `enable_share`, `enable_tool`, `enable_skill` | Antragsarten nach Bedarf ein- oder ausschalten |
 | `share_types` | `model` (Skills laufen über die Einreichung) |
 | `author_group_ids` | IDs der Modell- und Skill-Autorengruppen (für den Compliance-Check) |
+| `policy_exempt_permissions` | leer lassen; nur bewusst freigegebene Rechte aus Open WebUI 0.14.1 eintragen, z. B. `sharing.canvas` |
 | `share_drift_action` | `revoke` (Standard) oder `notify` |
 | `share_mode` | `copy` (Standard ab 0.8): veröffentlichte Kopie, Original bleibt privat |
 | `publisher_user_id` | ID eines Service-Kontos als Owner der Kopien (Schritt 1) |
@@ -140,7 +141,7 @@ Alle weiteren Valves sind im [README](../README.md#valves) beschrieben. Für den
 Beim Aktivieren oder Speichern hängt nur die Replica, die den Klick verarbeitet hat, die Routen sofort ein. Die übrigen holen das beim nächsten Event nach, das sie verarbeiten (z. B. ein Login). Damit Portal und Guard sofort überall greifen: **alle Replicas einmal neu starten** (Rolling Restart genügt). Danach steht im Log jeder Replica:
 
 ```
-self-service bereit unter /self-service (guard=True/capture, arten=knowledge,share,tool,skill)
+self-service bereit unter /self-service (guard=True/capture, arten=knowledge,share,tool,skill,connector,access)
 ```
 
 Danach Zuständigkeiten im Reiter „Betrieb“ setzen, falls Fachbereiche selbst entscheiden sollen (Zielgruppe → Approver-Gruppe, Konnektor → Datenverantwortliche).
@@ -208,7 +209,7 @@ Danach den Healthcheck einrichten (Quadlet und Load Balancer), siehe [sicherheit
 | 28 | Als Approver beim Freigeben per API eine zusätzliche Gruppe setzen | `403` „nur einschränken“ |
 | 29 | Freigegebenes Modell im Workspace ändern (z. B. Systemprompt) | spätestens nach einer Stunde Status „entzogen“, Gruppe hat keinen Zugriff mehr, Inbox an Owner und Approver |
 | 30 | Einer Gruppe testweise `workspace.tools` geben, im Reiter „Betrieb“ „Rechte jetzt prüfen“ | Abweichung gelistet, Health-Warnung `policy_violations`, Inbox an Admins; danach zurücksetzen |
-| 31 | Tool freigeben ohne Haken „geprüft“ | Freigabe abgelehnt mit Hinweis |
+| 31 | Skill freigeben ohne Haken „geprüft“ | Freigabe abgelehnt mit Hinweis |
 
 **Phase 2 (ab 0.8)**
 
@@ -217,7 +218,7 @@ Danach den Healthcheck einrichten (Quadlet und Load Balancer), siehe [sicherheit
 | 32 | Modell-Autor:in beantragt die Freigabe eines eigenen Modells, Approver gibt frei | Kopie `<ID>-freigabe` mit Owner Service-Konto, Zielgruppe sieht nur die Kopie, Original bleibt privat |
 | 33 | Original ändern (Systemprompt), neuen Antrag stellen, in der Prüfkarte „Änderungen …“ öffnen | Diff zeigt alten und neuen Systemprompt; nach Freigabe Version 2, Modell-Historie der Kopie zeigt „Self-Service: Version 2“ |
 | 34 | Zielgruppe einem Fachbereich zuordnen, Antrag mit dieser Zielgruppe stellen | Inbox an den Fachbereich; zentrale Approver erhalten `403`, Fachbereich gibt frei |
-| 35 | Konnektor Datenverantwortlichen zuordnen, Zugriff beantragen und freigeben, dann im Reiter „Rezertifizierung“ entziehen | Grant verschwindet aus der Verbindung, Antragsteller:in erhält Inbox |
+| 35 | Konnektor Datenverantwortlichen zuordnen, Zugriff beantragen, als Datenverantwortliche in „Zu prüfen“ freigeben, dann im Reiter „Rezertifizierung“ entziehen | Grant verschwindet aus der Verbindung, Antragsteller:in erhält Inbox |
 | 36 | Integrationstest gegen die Testumgebung ([integrationstests.md](integrationstests.md)) | alle Prüfungen bestanden |
 
 ### 6. Version 2 einrichten (optional)

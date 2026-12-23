@@ -13,7 +13,7 @@ Bisher überspringt Open WebUI einen Konnektor ohne Zugriff stillschweigend, auc
 | Skript in der Seite | Block in `static/loader.js` | von der Event-Function geschrieben (Valve `chat_links` oder `sidebar_enabled`) | Öffnet auf Klick in der Karte das Portal als Overlay. |
 | Konnektor freischalten | `functions/connector_request_action.py` | Action, **optional** | Button unter jeder Antwort: Formular mit Konnektor, Zielgruppe und Begründung, stellt den Antrag direkt. Mit der Karte nicht nötig. |
 
-Filter und Action sind dünn und werden nicht gebaut. Sie rufen die Event-Function im selben Prozess auf, ohne HTTP und ohne Token. Fehlt die Schnittstelle (Self-Service aus, ältere Version), lässt der Filter jede Anfrage unverändert durch und die Action meldet „Self-Service nicht erreichbar“.
+Filter und Action sind dünn und werden nicht gebaut. Sie rufen die Event-Function im selben Prozess auf, ohne HTTP und ohne Token. Fehlt die Schnittstelle (Self-Service aus, ältere Version), lässt der Filter jede Anfrage unverändert durch und die Action meldet „Der Self-Service ist nicht erreichbar“.
 
 ```mermaid
 sequenceDiagram
@@ -45,10 +45,12 @@ Ein Konnektor zählt nur, wenn er aktiv ist, die Person keinen Zugriff hat (`has
 
 | Grund | Wann | Stärke |
 |---|---|---|
-| `model` | Das gewählte Modell hat den Konnektor in `meta.toolIds`. | sicher |
 | `name` | Name, ID oder ein Suchbegriff der Admins steht als ganzes Wort in der Nachricht (`Git-Server`, `crm`, `YouTrack`). | sicher |
 | `catalog` | Titel oder Schlagwort eines Katalogeintrags, den die Person sehen darf. | sicher |
-| `description` | Mindestens `min_description_hits` (Standard 2) verschiedene Wörter aus der Beschreibung bzw. Kurzbeschreibung im Katalog. Vergleich über die ersten 6 Buchstaben (`Kundendaten` ~ `Kundendatenbank`), ohne Füllwörter. | Heuristik |
+| `description` | Mindestens `min_description_hits` (Standard 2) verschiedene Wörter aus der Beschreibung bzw. Kurzbeschreibung im Katalog. Vergleich über die ersten 6 Buchstaben (`Kundendaten` ~ `Kundendatenbank`), ohne Füllwörter. Entfällt, wenn ein anderer Konnektor beim Namen genannt ist. | Heuristik |
+| `model` | Das gewählte Modell hat den Konnektor in `meta.toolIds`, die Nachricht hat aber keinen Bezug zu ihm. | nur Hinweis an das Modell, **nie Karte** |
+
+**Gemeinsame Begriffe zählen nicht (ab 2.1.1).** Suchbegriffe und Beschreibungswörter, die mehr als zwei aktive Konnektoren teilen (`CHAT_COMMON`), und Katalog-Schlagworte an mehr als einem Konnektor unterscheiden nichts und lösen keinen Hinweis aus. Name, ID und Katalogtitel gelten immer.
 
 Groß- und Kleinschreibung, Umlaute (`ä` = `ae`) und Satzzeichen spielen keine Rolle. Kürzere Namen als 3 Zeichen und reine Füllwörter erkennt der Hinweis nicht.
 
@@ -67,11 +69,12 @@ An die Systemnachricht wird ein Block angehängt, der Systemprompt des Modells b
 
 ```
 <self_service_hint>
-Hinweis der Plattform, nicht von der Person geschrieben. Diese Konnektoren gibt es hier, die Person hat aber keinen Zugriff. Du kannst sie in diesem Chat nicht aufrufen:
+Hinweis der Plattform, nicht von der Person geschrieben.
+Diese Konnektoren gibt es hier, die Person hat aber keinen Zugriff. Du kannst sie in diesem Chat nicht aufrufen:
 - Ticketsystem: Vorgänge und Störungsmeldungen aus dem Service-Desk lesen (für die Person nicht freigeschaltet, noch nicht beantragt). Nach der Freigabe meldet sich die Person beim ersten Aufruf selbst beim Dienst an.
 So gehst du damit vor:
 - Braucht die Anfrage einen dieser Konnektoren, sag das zu Beginn in einem Satz. Erfinde keine Daten daraus und tu nicht so, als hättest du ihn genutzt.
-- Noch nicht beantragt: Die Person kann den Zugriff über den Button „Konnektor freischalten“ unter deiner Antwort oder im Self-Service beantragen: [Self-Service](/self-service#connectors).
+- Noch nicht beantragt: Die Person kann den Zugriff über die Karte, die zu deiner Antwort angezeigt wird oder im Self-Service: [Self-Service](/self-service#connectors) beantragen.
 …
 </self_service_hint>
 ```
@@ -80,15 +83,15 @@ Enthalten sind nur Name, Beschreibung, eigener Stand und die „Hinweise für Nu
 
 ## Die Karte
 
-Der Filter hängt die Karte mit dem Ereignis `embeds` an die Antwort, zu der die Nachricht gehört. Open WebUI speichert sie mit der Nachricht, sie bleibt nach dem Neuladen und erscheint **über** dem Antworttext (Position gibt Open WebUI vor). Karten gibt es nur bei Treffern in der aktuellen Nachricht; für Konnektoren, die nur im Modell hinterlegt sind, nur bei der ersten Nachricht eines Chats. Je Konnektor zeigt sie Name, Beschreibung und Stand: „Zugriff beantragen“, „Antrag läuft“ mit Link auf „Meine Anträge“ oder „Nicht beantragbar“ mit Grund.
+Der Filter hängt die Karte mit dem Ereignis `embeds` an die Antwort, zu der die Nachricht gehört. Open WebUI speichert sie mit der Nachricht, sie bleibt nach dem Neuladen und erscheint **über** dem Antworttext (Position gibt Open WebUI vor). Karten gibt es nur für Konnektoren mit Bezug zur aktuellen Nachricht. Konnektoren, die nur im Modell hinterlegt sind, kennt allein das Modell (bis 2.1.0 standen sie bei der ersten Nachricht auf der Karte). Je Konnektor zeigt sie Name, Beschreibung und Stand: „Zugriff beantragen“, „Antrag läuft“ mit Link auf „Meine Anträge“ oder „Nicht beantragbar“ mit Grund.
 
-**Warum ein Skript in der Seite?** Open WebUI rendert die Karte in einem abgeschotteten iframe (`sandbox` ohne `allow-same-origin` und ohne `allow-popups-to-escape-sandbox`). Ein normaler Link daraus öffnet einen Tab, der ebenfalls abgeschottet ist: Dort kann das Portal die Anmeldung nicht lesen und bleibt leer. Deshalb schickt die Karte beim Klick eine Nachricht (`wss-open` mit festem Ziel wie `#connectors/mcp:tickets`) an das Skript, das die Event-Function in `static/loader.js` schreibt. Das Skript öffnet das Portal als Overlay mit aufgeklapptem Antrag, genau wie der Eintrag in der Seitenleiste. Es nimmt nur Nachrichten von iframes in einer Chat-Antwort an und nur Ziele `#connectors[/Schlüssel]` und `#mine`. Auf `wss-ping` antwortet es mit dem Farbschema (hell/dunkel), damit die Karte zu Open WebUI passt.
+**Warum ein Skript in der Seite?** Open WebUI rendert die Karte in einem abgeschotteten iframe (`sandbox` ohne `allow-same-origin` und ohne `allow-popups-to-escape-sandbox`). Ein normaler Link daraus öffnet einen Tab, der ebenfalls abgeschottet ist: Dort kann das Portal die Anmeldung nicht lesen und bleibt leer. Deshalb schickt die Karte beim Klick eine Nachricht (`wss-open` mit festem Ziel wie `#connectors/mcp:tickets`) an das Skript, das die Event-Function in `static/loader.js` schreibt. Das Skript öffnet das Portal als Overlay mit aufgeklapptem Antrag, genau wie der Eintrag in der Seitenleiste. Es nimmt nur Nachrichten von iframes in einer Chat-Antwort oder einem Tool-Aufruf an und nur Ziele `#connectors[/Schlüssel]`, `#plugins[/Eintrag]` und `#mine`. Auf `wss-ping` antwortet es mit Farbschema und Schrift, damit die Karte zu Open WebUI passt.
 
 Das Skript schreibt die Event-Function, wenn `chat_links` **oder** `sidebar_enabled` an ist. `chat_links` allein schreibt den Block, ohne den Eintrag in der Seitenleiste zu zeigen. Ohne Skript zeigt die Karte beim Klick den Hinweis, den Link mit Strg- bzw. ⌘-Klick zu öffnen (vom Nutzer geöffnete Tabs sind nicht abgeschottet).
 
 ## Der Button (optional)
 
-Mit der Karte ist der Button nicht nötig. Er stellt den Antrag ohne Umweg über das Portal und bleibt als Option für ausgewählte Modelle. Open WebUI zeigt eine Action unter **jeder** Antwort der Modelle, denen sie zugeordnet ist (oder aller, wenn sie global ist). Ein Button nur unter passenden Antworten ist nicht möglich (`utils/models.py`, 0.13 und 0.14). Deshalb sucht der Button beim Klick selbst:
+Mit der Karte ist der Button nicht nötig. Er stellt den Antrag ohne Umweg über das Portal und bleibt als Option für ausgewählte Modelle. Open WebUI zeigt eine Action unter **jeder** Antwort der Modelle, denen sie zugeordnet ist (oder aller, wenn sie global ist). Ein Button nur unter passenden Antworten ist nicht möglich (`utils/models.py`, 0.14.3). Deshalb sucht der Button beim Klick selbst:
 
 1. Er liest die letzte Nachricht der Person vor der Antwort **und die Antwort selbst**. Mit dem Filter nennt das Modell den fehlenden Konnektor in seiner Antwort, das trägt auch nach „Wie beantrage ich das?“.
 2. Gibt es Treffer, bietet das Formular nur diese an. Sonst alle Konnektoren, die die Person beantragen kann (aktiv, nicht verborgen, beantragbar, ohne Zugriff, ohne laufenden Antrag). Der Button ist damit auch ein allgemeiner Weg zum Konnektor-Antrag.
@@ -96,11 +99,11 @@ Mit der Karte ist der Button nicht nötig. Er stellt den Antrag ohne Umweg über
 
 Der Antrag läuft wie im Reiter „Konnektoren“: Art `connector`, Quelle `chat`, für sich oder für eigene Gruppen (Teams kennt Open WebUI bei Verbindungen nicht). Es gelten dieselben Limits, Zuständigkeiten, Inbox-Nachrichten, das Rate-Limit (`write`) und das Audit-Log. Freigeben kann der Button nichts.
 
-**Formular.** `form = "form"` (Standard) öffnet einen Dialog mit Auswahl und Begründung. Dafür nutzt die Action das Ereignis `request:elicitation`, das Open WebUI 0.13 und 0.14 für MCP-Server mitbringt (`ElicitationDialog.svelte`, JSON-Schema mit `oneOf`). Der Titel des Dialogs ist `dialog_title`. `form = "simple"` nutzt zwei einfache Dialoge (`input` mit Auswahl, dann Textfeld) und beantragt nur für die Person selbst, als Rückfall, falls sich der Formular-Dialog ändert.
+**Formular.** `form = "form"` (Standard) öffnet einen Dialog mit Auswahl und Begründung. Dafür nutzt die Action das Ereignis `request:elicitation`, das Open WebUI für MCP-Server mitbringt (`ElicitationDialog.svelte`, JSON-Schema mit `oneOf`). Der Titel des Dialogs ist `dialog_title`. `form = "simple"` nutzt zwei einfache Dialoge (`input` mit Auswahl, dann Textfeld) und beantragt nur für die Person selbst, als Rückfall, falls sich der Formular-Dialog ändert.
 
 ## Einrichtung
 
-1. Self-Service auf 2.0.0-phase1.2 aktualisieren, alle Replicas neu starten. Health `GET /self-service/api/health` muss `"chat": {"registered": true, "api": 1}` melden.
+1. Self-Service auf 2.1.1 aktualisieren, alle Replicas neu starten. Health `GET /self-service/api/health` muss `"chat": {"registered": true, "api": 3}` melden.
 2. In den Valves der Event-Function `chat_links` einschalten (oder `sidebar_enabled`). Health meldet danach `sidebar.installed: true`, `sidebar.chat_links: true`. Das Static-Verzeichnis muss beschreibbar sein, wie für die Seitenleiste.
 3. `functions/connector_hint_filter.py` als Function einfügen, aktivieren und **global** schalten (sonst je Modell unter „Filter“ zuordnen).
 4. Optional `functions/connector_request_action.py` für ausgewählte Modelle; im Filter dann `action_label` setzen, damit das Modell den Button nennt.
@@ -111,36 +114,43 @@ Der Antrag läuft wie im Reiter „Konnektoren“: Art `connector`, Quelle `chat
 
 | Valve | Standard | Bedeutung |
 |---|---|---|
+| `priority` | 0 | Reihenfolge unter den Filtern |
 | `check_model` | an | Konnektoren des gewählten Modells ohne Zugriff nennen |
 | `use_description` | an | Erkennung auch über die Beschreibung |
 | `min_description_hits` | 2 | verschiedene Beschreibungswörter für einen Treffer |
 | `max_hints` | 3 | höchstens so viele Konnektoren je Nachricht |
 | `include_blocked` | an | auch Konnektoren ohne Antragsmöglichkeit nennen |
-| `card` | an | Karte an der Antwort (Treffer in der Nachricht; Modell-Treffer nur bei der ersten Nachricht eines Chats) |
+| `suggest_catalog` | an | Katalogeinträge vorschlagen, deren Titel in der Nachricht steht ([discovery.md](discovery.md)) |
+| `max_suggestions` | 3 | höchstens so viele Katalogvorschläge je Nachricht |
+| `card` | an | Karte an der Antwort, nur für Treffer in der Nachricht |
 | `notify` | aus | zusätzlich ein Toast, gleiche Regeln |
 | `action_label` | leer | nur mit der Action: Name des Buttons, den der Hinweis nennt |
 | `portal_base_url` | leer | absolute Adresse für Links, sonst relativ |
 | `timeout_seconds` | 2 | danach ohne Hinweis weiter |
+| `discovery_tool_id` | leer | ID des Tools „Plugin Discovery“, das der Filter in jedem Chat zuschaltet ([discovery.md](discovery.md#einrichtung)) |
 
 ### Valves Action
 
 | Valve | Standard | Bedeutung |
 |---|---|---|
+| `priority` | 0 | Reihenfolge der Buttons |
 | `form` | `form` | `form` = Formular, `simple` = einfache Dialoge, nur für sich |
 | `allow_groups` | an | eigene Gruppen als Ziel anbieten |
 | `check_model`, `use_description`, `min_description_hits` | wie Filter | Erkennung beim Klick |
 | `dialog_title` | „Konnektor freischalten“ | Titel des Dialogs |
 | `timeout_seconds` | 240 | so lange bleibt das Formular offen (Open WebUI begrenzt auf 60 bis 240) |
 
-## Schnittstelle `app.state.wss_chat` (API 1)
+## Schnittstelle `app.state.wss_chat` (API 3)
 
 | Aufruf | Ergebnis |
 |---|---|
-| `await connector_hints(user_id, text, model, use_description, min_description_hits, check_model, limit)` | `{"enabled", "portal", "hints": [{key, name, description, notes, reason, matched, state, blocked_reason, auth_label, personal_login}]}`; `state` = `requestable`, `pending`, `blocked` |
+| `await connector_hints(user_id, text, model, use_description, min_description_hits, check_model, limit)` | `{"enabled", "portal", "hints": [{key, name, description, display_name, display_description, notes, reason, matched, model, state, blocked_reason, auth_label, personal_login, target}]}`; `state` = `requestable`, `pending`, `blocked`; `reason` siehe [Erkennung](#erkennung); `model` = Name des Modells, wenn der Konnektor daran hinterlegt ist, sonst leer |
 | `await connector_form(user_id, text, model, …)` | `{"enabled", "detected", "options": [{key, name, description}], "groups": [{id, name}], "pending": [Namen], "blocked": [{name, reason}]}` |
-| `await request_connector(user_id, key, scope="me"\|"group:<id>", justification, request)` | `{"ok": true, "id", "name", "personal"}` oder `{"ok": false, "error", "status"}` |
+| `await request_connector(user_id, key, scope="me"\|"group:<id>", justification, request)` | `{"ok": true, "id", "name", "personal", "portal"}` oder `{"ok": false, "error", "status"}` |
 
-`api` steigt nur bei inkompatiblen Änderungen. Filter und Action prüfen `api >= 1`.
+Weitere Aufrufe (Discovery, eigene Konnektoren und Anträge, `hint_card`): [discovery.md](discovery.md#schnittstelle-appstatewss_chat).
+
+`api` steigt nur bei inkompatiblen Änderungen: 2 (ab 2.1.0) mit Discovery und Karten, 3 (ab 2.1.1), weil der Grund `model` seitdem nur noch „ohne Bezug zur Nachricht“ heißt. Filter, Action und Tool prüfen `api >= 3`; alle vier Dateien gehören zusammen.
 
 ## Grenzen und Hindernisse
 

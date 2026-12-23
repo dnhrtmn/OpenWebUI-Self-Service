@@ -8,9 +8,9 @@ from ..core import CONFIRM_KINDS, KINDS
 from ..settings import _kind_enabled, _settings
 from ..sidebar import _sidebar_label
 from ..access import (
-    _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
+    _audience_names, _decide_ctx, _decides_any, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
 )
-from ..security import _audit, _require_bearer
+from ..security import _audit, _require_write_auth
 from ..items import _owned_items
 from ..connectors import _catalog, _conn_key, _connections, _persistent_connections, _save_conn_meta
 from ..kinds.share import _release_id, _release_meta, _release_of
@@ -27,14 +27,13 @@ def _routes_portal(router, prefix: str) -> None:
     async def me(user=Depends(_active_user)):
         v, _ = await _settings()
         ctx = await _decide_ctx(user, v)
-        dept = any(st == "group" and gid in ctx["member"] for (st, _sid), gid in ctx["resp"].items())
         catalog = {"enabled": _kind_enabled("access", v), "provider": False, "visible": 0}
         if catalog["enabled"]:  # Reiter „Plugins“: für Anbieter immer, sonst sobald etwas sichtbar ist
             pctx = await _provider_ctx(user, v)
             catalog["provider"] = _is_provider(pctx)
             catalog["visible"] = sum(1 for e in await _cat_list() if _visible(e, pctx["member"]))
         return {
-            "is_approver": ctx["central"] or dept or bool(ctx["providers"]),
+            "is_approver": _decides_any(ctx),  # Reiter „Zu prüfen“
             "catalog": catalog,
             "recert": user.role == "admin" or bool(await _recert_scope(user)),
             "share_mode": v.get("share_mode", "copy"),
@@ -69,7 +68,7 @@ def _routes_portal(router, prefix: str) -> None:
 
     @router.put(f"{prefix}/api/connectors/meta", include_in_schema=False)
     async def connector_meta(request: Request, body: ConnectorMetaBody, user=Depends(_active_user)):
-        _require_bearer(request)
+        _require_write_auth(request)
         if not _is_admin_reviewer(user):
             raise HTTPException(status_code=403, detail="Nur Admins pflegen den Katalog.")
         conns = await _connections()

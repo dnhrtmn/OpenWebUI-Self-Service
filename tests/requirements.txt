@@ -1,6 +1,6 @@
-# Profil 0.13: fastapi==0.136.3 (wie Open WebUI 0.13.0)
-# Profil 0.14: fastapi==0.163.2 (wie Open WebUI 0.14.0)
-fastapi
+# Testziel ab 2.1.1: Open WebUI 0.14.3 (FastAPI 0.163.2, Pydantic 2.13.4 wie in dessen Paket)
+fastapi==0.163.2
+pydantic==2.13.4
 sqlalchemy[asyncio]>=2.0  # asyncio braucht greenlet
 aiosqlite
 httpx

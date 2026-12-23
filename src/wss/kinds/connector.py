@@ -10,7 +10,9 @@ from open_webui.events import EVENTS, publish_event
 from ..core import SOURCE, log
 from ..access import _grants
 from ..security import _audit
-from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections
+from ..connectors import (
+    CONNECTIONS_KEY, _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections,
+)
 from ..notify import _describe
 
 
@@ -37,9 +39,7 @@ async def _connector_status(key: str) -> tuple[Optional[dict], Optional[str]]:
 
 
 async def _do_connector(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
-    from open_webui.models.config import Config
-
-    if not Config.persistent_enabled_for("tool_server.connections"):
+    if not _persistent_connections():
         raise PermissionError("Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False).")
     personal = bool((rec.get("payload") or {}).get("personal"))
     wanted = _connector_wanted(rec, audience)
@@ -60,13 +60,12 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
     # Nur die Freigaben dieser einen Verbindung ändern, gesperrt gegen parallele Schreiber.
     await _edit_connection(rec["target_id"], add, audit)
     # Zugriff wird bei jedem Aufruf live aus der Config geprüft -> wirkt sofort auf allen Replicas.
-    event = getattr(EVENTS, "CONFIG_TOOL_SERVERS_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id="tool_server.connections", subject_type="config",
-                                source=SOURCE, data={"connector": rec["target_id"], "request_id": rec["id"]})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
-    who = "Sie" if personal else "die gewählten Gruppen"
+    try:
+        await publish_event(request, EVENTS.CONFIG_TOOL_SERVERS_UPDATED, actor=approver, subject_id=CONNECTIONS_KEY,
+                            subject_type="config", source=SOURCE,
+                            data={"connector": rec["target_id"], "request_id": rec["id"]})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
+    who = "Sie" if personal else "Die gewählten Gruppen"
     return {"values": {"payload": {**(rec.get("payload") or {}), "granted": wanted}},
             "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. {who} können ihn jetzt im Chat nutzen."}
