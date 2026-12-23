@@ -8,7 +8,7 @@ from ..core import ADMIN_KINDS, LIMIT_STATES, OPEN_STATES, TARGET_LABEL, _now
 from ..db import T, _count, _get, _list_light, _transition
 from ..settings import _kind_enabled, _settings
 from ..access import (
-    _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types,
+    _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _decides_any, _grant_tuples, _share_types,
 )
 from ..security import _audit, _rate_limit, _require_write_auth
 from ..items import _get_item
@@ -33,8 +33,7 @@ def _routes_requests(router, prefix: str) -> None:
         if scope == "pending":
             # Erst die Rolle, dann die Datenbank (S34): Wer nichts entscheidet, löst keine Abfrage aus.
             ctx = await _decide_ctx(user, v)
-            if not (ctx["central"] or ctx["admin"] or ctx["providers"]
-                    or any(gid in ctx["member"] for gid in ctx["resp"].values())):
+            if not (ctx["admin"] or _decides_any(ctx)):
                 raise HTTPException(status_code=403)
             # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche) in Python; offene Anträge
             # sind wenige Hundert und werden ohne Code, Dateien und Snapshots geladen.

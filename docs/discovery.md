@@ -8,7 +8,7 @@ Das LLM erzeugt dabei weder HTML noch Links. Alle Karten rendert der Self-Servic
 
 | Baustein | Datei | Art | Aufgabe |
 |---|---|---|---|
-| Self-Service | `functions/workspace_self_service.py` | Event | Schnittstelle `app.state.wss_chat` (API 2): Discovery, eigene Konnektoren, eigene Anträge, Karten |
+| Self-Service | `functions/workspace_self_service.py` | Event | Schnittstelle `app.state.wss_chat` (API 3): Discovery, eigene Konnektoren, eigene Anträge, Karten |
 | Plugin Discovery | `workspace_tools/plugin_discovery.py` | Tool | Drei Methoden für das Modell, Rückgabe Karte + Kontext |
 | Konnektor-Hinweis | `functions/connector_hint_filter.py` (1.3.0) | Filter | Konnektor-Hinweis wie bisher, dazu Katalogvorschläge; schaltet das Tool optional in jedem Chat zu |
 | Skript in der Seite | Block in `static/loader.js` (Valve `chat_links`) | von der Event-Function geschrieben | Öffnet auf Klick in einer Karte das Portal-Overlay an der richtigen Stelle |
@@ -40,7 +40,7 @@ Ziele sind nur Portal-Anker: `#plugins/<Eintrag>` (Details mit Formular „Hinzu
 
 ## Einrichtung
 
-1. Self-Service auf 2.1.0 aktualisieren, alle Replicas neu starten. Health: `"chat": {"registered": true, "api": 2}`.
+1. Self-Service auf 2.1.1 aktualisieren, alle Replicas neu starten. Health: `"chat": {"registered": true, "api": 3}`.
 2. Valve `chat_links` an (oder `sidebar_enabled`), sonst öffnen Klicks in Karten das Portal nicht.
 3. `workspace_tools/plugin_discovery.py` unter Arbeitsbereich → Tools einspielen, ID `wss_plugin_discovery`, Lesezugriff für alle.
 4. Filter `functions/connector_hint_filter.py` (1.3.0) aktualisieren, global. Valve `discovery_tool_id = wss_plugin_discovery` schaltet das Tool in jedem Chat zu (siehe Hindernisse), sonst das Tool den Modellen zuordnen.
@@ -49,9 +49,9 @@ Ziele sind nur Portal-Anker: `#plugins/<Eintrag>` (Details mit Formular „Hinzu
 
 Abnahme: die fünf Fragen oben mit einer Testperson; Klick auf jeden Knopf öffnet das Overlay an der richtigen Stelle; Browser-Konsole ohne Fehler.
 
-## Schnittstelle `app.state.wss_chat` (API 2)
+## Schnittstelle `app.state.wss_chat`
 
-Zusätzlich zu API 1 ([chat-hinweis.md](chat-hinweis.md)):
+Zusätzlich zu den Aufrufen für Hinweis und Button ([chat-hinweis.md](chat-hinweis.md#schnittstelle-appstatewss_chat-api-3)):
 
 | Aufruf | Ergebnis |
 |---|---|
@@ -72,7 +72,7 @@ Die Person kommt immer aus `__user__`, nie vom Modell. Antworten enthalten keine
 
 ## Grenzen und Hindernisse
 
-- **Standard-Tools eines Modells.** Open WebUI 0.14 wählt die Tools eines Modells im Browser nur vor, wenn die Tool-Liste schon geladen ist (das passiert erst beim Öffnen des „+“-Menüs). Im Test kam das Tool so nicht an. Abhilfe: Filter-Valve `discovery_tool_id`; Open WebUI wertet `tool_ids` erst nach den Filtern aus.
+- **Standard-Tools eines Modells.** Open WebUI wählt die Tools eines Modells im Browser nur vor, wenn die Tool-Liste schon geladen ist (das passiert erst beim Öffnen des „+“-Menüs). Im Test kam das Tool so nicht an. Abhilfe: Filter-Valve `discovery_tool_id`; Open WebUI wertet `tool_ids` erst nach den Filtern aus.
 - **Eine Runde mehr.** Jeder Tool-Aufruf kostet eine zweite Generierung. Deshalb erkennt der Filter Namen ohne Modell, und das Tool ist für offene Fragen. Die drei Tool-Beschreibungen kosten zusätzlich einige hundert Token je Anfrage.
 - **Tool-Calling der Modelle.** Ob Qwen, GPT-OSS und Mistral das Tool zuverlässig und nur bei Bedarf aufrufen, hängt von Modell und vLLM-Parser ab. Im Repository ist das nur mit einem nachgebauten Modell geprüft; die Bewertung mit den echten Modellen (Testfragen inkl. allgemeiner Fragen ohne Bedarf) steht aus.
 - **Name des Tool-Aufrufs.** Open WebUI zeigt über der Karte den Funktionsnamen (`list_my_connectors` usw.) klein an. Englische Namen helfen den Modellen beim Aufruf.

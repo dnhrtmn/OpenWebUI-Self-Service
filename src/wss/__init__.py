@@ -51,6 +51,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   core.py         Konstanten, Labels, Zustand je Replica
 #   db.py           Tabellen, Migration, atomare Zustandswechsel
 #   settings.py     Valves, Präfix, Antragsarten an/aus
+#   sidebar.py      Block in static/loader.js: Seitenleiste und Links aus Karten (ab 2.0)
 #   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
 #   security.py     Herkunftsprüfung, Audit, Hashes, Rate-Limit
 #   items.py        eigene Modelle und Skills

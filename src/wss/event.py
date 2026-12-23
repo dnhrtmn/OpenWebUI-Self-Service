@@ -37,9 +37,9 @@ class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
         portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
-        sidebar_enabled: bool = Field(default=False, description="Ab 2.0 (Spike): Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
+        sidebar_enabled: bool = Field(default=False, description="Ab 2.0: Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
         sidebar_label: str = Field(default="Plugins", description="Beschriftung des Eintrags in der Seitenleiste, höchstens 40 Zeichen.")
-        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
+        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“, Tool „Plugin Discovery“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
         enable_access: bool = Field(default=True, description="Ab 2.0: Katalog (Reiter „Plugins“) mit Zugriffsanträgen auf geprüfte Modelle, Skills, Prompts, Wissensdatenbanken, Tools und Konnektoren.")
         catalog_provider_group_ids: str = Field(default="", description="Ab 2.0: Kommagetrennte Gruppen-IDs der Anbieter (anfangs das AI-Team). Mitglieder nehmen Objekte in den Katalog auf, pflegen die Einträge ihrer Gruppe und entscheiden Zugriffsanträge darauf.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")

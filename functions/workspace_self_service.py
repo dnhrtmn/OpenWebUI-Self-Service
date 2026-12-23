@@ -51,6 +51,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   core.py         Konstanten, Labels, Zustand je Replica
 #   db.py           Tabellen, Migration, atomare Zustandswechsel
 #   settings.py     Valves, Präfix, Antragsarten an/aus
+#   sidebar.py      Block in static/loader.js: Seitenleiste und Links aus Karten (ab 2.0)
 #   access.py       Rollen, Zuständigkeiten, Zielgruppen, Grants
 #   security.py     Herkunftsprüfung, Audit, Hashes, Rate-Limit
 #   items.py        eigene Modelle und Skills
@@ -87,8 +88,6 @@ import logging
 import re
 import time
 
-from open_webui.models.teams import Teams
-
 log = logging.getLogger("workspace_self_service")
 log.setLevel(logging.INFO)
 
@@ -102,8 +101,9 @@ OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen mögli
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
 RELEASE_SUFFIX = "-freigabe"  # ID der veröffentlichten Modellkopie: <Original-ID>-freigabe
-PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "granted", "baseline", "baseline_at",
-              "baseline_source", "drift", "missing", "personal", "type", "source_skill_id", "source_version_id", "recert")
+PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "granted", "added", "baseline", "baseline_at",
+              "baseline_source", "drift", "missing", "personal", "type", "source_skill_id", "source_version_id", "recert",
+              "catalog_id", "object_id", "provider_group_id")  # Bezug der Entscheidung bleibt, Inhalte nicht
 RECOVERY_AFTER = 600  # Sekunden in "approving", danach gilt eine Freigabe als unterbrochen
 MAINT_INTERVAL = 600  # Abgleich hängender Freigaben
 MAINT_HOURLY = 3600  # Drift-Erkennung und Compliance-Check
@@ -125,7 +125,6 @@ ITEM_LABEL = {"model": "Modell", "skill": "Skill", "prompt": "Prompt-Vorlage", "
 ITEM_EFFECT = {"model": "erscheint in der Modellauswahl", "skill": "wird im Chat angeboten",
                "prompt": "steht im Chat als /-Befehl bereit", "knowledge": "ist im Chat mit # nutzbar",
                "tool": "ist im Chat über + nutzbar", "connector": "ist im Chat als Tool-Server nutzbar"}
-CATALOG_STATES = ("draft", "published", "deprecated")
 AUTH_LABEL = {
     "none": "keine",
     "bearer": "API-Key (gemeinsam)",
@@ -135,6 +134,7 @@ AUTH_LABEL = {
     "oauth_2.1_static": "eigene Anmeldung (OAuth 2.1)",
     "oauth_2.1_cimd": "eigene Anmeldung (OAuth 2.1)",
 }
+PERSONAL_AUTH = ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd")  # jede Person meldet sich selbst beim Dienst an
 ROUTE_LABEL = {"direct": "direkt", "litellm": "über LiteLLM", "other": "sonstige"}
 TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 
@@ -189,17 +189,17 @@ T = Table(
     Column("description", Text, nullable=False, default=""),
     Column("justification", Text, nullable=False, default=""),
     Column("audience", JSON, nullable=False),  # [{"type": "group"|"team", "id": ...}] mit Lesezugriff
-    Column("status", Text, nullable=False, index=True),  # pending|approving|approved|rejected|failed|withdrawn
-    Column("source", Text, nullable=False),  # portal|native
+    Column("status", Text, nullable=False, index=True),  # pending|approving|approved|rejected|failed|withdrawn|revoking|revoked
+    Column("source", Text, nullable=False),  # portal|native|catalog|chat
     Column("decided_by", Text, nullable=True),
     Column("decision_comment", Text, nullable=True),
     Column("knowledge_id", Text, nullable=True),
     Column("created_at", BigInteger, nullable=False),
     Column("decided_at", BigInteger, nullable=True),
     # ab 0.4.0
-    Column("kind", Text, nullable=True),  # knowledge|share|tool, NULL = knowledge (Altbestand)
-    Column("target_type", Text, nullable=True),  # share: model|skill, tool: tool, skill: skill
-    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool/skill: neue ID
+    Column("kind", Text, nullable=True),  # core.KINDS, NULL = knowledge (Altbestand)
+    Column("target_type", Text, nullable=True),  # share: model|skill, access: Inhaltstyp, sonst wie kind
+    Column("target_id", Text, nullable=True),  # share: Modell-/Skill-ID, tool/skill: neue ID, connector: Katalogschlüssel, access: Eintrag
     Column("payload", JSON, nullable=True),  # tool: {"content", "analysis"}, skill: {"files", "analysis", ...}
 )
 _ADDED_COLUMNS = {"kind": "TEXT", "target_type": "TEXT", "target_id": "TEXT", "payload": "JSON"}
@@ -548,8 +548,8 @@ def _kind_enabled(kind: str, v: dict) -> bool:
 #
 # Open WebUI lädt auf jeder Seite /static/loader.js, eine Datei für Anpassungen, die es bei jedem
 # Start neu aus dem Frontend kopiert. Die Function hängt dort einen markierten Block an, den
-# tools/build.py aus ui/loader.js erzeugt. Das Skript zeigt den Eintrag, wenn /api/me antwortet
-# (Portal an, Person angemeldet), und öffnet das Portal als Overlay.
+# tools/build.py aus ui/loader.js erzeugt. Das Skript zeigt den Eintrag, wenn /api/sidebar
+# ihn meldet (Portal an, Person angemeldet, sidebar_enabled), und öffnet das Portal als Overlay.
 #
 # Jede Replica hat ihr eigenes Static-Verzeichnis. Geschrieben wird beim Start (das Event kommt auf
 # jeder Replica), bei Änderungen an der Function und im Wartungs-Task, entfernt beim Deaktivieren.
@@ -650,15 +650,17 @@ def _sidebar_sync(v: dict, active: bool) -> dict:
 # Zielgruppe (S15) und Datenverantwortliche je Konnektor (K5). Dazu Hilfen für access_grants.
 
 # import time
+# from typing import Optional
 
 from pydantic import BaseModel
 from sqlalchemy import select
 
 # from open_webui.internal.db import get_async_db_context
 from open_webui.models.groups import Groups
+from open_webui.models.teams import Teams
 from open_webui.models.users import Users
 
-# from .core import ADMIN_KINDS, CACHE_TTL, _STATE, Teams, _csv, log
+# from .core import ADMIN_KINDS, CACHE_TTL, _STATE, _csv, log
 # from .db import T_RESP
 
 
@@ -728,6 +730,12 @@ def _can_decide_ctx(ctx: dict, rec: dict, v: dict) -> bool:
     return any(resp.get(("group", a["id"])) in ctx["member"] for a in rec.get("audience") or [] if a["type"] == "group")
 
 
+def _decides_any(ctx: dict) -> bool:
+    """Entscheidet die Person (ohne Admin-Rolle) überhaupt etwas? Zentrale Approver, Anbietergruppe, Fachbereich
+    einer Zielgruppe oder Datenverantwortliche. Gilt für die Liste „Zu prüfen“ und den Reiter im Portal."""
+    return ctx["central"] or bool(ctx["providers"]) or any(gid in ctx["member"] for gid in ctx["resp"].values())
+
+
 async def _can_decide(user, rec: dict, v: dict) -> bool:
     return _can_decide_ctx(await _decide_ctx(user, v), rec, v)
 
@@ -746,28 +754,36 @@ async def _without_archived(ids: set[str]) -> set[str]:
 
 
 async def _group_member_ids(gid: str) -> set[str]:
+    """Mitglieder inklusive Untergruppen, wie bei der Rechteprüfung (_member_ids, _is_approver)."""
     try:
-        return await _without_archived(set(await Groups.get_group_user_ids_by_id(gid)))
+        return await _without_archived(set(await Groups.get_group_user_ids_by_id(gid, include_inherited=True)))
     except Exception:
         log.warning("self-service: Gruppe %s nicht lesbar", gid)
         return set()
 
 
+async def _access_reviewers(pg: Optional[str], v: dict) -> set[str]:
+    """Wer über Zugriffe auf einen Katalogeintrag entscheidet: seine gültige Anbietergruppe, ohne Gruppe die zentrale
+    Freigabe, sonst Admins. pg: siehe catalog._provider_of."""
+    return (await _group_member_ids(pg) if pg else await _approver_user_ids(v)) or await _admin_user_ids()
+
+
 async def _reviewers_for(rec: dict, v: dict) -> set[str]:
-    """Empfänger der Inbox-Nachricht zu einem neuen Antrag."""
+    """Empfänger der Inbox-Nachricht zu einem neuen Antrag. Ist sonst niemand zuständig, gehen Anträge, die Admins
+    entscheiden dürfen, an die Admins; sie blieben sonst unbemerkt liegen."""
     kind, resp = rec["kind"], await _responsibilities()
     if kind in ADMIN_KINDS:
         return await _admin_user_ids()
     if kind == "access":
         pg = (rec.get("payload") or {}).get("provider_group_id")
-        if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))):
-            return await _group_member_ids(pg) or await _admin_user_ids()
-        return await _approver_user_ids(v) or await _admin_user_ids()
+        return await _access_reviewers(pg if pg in set(_csv(v.get("catalog_provider_group_ids", ""))) else None, v)
     if kind == "connector":
         owners = resp.get(("connector", rec.get("target_id")))
         if owners:
             return await _group_member_ids(owners) or await _admin_user_ids()
-        return await _admin_user_ids() if "connector" in _admin_kinds(v) else await _approver_user_ids(v)
+        if "connector" in _admin_kinds(v):
+            return await _admin_user_ids()
+        return await _approver_user_ids(v) or await _fallback_admins(v)
     out, central = set(), False
     for a in rec.get("audience") or []:
         gid = resp.get(("group", a["id"])) if a["type"] == "group" else None
@@ -777,7 +793,11 @@ async def _reviewers_for(rec: dict, v: dict) -> set[str]:
             central = True
     if central or not rec.get("audience"):
         out |= await _approver_user_ids(v)
-    return out
+    return out or await _fallback_admins(v)
+
+
+async def _fallback_admins(v: dict) -> set[str]:
+    return await _admin_user_ids() if v["admins_can_approve"] else set()
 
 
 def _share_types(v: dict) -> list[str]:
@@ -787,11 +807,8 @@ def _share_types(v: dict) -> list[str]:
 async def _approver_user_ids(v: dict) -> set[str]:
     ids: set[str] = set()
     for gid in _csv(v["approver_group_ids"]):
-        try:
-            ids.update(await Groups.get_group_user_ids_by_id(gid))
-        except Exception:
-            log.warning("self-service: Approver-Gruppe %s nicht lesbar", gid)
-    return await _without_archived(ids)
+        ids |= await _group_member_ids(gid)
+    return ids
 
 
 async def _admin_user_ids() -> set[str]:
@@ -1038,7 +1055,7 @@ from sqlalchemy import insert, select, update
 # from open_webui.internal.db import get_async_db_context
 # from open_webui.models.groups import Groups
 
-# from .core import AUTH_LABEL, ROUTE_LABEL, log, _now
+# from .core import AUTH_LABEL, LIMIT_STATES, PERSONAL_AUTH, ROUTE_LABEL, log, _now
 # from .db import T, T_CONN, _list
 # from .settings import _kind_enabled
 # from .access import _audience_names, _grant_tuples
@@ -1186,7 +1203,7 @@ def _persistent_connections() -> bool:
     try:
         from open_webui.models.config import Config
 
-        return bool(Config.persistent_enabled_for("tool_server.connections"))
+        return bool(Config.persistent_enabled_for(CONNECTIONS_KEY))
     except Exception:
         return True
 
@@ -1197,6 +1214,12 @@ async def _conn_access(user, conn: dict, user_group_ids: set[str]) -> bool:
     return await has_connection_access(user, conn, user_group_ids)
 
 
+async def _pending_connectors(user) -> set[str]:
+    """Konnektoren mit offenem Antrag der Person, auch fehlgeschlagene: Ein weiterer Antrag endete mit 409."""
+    return {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector",
+                                                T.c.status.in_(LIMIT_STATES))}
+
+
 async def _catalog(user, v: dict) -> list[dict]:
     """Konnektoren aus tool_server.connections, ohne Geheimnisse (key, headers, OAuth-Daten)."""
     is_admin = user.role == "admin"
@@ -1204,7 +1227,7 @@ async def _catalog(user, v: dict) -> list[dict]:
     metas = await _conn_metas()
     by_tool = await _models_by_tool()
     names = await _audience_names()
-    pending = {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector", T.c.status == "pending")}
+    pending = await _pending_connectors(user)
     out = []
     for idx, raw in enumerate(await _connections()):
         key, tool_id = _conn_key(raw, idx)
@@ -1246,7 +1269,7 @@ async def _catalog(user, v: dict) -> list[dict]:
             "type": raw.get("type") or "openapi",
             "auth_type": auth,
             "auth_label": AUTH_LABEL.get(auth, auth),
-            "personal_login": auth in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "personal_login": auth in PERSONAL_AUTH,
             "enabled": enabled,
             "access": {"public": public, "groups": groups, "other_groups": len(group_ids) - len(shown),
                        "persons": persons, "admins_only": not grants},
@@ -1289,7 +1312,7 @@ from sqlalchemy import delete, insert, select, update
 
 # from .core import ITEM_LABEL, LIMIT_STATES, _STATE, _csv, log, _now
 # from .db import T, T_CAT, _list, _list_light
-# from .access import _admin_user_ids, _approver_user_ids, _group_member_ids, _member_ids, _responsibilities
+# from .access import _admin_user_ids, _group_member_ids, _member_ids, _responsibilities
 # from .connectors import _catalog, _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _model_tool_ids
 # from .notify import _inbox
 # from .fingerprint import _dump, _item_hash
@@ -1575,7 +1598,7 @@ async def _flag_review(e: dict, reason: str, v: dict) -> bool:
         return False
     log.warning("self-service: Katalogeintrag %s muss neu geprüft werden: %s", e["id"], reason)
     pg = _provider_of(e, v)
-    who = (await _group_member_ids(pg) if pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
+    who = (await _group_member_ids(pg) if pg else set()) or await _admin_user_ids()  # wer den Eintrag pflegen darf
     await _inbox(who, f"Katalogeintrag „{e['title']}“ muss neu geprüft werden: {reason} Er ist bis dahin ausgeblendet. "
                       f"Prüfen und speichern unter {_STATE['prefix']}#catalog", f"wss:catalog:{e['id']}:review:{_now()}", v)
     return True
@@ -2163,6 +2186,7 @@ _UI_REQ_STATE = {
     "pending": ("Offen", "warn"), "approving": ("In Bearbeitung", "warn"), "approved": ("Freigegeben", "ok"),
     "rejected": ("Abgelehnt", "bad"), "failed": ("Fehler", "bad"), "withdrawn": ("Zurückgezogen", "muted"),
     "revoked": ("Entzogen", "muted"), "revoking": ("Wird entzogen", "warn"),
+    "accepted": ("Angenommen", "ok"),  # Tools: approved heißt angenommen, nicht installiert (ab 1.0)
 }
 
 _UI_CSS = """
@@ -2317,10 +2341,10 @@ def _ui_hint_card(connectors: list[dict], suggestions: list[dict], base: str) ->
     n_conn, n_sugg = len(connectors), len(suggestions)
     if n_conn and not n_sugg:
         title = "Konnektor nicht freigeschaltet" if n_conn == 1 else f"{n_conn} Konnektoren nicht freigeschaltet"
-        sub = "Für diese Anfrage fehlt dir der Zugriff."
+        sub = "Für diese Anfrage fehlt Ihnen der Zugriff."
         icon = "lock"
     elif n_sugg and not n_conn:
-        title = "Passt zu deiner Anfrage"
+        title = "Passt zu Ihrer Anfrage"
         sub = "Aus dem Katalog"
         icon = "search"
     else:
@@ -2351,7 +2375,7 @@ def _ui_entry_item(r: dict) -> dict:
 def _ui_discovery_card(query: str, results: list[dict], base: str) -> str:
     rows = "".join(_ui_row(_ui_entry_item(r), base) for r in results)
     if not rows:
-        rows = '<div class="empty">Nichts Passendes im Katalog gefunden. Im Self-Service kannst du selbst suchen.</div>'
+        rows = '<div class="empty">Nichts Passendes im Katalog gefunden. Im Self-Service können Sie selbst suchen.</div>'
     title = f"Im Katalog: „{' '.join(query.split())[:60]}“" if query.strip() else "Im Katalog"
     sub = f"{len(results)} Treffer" if results else "Keine Treffer"
     return _ui_page("search", title, sub, rows, base, "Alle Plugins", "#plugins")
@@ -2378,9 +2402,9 @@ def _ui_connectors_card(items: list[dict], base: str, limit_per_group: int = 6) 
         if len(part) > limit_per_group:
             body.append(f'<div class="empty">+ {len(part) - limit_per_group} weitere im Self-Service</div>')
     if not body:
-        body.append('<div class="empty">Für dich sind keine Konnektoren eingerichtet.</div>')
+        body.append('<div class="empty">Für Sie sind keine Konnektoren eingerichtet.</div>')
     ready = sum(1 for i in items if i["state"] == "ready")
-    return _ui_page("connector", "Deine Konnektoren", f"{ready} von {len(items)} nutzbar", "".join(body), base,
+    return _ui_page("connector", "Ihre Konnektoren", f"{ready} von {len(items)} nutzbar", "".join(body), base,
                     "Alle Konnektoren", "#connectors")
 
 
@@ -2391,12 +2415,13 @@ def _ui_requests_card(items: list[dict], base: str) -> str:
         icon = {"connector": "connector", "knowledge": "knowledge", "tool": "tool", "skill": "skill"}.get(
             r["kind"], r.get("target_type") if r.get("target_type") in _UI_ICON else "requests")
         rows.append(_ui_row({"kind": icon, "name": r["name"], "meta": meta, "desc": r.get("note") or "",
-                             "state": r["status"], "state_table": _UI_REQ_STATE}, base))
+                             "state": "accepted" if r["kind"] == "tool" and r["status"] == "approved" else r["status"],
+                             "state_table": _UI_REQ_STATE}, base))
     if not rows:
-        rows.append('<div class="empty">Du hast noch keine Anträge gestellt.</div>')
+        rows.append('<div class="empty">Sie haben noch keine Anträge gestellt.</div>')
     open_ = sum(1 for r in items if r["status"] in ("pending", "approving", "revoking"))
     sub = (f"Die letzten {len(items)}, davon {open_} offen" if open_ else f"Die letzten {len(items)}") if items else "Keine Anträge"
-    return _ui_page("requests", "Deine Anträge", sub, "".join(rows), base, "Alle Anträge", "#mine")
+    return _ui_page("requests", "Ihre Anträge", sub, "".join(rows), base, "Alle Anträge", "#mine")
 
 
 # ===========================================================================
@@ -2437,13 +2462,14 @@ from collections import Counter
 
 # from open_webui.models.users import Users
 
-# from .core import AUTH_LABEL, ITEM_LABEL, LIMIT_STATES, VERIFIED_ROLES, VERSION, _STATE, log
+# from .core import AUTH_LABEL, ITEM_LABEL, PERSONAL_AUTH, VERIFIED_ROLES, VERSION, _STATE, log
 # from .db import T, _list
 # from .settings import _kind_enabled, _settings
 # from .access import _member_ids, _user_audiences
 # from .security import _rate_limit
 # from .connectors import (
-#     _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _persistent_connections,
+#     _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _pending_connectors,
+#     _persistent_connections,
 # )
 # from .catalog import _cat_list, _states, _visible
 # from .submit import _submit_connector
@@ -2452,7 +2478,9 @@ from collections import Counter
 # )
 
 
-CHAT_API = 2  # 1: Hinweis, Formular, Antrag; 2 (ab 2.1.0): Discovery, Konnektoren, Anträge, Karten
+# 1: Hinweis, Formular, Antrag; 2 (ab 2.1.0): Discovery, Konnektoren, Anträge, Karten; 3 (ab 2.1.1): Grund "model" heißt
+# nur noch „am Modell hinterlegt, ohne Bezug zur Nachricht“. Filter, Tool und Action verlangen dieselbe Nummer (MIN_API).
+CHAT_API = 3
 CHAT_STATE_ATTR = "wss_chat"  # app.state.wss_chat
 CHAT_INDEX_TTL = 60  # Sekunden; Verbindungen, Katalogangaben und Katalog je Replica
 CHAT_MIN_PHRASE = 3  # kürzere Namen und IDs erkennt der Hinweis nicht als Wort
@@ -2653,11 +2681,6 @@ def _chat_portal() -> str:
     return _STATE["prefix"] or "/self-service"
 
 
-async def _chat_pending(user) -> set:
-    return {r["target_id"] for r in await _list(T.c.user_id == user.id, T.c.kind == "connector",
-                                                T.c.status.in_(LIMIT_STATES), limit=50)}
-
-
 def _chat_blocked(item: dict) -> Optional[str]:
     if not item["requestable"]:
         return "Für diesen Konnektor nimmt das Admin-Team keine Anträge an."
@@ -2676,13 +2699,11 @@ async def _chat_suggestions(user, member: set, norm: str, limit: int) -> list[di
         e = x["e"]
         if e["item_type"] == "connector" or not _visible(e, member):
             continue
-        hit = _chat_has(norm, x["title"])
-        if hit:
-            found.append((0, e, hit))
+        if _chat_has(norm, x["title"]):
+            found.append(e)
     if not found:
         return []
-    found.sort(key=lambda f: (f[0], f[1]["title"].lower()))
-    entries = [f[1] for f in found[: limit * 2]]
+    entries = sorted(found, key=lambda e: e["title"].lower())[: limit * 2]
     states = await _states(user, entries, member)
     out = []
     for e in entries:
@@ -2703,17 +2724,19 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
                       include_catalog: bool = False, max_suggestions: int = 3, render: bool = False) -> dict:
     """Konnektoren zur Nachricht bzw. zum Modell, auf die die Person keinen Zugriff hat; ab 2.1.0
     optional passende Katalogeinträge (include_catalog) und die fertige Karte (render)."""
-    v, off = await _chat_settings()
+    v, off = await _chat_settings("")
+    catalog_on = bool(v) and include_catalog and _kind_enabled("access", v)
+    if v is not None and not catalog_on:  # Vorschläge brauchen nur den Katalog, alles andere die Konnektor-Anträge
+        v, off = await _chat_settings()
     if v is None:
         return {"enabled": False, "reason": off, "hints": [], "suggestions": []}
     portal = f"{_chat_portal()}#connectors"
     norm, stems = _chat_norm(text), _chat_stems(text)
     model_tools, model_name = _chat_model_tool_ids(model) if check_model else (set(), "")
-    index = [i for i in await _chat_index() if i["enabled"] and i["chat"]]
+    index = [i for i in await _chat_index() if i["enabled"] and i["chat"]] if _kind_enabled("connector", v) else []
     # Erster Durchlauf ohne Person: Die meisten Nachrichten treffen nichts und kosten keine Abfrage.
     rough = [i for i in index if i["tool_id"] in model_tools
              or _chat_match(i, norm, stems, True, use_description, min_description_hits)]
-    catalog_on = include_catalog and _kind_enabled("access", v)
     rough_cat = catalog_on and any(_chat_has(norm, x["title"]) for x in (await _chat_load())["entries"]
                                    if x["e"]["item_type"] != "connector")
     if not rough and not rough_cat:
@@ -2722,7 +2745,7 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "hints": [], "suggestions": []}
     member = await _member_ids(user)
-    pending = await _chat_pending(user) if rough else set()
+    pending = await _pending_connectors(user) if rough else set()
     hints = []
     for i in rough:
         if await _conn_access(user, i["conn"], member) or i["hidden"]:
@@ -2748,7 +2771,7 @@ async def _chat_hints(user_id: str, text: str = "", model: Optional[dict] = None
             "state": "pending" if i["key"] in pending else ("blocked" if blocked else "requestable"),
             "blocked_reason": blocked,
             "auth_label": AUTH_LABEL.get(i["auth_type"], i["auth_type"]),
-            "personal_login": i["auth_type"] in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"),
+            "personal_login": i["auth_type"] in PERSONAL_AUTH,
             "target": _ui_target_connector(i["key"]),
         })
     if any(h["reason"] in ("name", "catalog") for h in hints):  # beim Namen genannt: Wortähnlichkeit zählt nicht
@@ -2788,7 +2811,7 @@ async def _chat_form(user_id: str, text: str = "", model: Optional[dict] = None,
     detected = bool(options)
     if not options and _persistent_connections():
         member = await _member_ids(user)
-        pending = await _chat_pending(user)
+        pending = await _pending_connectors(user)
         for i in await _chat_index():
             if (i["enabled"] and not i["hidden"] and i["requestable"] and i["key"] not in pending
                     and not await _conn_access(user, i["conn"], member)):
@@ -2879,7 +2902,9 @@ async def _chat_discover(user_id: str, query: str = "", item_type: str = "", lim
                  "title_stems": set(), "tag_stems": set(), "summary_stems": i["stems"]}
             score, why = _chat_score(x, norm, stems) if query else (1, "")
             if score >= (CHAT_MIN_SCORE if query else 1):
-                conns.append((score, i, why))
+                access = await _conn_access(user, i["conn"], member)
+                if access or not i["hidden"]:  # verborgene zählen auch nicht als bester Treffer
+                    conns.append((score, i, why, access))
     if query:  # nur, was dem besten Treffer nahekommt: „Jira Tickets“ soll nicht jeden Konnektor mit „Tickets“ zeigen
         floor = CHAT_SCORE_SHARE * max([s[0] for s in scored + conns], default=0)
         scored, conns = [s for s in scored if s[0] >= floor], [s for s in conns if s[0] >= floor]
@@ -2887,21 +2912,16 @@ async def _chat_discover(user_id: str, query: str = "", item_type: str = "", lim
     conns.sort(key=lambda s: (-s[0], s[1]["name"].lower()))
     entries = [s[1] for s in scored[:limit]]
     states = await _states(user, entries, member) if entries else {}
-    results = [{**_chat_entry_public(e, states[e["id"]]), "score": s, "matched": why}
-               for (s, e, why) in scored[:limit]]
-    by_key = {i["key"]: i for i in load["items"]}
-    for (s, e, why), r in zip(scored[:limit], results):  # Konnektor-Einträge: Stand wie im Reiter Konnektoren
+    by_key, results = {i["key"]: i for i in load["items"]}, []
+    for s, e, why in scored[:limit]:
+        r = {**_chat_entry_public(e, states[e["id"]]), "score": s, "matched": why}
         i = by_key.get(e["object_id"]) if e["item_type"] == "connector" else None
-        if i is not None and r["state"] == "available" and _chat_blocked(i):
+        if i is not None and r["state"] == "available" and _chat_blocked(i):  # Stand wie im Reiter Konnektoren
             r["state"] = "blocked"
+        results.append(r)
     if conns and len(results) < limit:
-        pending = await _chat_pending(user)
-        for s, i, why in conns:
-            if len(results) >= limit:
-                break
-            access = await _conn_access(user, i["conn"], member)
-            if i["hidden"] and not access:
-                continue
+        pending = await _pending_connectors(user)
+        for s, i, why, access in conns[:limit - len(results)]:
             state = ("ready" if access else "pending" if i["key"] in pending
                      else "blocked" if _chat_blocked(i) else "requestable")
             results.append({"catalog_id": None, "item_type": "connector", "type_label": ITEM_LABEL["connector"],
@@ -2923,7 +2943,7 @@ async def _chat_connectors(user_id: str, render: bool = True) -> dict:
     if user is None:
         return {"enabled": False, "reason": "Person unbekannt oder gesperrt.", "items": []}
     member = await _member_ids(user)
-    pending = await _chat_pending(user)
+    pending = await _pending_connectors(user)
     items = []
     for i in await _chat_index():
         if not i["enabled"]:
@@ -2933,7 +2953,7 @@ async def _chat_connectors(user_id: str, render: bool = True) -> dict:
             continue
         state = ("ready" if access else "pending" if i["key"] in pending
                  else "blocked" if _chat_blocked(i) else "requestable")
-        personal = i["auth_type"] in ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd")
+        personal = i["auth_type"] in PERSONAL_AUTH
         items.append({"key": i["key"], "name": i["name"], "description": i["description"], "state": state,
                       "blocked_reason": _chat_blocked(i) if state == "blocked" else None,
                       "meta": "Persönliche Anmeldung beim ersten Aufruf" if personal else "",
@@ -3208,13 +3228,13 @@ async def _publish_copy(request: Request, approver, rec: dict, audience: list, v
                          access_grants=_grants(audience), commit_message=message)
         model = await Models.insert_new_model(form, owner)
         added = _grants(audience)
-        event = getattr(EVENTS, "MODEL_CREATED", None)
+        event = EVENTS.MODEL_CREATED
     else:
         form = ModelForm(id=pid, base_model_id=snap["base_model_id"], name=snap["name"], meta=meta, params=snap["params"],
                          commit_message=message)
         model = await Models.update_model_by_id(pid, form)  # Owner bleibt; Open WebUI legt einen Historien-Eintrag an
         added = await _grant_each("model", pid, _grants(audience), set(_grant_tuples(existing.access_grants)))
-        event = getattr(EVENTS, "MODEL_ACCESS_UPDATED", None)
+        event = EVENTS.MODEL_ACCESS_UPDATED
     if model is None:
         raise RuntimeError("Modellkopie konnte nicht geschrieben werden")
     baseline = _item_hash("model", model)
@@ -3224,12 +3244,11 @@ async def _publish_copy(request: Request, approver, rec: dict, audience: list, v
         if op.get("published_id") == pid:
             op.update(baseline=baseline, baseline_at=_now(), version=version)
             await _set_values(old["id"], {"payload": op})
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=pid, source=SOURCE,
-                                data={"name": snap["name"], "request_id": rec["id"], "version": version})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:
+        await publish_event(request, event, actor=approver, subject_id=pid, source=SOURCE,
+                            data={"name": snap["name"], "request_id": rec["id"], "version": version})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     payload = {**p, "granted": added, "baseline": baseline, "baseline_at": _now(), "version": version}
     return {
         "values": {"payload": payload},
@@ -3260,13 +3279,12 @@ async def _do_share(request: Request, approver, rec: dict, audience: list, v: di
             await Models.update_model_updated_at_by_id(rec["target_id"])
         except Exception as e:
             log.warning("self-service: updated_at nicht gesetzt: %s", e)
-    event = getattr(EVENTS, "MODEL_ACCESS_UPDATED" if rec["target_type"] == "model" else "SKILL_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=rec["target_id"], source=SOURCE,
-                                data={"name": rec["name"], "request_id": rec["id"]})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:
+        await publish_event(request, EVENTS.MODEL_ACCESS_UPDATED if rec["target_type"] == "model" else EVENTS.SKILL_UPDATED,
+                            actor=approver, subject_id=rec["target_id"], source=SOURCE,
+                            data={"name": rec["name"], "request_id": rec["id"]})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     payload = {**(rec.get("payload") or {}), "granted": added, "baseline": _item_hash(rec["target_type"], item),
                "baseline_at": _now()}
     return {
@@ -3363,7 +3381,9 @@ async def _do_skill(request: Request, approver, rec: dict, audience: list, v: di
 # from ..core import SOURCE, log
 # from ..access import _grants
 # from ..security import _audit
-# from ..connectors import _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections
+# from ..connectors import (
+#     CONNECTIONS_KEY, _conn_config, _conn_key, _conn_metas, _connections, _edit_connection, _persistent_connections,
+# )
 # from ..notify import _describe
 
 
@@ -3390,9 +3410,7 @@ async def _connector_status(key: str) -> tuple[Optional[dict], Optional[str]]:
 
 
 async def _do_connector(request: Request, approver, rec: dict, audience: list, v: dict) -> dict:
-    from open_webui.models.config import Config
-
-    if not Config.persistent_enabled_for("tool_server.connections"):
+    if not _persistent_connections():
         raise PermissionError("Konnektoren werden nicht in der Datenbank gespeichert (ENABLE_PERSISTENT_CONFIG=False).")
     personal = bool((rec.get("payload") or {}).get("personal"))
     wanted = _connector_wanted(rec, audience)
@@ -3413,14 +3431,13 @@ async def _do_connector(request: Request, approver, rec: dict, audience: list, v
     # Nur die Freigaben dieser einen Verbindung ändern, gesperrt gegen parallele Schreiber.
     await _edit_connection(rec["target_id"], add, audit)
     # Zugriff wird bei jedem Aufruf live aus der Config geprüft -> wirkt sofort auf allen Replicas.
-    event = getattr(EVENTS, "CONFIG_TOOL_SERVERS_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id="tool_server.connections", subject_type="config",
-                                source=SOURCE, data={"connector": rec["target_id"], "request_id": rec["id"]})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
-    who = "Sie" if personal else "die gewählten Gruppen"
+    try:
+        await publish_event(request, EVENTS.CONFIG_TOOL_SERVERS_UPDATED, actor=approver, subject_id=CONNECTIONS_KEY,
+                            subject_type="config", source=SOURCE,
+                            data={"connector": rec["target_id"], "request_id": rec["id"]})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
+    who = "Sie" if personal else "Die gewählten Gruppen"
     return {"values": {"payload": {**(rec.get("payload") or {}), "granted": wanted}},
             "message": f"Ihr Antrag auf {_describe(rec)} wurde freigegeben. {who} können ihn jetzt im Chat nutzen."}
 
@@ -3464,13 +3481,12 @@ async def _do_access(request: Request, approver, rec: dict, audience: list, v: d
         except Exception as e:
             log.warning("self-service: updated_at nicht gesetzt: %s", e)
     name = item_type.upper()
-    event = getattr(EVENTS, f"{name}_ACCESS_UPDATED", None) or getattr(EVENTS, f"{name}_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=object_id, source=SOURCE,
-                                data={"name": rec["name"], "request_id": rec["id"], "catalog_id": p.get("catalog_id")})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:  # für Skills kennt Open WebUI kein eigenes ACCESS_UPDATED
+        event = getattr(EVENTS, "SKILL_UPDATED" if item_type == "skill" else f"{name}_ACCESS_UPDATED")
+        await publish_event(request, event, actor=approver, subject_id=object_id, source=SOURCE,
+                            data={"name": rec["name"], "request_id": rec["id"], "catalog_id": p.get("catalog_id")})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     who = "Sie" if p.get("personal") else "Die gewählten Gruppen und Teams"
     return {"values": {"payload": {**p, "granted": wanted, "added": added}},
             "message": f"Ihr Antrag auf „{rec['name']}“ wurde freigegeben. {who} haben jetzt Lesezugriff, "
@@ -3730,7 +3746,7 @@ async def _reject(approver, rec: dict, comment: str, v: dict):
 
 # from .core import RECOVERY_AFTER, _STATE, log, _now
 # from .db import T, _list, _state_claim, _transition
-# from .access import _audience_names, _group_member_ids, _member_ids, _responsibilities
+# from .access import _admin_user_ids, _audience_names, _group_member_ids, _member_ids, _responsibilities
 # from .security import _audit
 # from .connectors import _edit_connection
 # from .notify import _inbox
@@ -3857,7 +3873,7 @@ async def _recert_remind(v: dict) -> int:
         owners = resp.get(("connector", key))
         if not owners or not await _state_claim(f"recert:{key}", days * 86400):
             continue
-        await _inbox(await _group_member_ids(owners), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
+        await _inbox(await _group_member_ids(owners) or await _admin_user_ids(), f"Konnektor „{name}“: {n} Zugriff(e) über den Self-Service. "
                      f"Bitte prüfen, ob sie noch nötig sind: {_STATE['prefix']}#recert", f"wss:recert:{key}:{_now()}", v)
         sent += 1
     return sent
@@ -4714,7 +4730,7 @@ from fastapi import Depends, HTTPException, Request
 # from ..settings import _kind_enabled, _settings
 # from ..sidebar import _sidebar_label
 # from ..access import (
-#     _audience_names, _decide_ctx, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
+#     _audience_names, _decide_ctx, _decides_any, _grant_tuples, _is_admin_reviewer, _share_types, _user_audiences,
 # )
 # from ..security import _audit, _require_write_auth
 # from ..items import _owned_items
@@ -4733,14 +4749,13 @@ def _routes_portal(router, prefix: str) -> None:
     async def me(user=Depends(_active_user)):
         v, _ = await _settings()
         ctx = await _decide_ctx(user, v)
-        dept = any(st == "group" and gid in ctx["member"] for (st, _sid), gid in ctx["resp"].items())
         catalog = {"enabled": _kind_enabled("access", v), "provider": False, "visible": 0}
         if catalog["enabled"]:  # Reiter „Plugins“: für Anbieter immer, sonst sobald etwas sichtbar ist
             pctx = await _provider_ctx(user, v)
             catalog["provider"] = _is_provider(pctx)
             catalog["visible"] = sum(1 for e in await _cat_list() if _visible(e, pctx["member"]))
         return {
-            "is_approver": ctx["central"] or dept or bool(ctx["providers"]),
+            "is_approver": _decides_any(ctx),  # Reiter „Zu prüfen“
             "catalog": catalog,
             "recert": user.role == "admin" or bool(await _recert_scope(user)),
             "share_mode": v.get("share_mode", "copy"),
@@ -4826,7 +4841,7 @@ from sqlalchemy import or_
 # from ..db import T, _count, _get, _list_light, _transition
 # from ..settings import _kind_enabled, _settings
 # from ..access import (
-#     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _grant_tuples, _share_types,
+#     _audience_names, _can_decide, _can_decide_ctx, _decide_ctx, _decides_any, _grant_tuples, _share_types,
 # )
 # from ..security import _audit, _rate_limit, _require_write_auth
 # from ..items import _get_item
@@ -4851,8 +4866,7 @@ def _routes_requests(router, prefix: str) -> None:
         if scope == "pending":
             # Erst die Rolle, dann die Datenbank (S34): Wer nichts entscheidet, löst keine Abfrage aus.
             ctx = await _decide_ctx(user, v)
-            if not (ctx["central"] or ctx["admin"] or ctx["providers"]
-                    or any(gid in ctx["member"] for gid in ctx["resp"].values())):
+            if not (ctx["admin"] or _decides_any(ctx)):
                 raise HTTPException(status_code=403)
             # Zuständigkeit je Antrag (zentral, Fachbereich, Datenverantwortliche) in Python; offene Anträge
             # sind wenige Hundert und werden ohne Code, Dateien und Snapshots geladen.
@@ -5179,7 +5193,7 @@ from fastapi import Depends, HTTPException, Query, Request
 # from ..core import _STATE, ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
 # from ..db import T
 # from ..settings import _kind_enabled, _settings
-# from ..access import _admin_user_ids, _approver_user_ids, _audience_names, _group_member_ids, _member_ids, _user_audiences
+# from ..access import _access_reviewers, _admin_user_ids, _audience_names, _member_ids, _user_audiences
 # from ..security import _audit, _rate_limit, _require_write_auth
 # from ..connectors import _conn_metas
 # from ..notify import _inbox
@@ -5189,10 +5203,10 @@ from fastapi import Depends, HTTPException, Query, Request
 #     _eligible, _entry_public, _is_provider, _matches, _object, _object_details, _open_access_requests,
 #     _outside_visibility, _provider_ctx, _provider_of, _states, _trust_issue, _visible,
 # )
-
-REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 # from .schemas import CatalogEntryBody, InstallBody
 # from .common import _active_user
+
+REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 
 
 async def _catalog_on() -> dict:
@@ -5427,8 +5441,9 @@ def _routes_catalog(router, prefix: str) -> None:
         if old_pg != new_pg:  # S02: offene Anträge liegen ab jetzt bei der neuen Zuständigkeit
             open_ = await _open_access_requests(entry_id)
             if open_:
-                who = (await _group_member_ids(new_pg) if new_pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
-                await _inbox(who, f"{len(open_)} offene Anträge auf „{rec['title']}“ liegen jetzt bei Ihnen. Prüfung unter "
+                what = "Ein offener Antrag" if len(open_) == 1 else f"{len(open_)} offene Anträge"
+                await _inbox(await _access_reviewers(new_pg, v),
+                             f"{what} auf „{rec['title']}“ {'liegt' if len(open_) == 1 else 'liegen'} jetzt bei Ihnen. Prüfung unter "
                                   f"{_STATE['prefix']}#review", f"wss:catalog:{entry_id}:provider:{new_pg}:{rec['updated_at']}", v)
         _audit("catalog_publish", _cat_audit(rec), user, change="updated",
                before={k: e.get(k) for k in ("status", "visibility", "provider_group_id", "version", "review_reason")},
@@ -5609,9 +5624,9 @@ class Event:
     class Valves(BaseModel):
         route_prefix: str = Field(default="/self-service", description="Pfad des Portals, nur a-z, 0-9 und '-'. /kb-antrag leitet dorthin um. Änderung erfordert Neustart.")
         portal_enabled: bool = Field(default=True, description="Portal und API an. Aus = nur noch der Guard wirkt (er hängt nicht am Portal).")
-        sidebar_enabled: bool = Field(default=False, description="Ab 2.0 (Spike): Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
+        sidebar_enabled: bool = Field(default=False, description="Ab 2.0: Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay. Schreibt einen Block in static/loader.js.")
         sidebar_label: str = Field(default="Plugins", description="Beschriftung des Eintrags in der Seitenleiste, höchstens 40 Zeichen.")
-        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
+        chat_links: bool = Field(default=False, description="Ab 2.0.0-phase1.2: Links aus Karten im Chat (Filter „Konnektor-Hinweis“, Tool „Plugin Discovery“) öffnen das Portal als Overlay. Schreibt dafür den Block in static/loader.js, auch ohne Eintrag in der Seitenleiste.")
         enable_access: bool = Field(default=True, description="Ab 2.0: Katalog (Reiter „Plugins“) mit Zugriffsanträgen auf geprüfte Modelle, Skills, Prompts, Wissensdatenbanken, Tools und Konnektoren.")
         catalog_provider_group_ids: str = Field(default="", description="Ab 2.0: Kommagetrennte Gruppen-IDs der Anbieter (anfangs das AI-Team). Mitglieder nehmen Objekte in den Katalog auf, pflegen die Einträge ihrer Gruppe und entscheiden Zugriffsanträge darauf.")
         enable_knowledge: bool = Field(default=True, description="Anträge auf neue Wissensdatenbanken.")
@@ -5867,7 +5882,7 @@ const P=__PREFIX_JSON__;
 const EMBEDDED=window.self!==window.top;
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
-const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Standardwerte aktiv',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\\u00e4ndig (auto_migrate aus, sql/ einspielen)'};
+const HEALTH={valves_invalid:'Valves ung\\u00fcltig, Portal aus, Guard blockiert',core_handler_missing:'Core-Handler f\\u00fcr Wissensdatenbanken nicht gefunden, Guard m\\u00f6glicherweise wirkungslos',route_prefix_invalid:'route_prefix ung\\u00fcltig, /self-service aktiv',function_inactive:'Function deaktiviert, Guard blockiert weiter',guard_disabled:'Guard per Valve ausgeschaltet',portal_disabled:'Portal per Valve ausgeschaltet',unique_indexes_missing:'Unique-Indizes fehlen (Duplikate offener Antr\\u00e4ge?)',policy_violations:'Abweichungen der Rechte-Policy',settings_unreadable:'Einstellungen nicht lesbar',schema_missing:'Datenbankschema unvollst\\u00e4ndig (auto_migrate aus, sql/ einspielen)',revocation_stuck:'Entzug eines Konnektor-Zugriffs h\\u00e4ngt, siehe Log',sidebar_not_installed:'Skript in static/loader.js nicht geschrieben (Seitenleiste, Links aus Karten)'};
 const KIND={knowledge:'Wissensdatenbank',share:'Freigabe',tool:'Tool',skill:'Skill',connector:'Konnektor-Zugriff',access:'Katalog'};
 const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};

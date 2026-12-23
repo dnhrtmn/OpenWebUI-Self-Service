@@ -3,7 +3,7 @@ title: Plugin Discovery (Self-Service)
 author: dnhrtmn
 version: 1.1.0
 required_open_webui_version: 0.14.3
-description: Zeigt im Chat, was der Self-Service für die Person bereithält: passende Katalogeinträge, die eigenen Konnektoren und die eigenen Anträge, jeweils als Karte mit Weg ins Portal. Nur lesend. Braucht die Event-Function „Workspace Self-Service“ ab 2.1.0.
+description: Zeigt im Chat, was der Self-Service für die Person bereithält: passende Katalogeinträge, die eigenen Konnektoren und die eigenen Anträge, jeweils als Karte mit Weg ins Portal. Nur lesend. Braucht die Event-Function „Workspace Self-Service“ ab 2.1.1.
 """
 
 # ---------------------------------------------------------------------------
@@ -11,7 +11,7 @@ description: Zeigt im Chat, was der Self-Service für die Person bereithält: pa
 # Einspielen unter Workspace → Tools, ID z. B. wss_plugin_discovery, den Modellen zuordnen.
 #
 # Das Tool ist dünn: Suche, Rechte, Stand und die Karte kommen aus der Event-Function
-# (__request__.app.state.wss_chat, API >= 2). Die Person kommt aus __user__, nie vom Modell.
+# (__request__.app.state.wss_chat, API >= 3). Die Person kommt aus __user__, nie vom Modell.
 # Das Tool stellt keine Anträge und ändert nichts; „Hinzufügen“ und „Beantragen“ laufen im Portal.
 #
 # Rückgabe: (HTMLResponse mit der Karte, Kontext für das Modell). Open WebUI zeigt die Karte am
@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("plugin_discovery_tool")
 
 BRIDGE_ATTR = "wss_chat"
-MIN_API = 2
+MIN_API = 3
 STATE_TEXT = {"added": "added, usable", "ready": "usable", "requested": "request pending", "pending": "request pending",
               "available": "not added yet, user can add it", "requestable": "no access yet, user can request it",
               "blocked": "no access, requests not possible"}

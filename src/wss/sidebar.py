@@ -2,8 +2,8 @@
 
 Open WebUI lädt auf jeder Seite /static/loader.js, eine Datei für Anpassungen, die es bei jedem
 Start neu aus dem Frontend kopiert. Die Function hängt dort einen markierten Block an, den
-tools/build.py aus ui/loader.js erzeugt. Das Skript zeigt den Eintrag, wenn /api/me antwortet
-(Portal an, Person angemeldet), und öffnet das Portal als Overlay.
+tools/build.py aus ui/loader.js erzeugt. Das Skript zeigt den Eintrag, wenn /api/sidebar
+ihn meldet (Portal an, Person angemeldet, sidebar_enabled), und öffnet das Portal als Overlay.
 
 Jede Replica hat ihr eigenes Static-Verzeichnis. Geschrieben wird beim Start (das Event kommt auf
 jeder Replica), bei Änderungen an der Function und im Wartungs-Task, entfernt beim Deaktivieren.

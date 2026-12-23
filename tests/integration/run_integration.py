@@ -402,7 +402,24 @@ if V08:
 
     # Rezertifizierung des Konnektor-Zugriffs von Dora
     put(A, f"{P}/api/admin/responsibilities", adm, json={"scope_type": "connector", "scope_id": f"mcp:{cid}", "approver_group_id": g_dept})
+
+    # Untergruppe der Approver-Gruppe: entscheidet mit und bekommt die Nachricht (ab 2.1.1)
+    g_sub = group("KB-Freigabe Standort", ["dora"])
+    r = post(A, f"/api/v1/groups/id/{g_sub}/update", adm, json={"name": f"KB-Freigabe Standort {RUN}", "description": "x",
+                                                               "parent_group_id": g_approve})
+    check("Untergruppe: unter die Approver-Gruppe gehängt", r.status_code == 200, r.text)
     time.sleep(16)
+    sub_name = f"Untergruppe KB {RUN}"
+    sub_req = post(B, f"{P}/api/requests", tok["emil"], json={"name": sub_name, "justification": "x"}).json()["id"]
+    check("Untergruppe: Mitglied darf entscheiden und findet die Nachricht in der echten Inbox",
+          get(A, f"{P}/api/me", tok["dora"]).json()["is_approver"] is True
+          and all(sub_name in get(A, "/api/v1/notifications/inbox?limit=50", tok[x]).text for x in ("dora", "bernd"))
+          and sub_name not in get(A, "/api/v1/notifications/inbox?limit=50", tok["anna"]).text)
+    post(A, f"{P}/api/requests/{sub_req}/withdraw", tok["emil"])
+    r = post(A, f"/api/v1/groups/id/{g_sub}/users/remove", adm, json={"user_ids": [people["dora"]["id"]]})
+    check("Datenverantwortliche: Reiter „Zu prüfen“ auf Replica B", r.status_code == 200
+          and get(B, f"{P}/api/me", tok["emil"]).json()["is_approver"] is True
+          and get(B, f"{P}/api/me", tok["dora"]).json()["is_approver"] is False)
     rc = get(B, f"{P}/api/recert", tok["emil"]).json()["items"]
     grant = next((g for x in rc if x["key"] == f"mcp:{cid}" for g in x["grants"]), None)
     check("Rezertifizierung: Datenverantwortliche sehen den Zugriff", grant is not None, rc)

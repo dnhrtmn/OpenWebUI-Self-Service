@@ -5,7 +5,7 @@ from fastapi import Depends, HTTPException, Query, Request
 from ..core import _STATE, ITEM_EFFECT, ITEM_LABEL, ITEM_TYPES, LIMIT_STATES
 from ..db import T
 from ..settings import _kind_enabled, _settings
-from ..access import _admin_user_ids, _approver_user_ids, _audience_names, _group_member_ids, _member_ids, _user_audiences
+from ..access import _access_reviewers, _admin_user_ids, _audience_names, _member_ids, _user_audiences
 from ..security import _audit, _rate_limit, _require_write_auth
 from ..connectors import _conn_metas
 from ..notify import _inbox
@@ -15,10 +15,10 @@ from ..catalog import (
     _eligible, _entry_public, _is_provider, _matches, _object, _object_details, _open_access_requests,
     _outside_visibility, _provider_ctx, _provider_of, _states, _trust_issue, _visible,
 )
-
-REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 from .schemas import CatalogEntryBody, InstallBody
 from .common import _active_user
+
+REVIEW_PENDING = "Der Eintrag wird gerade neu geprüft. Hinzufügen ist bis dahin nicht möglich."
 
 
 async def _catalog_on() -> dict:
@@ -253,8 +253,9 @@ def _routes_catalog(router, prefix: str) -> None:
         if old_pg != new_pg:  # S02: offene Anträge liegen ab jetzt bei der neuen Zuständigkeit
             open_ = await _open_access_requests(entry_id)
             if open_:
-                who = (await _group_member_ids(new_pg) if new_pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
-                await _inbox(who, f"{len(open_)} offene Anträge auf „{rec['title']}“ liegen jetzt bei Ihnen. Prüfung unter "
+                what = "Ein offener Antrag" if len(open_) == 1 else f"{len(open_)} offene Anträge"
+                await _inbox(await _access_reviewers(new_pg, v),
+                             f"{what} auf „{rec['title']}“ {'liegt' if len(open_) == 1 else 'liegen'} jetzt bei Ihnen. Prüfung unter "
                                   f"{_STATE['prefix']}#review", f"wss:catalog:{entry_id}:provider:{new_pg}:{rec['updated_at']}", v)
         _audit("catalog_publish", _cat_audit(rec), user, change="updated",
                before={k: e.get(k) for k in ("status", "visibility", "provider_group_id", "version", "review_reason")},

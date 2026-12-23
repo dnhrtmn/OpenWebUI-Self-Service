@@ -1,6 +1,6 @@
 # API
 
-Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizierung wie bei Open WebUI (Cookie der Browser-Sitzung bzw. `Authorization: Bearer <token>` oder API-Key). `POST`-Aufrufe verlangen den Bearer-Header oder kommen aus einer Seite derselben Herkunft (ab 2.1.1, Fetch Metadata), sonst `403 Invalid request origin`. Ist die Function deaktiviert oder `portal_enabled` aus, antworten alle API-Pfade außer `/api/health` mit `404`. Der Guard bleibt aktiv.
+Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizierung wie bei Open WebUI (Cookie der Browser-Sitzung bzw. `Authorization: Bearer <token>` oder API-Key). Schreibende Aufrufe (`POST`, `PUT`, `DELETE`) verlangen den Bearer-Header oder kommen aus einer Seite derselben Herkunft (ab 2.1.1, Fetch Metadata), sonst `403 Invalid request origin`. Ist die Function deaktiviert oder `portal_enabled` aus, antworten alle API-Pfade außer `/api/health` mit `404`. Der Guard bleibt aktiv.
 
 ## Übersicht
 
@@ -14,18 +14,18 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
 | GET | `/self-service/api/admin/status` | Admins | Health plus Valve-Fehler, Policy-Abweichungen, Anzahl `approving` |
 | POST | `/self-service/api/admin/policy-check` | Admins | Compliance-Check der Rechte sofort ausführen |
 | GET | `/self-service/api/requests?scope=mine&page=1&per_page=20` | angemeldete Nutzer:innen | eigene Anträge, seitenweise, ohne Inhalte |
-| GET | `/self-service/api/requests?scope=pending&page=1&per_page=20` | Approver, Admins | offene und fehlgeschlagene Anträge der Arten, die die Person entscheiden darf, seitenweise, ohne Inhalte |
+| GET | `/self-service/api/requests?scope=pending&page=1&per_page=20` | alle, die etwas entscheiden: Approver (zentral, Fachbereich), Datenverantwortliche, Anbietergruppe, Admins; sonst `403` | offene und fehlgeschlagene Anträge der Arten, die die Person entscheiden darf, seitenweise, ohne Inhalte |
 | GET | `/self-service/api/requests/{id}` | Antragsteller:in, Prüfende | ein Antrag mit Tool-Code bzw. Skill-Dateien |
 | POST | `/self-service/api/tools/analyze` | angemeldete Nutzer:innen | Tool-Code prüfen, ohne ihn auszuführen |
 | POST | `/self-service/api/skills/analyze` | angemeldete Nutzer:innen | Skill prüfen (eigener Skill oder `SKILL.md`), ohne ihn auszuführen |
 | GET | `/self-service/api/connectors` | angemeldete Nutzer:innen | Konnektor-Katalog mit Status je Person (ohne Zugangsdaten) |
 | PUT | `/self-service/api/connectors/meta` | Admins | Katalogangaben eines Konnektors speichern |
 | POST | `/self-service/api/requests` | angemeldete Nutzer:innen | Antrag stellen (`kind`: `knowledge`, `share`, `tool`, `skill`, `connector`) |
-| POST | `/self-service/api/requests/{id}/approve` | Zuständige: zentrale oder Fachbereichs-Approver (Wissensdatenbank, Freigabe), Admins (Tool, Skill), Datenverantwortliche bzw. `connector_reviewers` (Konnektor) | freigeben und ausführen |
+| POST | `/self-service/api/requests/{id}/approve` | Zuständige: zentrale oder Fachbereichs-Approver (Wissensdatenbank, Freigabe), Admins (Tool, Skill), Datenverantwortliche bzw. `connector_reviewers` (Konnektor), Anbietergruppe des Eintrags (Katalog) | freigeben und ausführen |
 | POST | `/self-service/api/requests/{id}/reject` | wie `approve` | ablehnen |
 | POST | `/self-service/api/requests/{id}/withdraw` | Antragsteller:in | offenen oder fehlgeschlagenen Antrag zurückziehen |
 | GET, PUT | `/self-service/api/admin/responsibilities` | Admins | Zuständigkeiten lesen bzw. eine setzen (ab 0.8) |
-| POST | `/self-service/api/admin/maintenance` | Admins | Wartung sofort: Abgleich, Drift, Konnektoren, Rezertifizierung, Policy, Retention (ab 0.8) |
+| POST | `/self-service/api/admin/maintenance` | Admins | Wartung sofort: Abgleich, Entzüge, Drift, Konnektoren, Rezertifizierung, Policy, Retention, archivierte Konten, Katalog (ab 0.8) |
 | GET | `/self-service/api/recert` | Datenverantwortliche, Admins | aktive Konnektor-Zugriffe über den Self-Service (ab 0.8) |
 | POST | `/self-service/api/recert/{id}/revoke` | Datenverantwortliche, Admins | Zugriff entziehen (ab 0.8) |
 | POST | `/api/v1/knowledge/create` | alle | Guard vor dem nativen Endpunkt, siehe [architektur.md](architektur.md#guard) |
@@ -41,8 +41,13 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
     {"type": "team", "id": "…", "name": "Projekt Alpha"}
   ],
   "max_open": 3,
-  "enabled": {"knowledge": true, "share": true, "tool": true, "skill": true},
+  "enabled": {"knowledge": true, "share": true, "tool": true, "skill": true, "connector": true, "access": true},
   "share_types": ["model"],
+  "share_mode": "copy",
+  "connector_reviewers": "admins",
+  "confirm_kinds": ["skill"],
+  "is_admin": false,
+  "recert": false,
   "tool_max_kb": 256,
   "skill_max_kb": 1024,
   "plugins": false,
@@ -51,7 +56,7 @@ Alle Pfade gelten für den Standard-`route_prefix` `/self-service`. Authentifizi
 }
 ```
 
-Teams erscheinen erst ab Open WebUI 0.14. `plugins` (ab 2.0) zeigt, ob der Eintrag in der Seitenleiste eingeschaltet ist, das Skript in `loader.js` richtet sich danach.
+`is_approver` heißt: Die Person entscheidet mindestens eine Antragsart, das Portal zeigt „Zu prüfen“. Ab 2.1.1 gilt das auch für Datenverantwortliche eines Konnektors. `recert` steuert den Reiter „Rezertifizierung“, `confirm_kinds` nennt die Arten mit Bestätigungspflicht. `plugins` (ab 2.0) zeigt, ob der Eintrag in der Seitenleiste eingeschaltet ist; das Skript in `loader.js` fragt dafür `GET /self-service/api/sidebar`.
 
 ## `GET /self-service/api/my-items`
 
@@ -92,7 +97,7 @@ Nur eigene Objekte (Owner) und nur Typen aus `share_types` (sonst `403`, bei Ski
  "audience": [{"type": "group", "id": "…"}]}
 ```
 
-- `tool_id`: gültiger Python-Bezeichner, wird kleingeschrieben, darf weder vergeben noch in einer offenen oder fehlgeschlagenen Einreichung belegt sein.
+- `tool_id`: gültiger Python-Bezeichner, wird kleingeschrieben. Ab 1.0 ein Vorschlag, der auch ein vorhandenes Tool meinen darf; nur eine zweite offene oder fehlgeschlagene Einreichung mit derselben ID ergibt `409`.
 - `content`: höchstens `tool_max_kb`, muss sich parsen lassen und eine Klasse `Tools` enthalten.
 
 **Skill** (aus eigenem Skill):
@@ -132,17 +137,18 @@ Nur eigene Objekte (Owner) und nur Typen aus `share_types` (sonst `403`, bei Ski
   "key": "mcp:crm", "tool_id": "server:mcp:crm", "name": "CRM", "description": "…",
   "type": "mcp", "auth_type": "bearer", "auth_label": "API-Key (gemeinsam)", "personal_login": false,
   "enabled": true,
-  "access": {"public": false, "groups": ["Vertrieb"], "persons": 2, "admins_only": false},
+  "access": {"public": false, "groups": ["Vertrieb"], "other_groups": 0, "persons": 2, "admins_only": false},
   "my_access": true, "pending": false,
   "models": [{"id": "vertriebsassistent", "name": "Vertriebsassistent", "base": false}], "hidden_models": 1,
   "meta": {"route": "direct", "route_label": "direkt", "owner": "Team CRM", "data_class": "intern",
-           "notes": "", "requestable": true, "hidden": false},
+           "notes": "", "requestable": true, "hidden": false, "keywords": "Kundendaten", "chat_hint": true},
   "requestable": true, "not_requestable_reason": null,
   "url": "nur für Admins", "path": "nur für Admins", "has_function_filter": "nur für Admins"
 }]}
 ```
 
 - Quelle: `tool_server.connections` und `meta.toolIds` der Modelle. `key`, `headers` und OAuth-Daten der Verbindung werden nie ausgegeben.
+- `pending`: ein eigener Antrag ist offen, in Bearbeitung oder fehlgeschlagen (dann `409` bei einem weiteren).
 - `models` enthält nur Modelle, die die Person sehen darf. Die übrigen zählt `hidden_models`.
 - Nicht-Admins sehen keine deaktivierten Konnektoren und verborgene nur mit Zugriff.
 - `persistent: false` heißt: `ENABLE_PERSISTENT_CONFIG` ist aus, Anträge sind gesperrt.
@@ -170,7 +176,8 @@ Antwort (Prüfung per `ast.parse`, der Code wird nicht ausgeführt):
 {
   "ok": true, "error": null, "has_tools_class": true, "methods": ["wetter"],
   "imports": ["subprocess"], "lines": 11,
-  "flags": [{"line": 5, "text": "import subprocess – startet Prozesse"}],
+  "flags": [{"line": 5, "text": "import subprocess – startet Prozesse", "high": true}],
+  "flag_count": 1, "high_count": 1,
   "frontmatter": {"title": "Wetter", "requirements": "pyowm"}
 }
 ```
@@ -187,12 +194,13 @@ oder `{"content": "<SKILL.md>"}`. Antwort:
 
 ```json
 {
-  "ok": true, "error": null, "scripts": 1,
+  "ok": true, "error": null, "errors": [], "scripts": 1,
   "frontmatter": {"name": "angebotsvorlage", "description": "Erstellt Angebote."},
   "files": [{"path": "SKILL.md", "bytes": 209, "binary": false, "script": false},
             {"path": "scripts/calc.py", "bytes": 58, "binary": false, "script": true}],
-  "flags": [{"file": "SKILL.md", "line": 8, "text": "Netzwerkzugriff: curl"},
-            {"file": "scripts/calc.py", "line": 0, "text": "Skript – kann über Code Interpreter oder Terminal ausgeführt werden"}]
+  "flags": [{"file": "SKILL.md", "line": 8, "text": "Netzwerkzugriff: curl", "high": true},
+            {"file": "scripts/calc.py", "line": 0, "text": "Skript – kann über Code Interpreter oder Terminal ausgeführt werden", "high": true}],
+  "flag_count": 2, "high_count": 2, "truncated": false
 }
 ```
 
@@ -210,6 +218,9 @@ oder `{"content": "<SKILL.md>"}`. Antwort:
   "sha256": "Tool/Skill: Hash des eingereichten Inhalts",
   "source_skill_id": "Skill: Quelle oder null",
   "drift": "Freigabe: {at, hash, action} nach Änderung des Objekts, sonst null",
+  "mode": "Freigabe: copy oder grant", "published_id": "Freigabe: ID der Kopie", "version": "Freigabe: Version der Kopie",
+  "recert": "Konnektor: {at, by, comment} nach einem Entzug bei der Rezertifizierung",
+  "purged_at": "nach Ablauf von retention_days: Zeitpunkt der Löschung der Inhalte",
   "missing": "Konnektor: {at, grants}, wenn der Grant extern entfernt wurde",
   "personal": "Konnektor: true = Zugriff nur für die antragstellende Person",
   "connector_type": "Konnektor: mcp oder openapi",
@@ -259,7 +270,7 @@ Alle Pfade unter `/self-service/api`, mit `enable_access` aus antworten sie `403
 | Methode und Pfad | Zweck |
 |---|---|
 | `GET /catalog?q=&type=&category=&page=&per_page=` | Suche über veröffentlichte, für die Person sichtbare Einträge. Je Eintrag `state`: `available`, `requested` oder `added`. Dazu `categories` und `types` (mit Anzahl) für die Filter. Ohne Beschreibung. |
-| `GET /catalog/{id}` | Details mit `description`, `object` (Modell: Basismodell, Konnektoren, Wissensdatenbanken; Prompt-Vorlage: Befehl; Konnektor: Anmeldung, Katalogangaben), `effect` und `install` (`possible`, `reason`, `groups_only`). Anbieter sehen zusätzlich Entwürfe und die Pflegeangaben. |
+| `GET /catalog/{id}` | Details mit `description`, `object` (Modell: Basismodell, Konnektoren, Wissensdatenbanken; Prompt-Vorlage: Befehl; Konnektor: Anmeldung, Katalogangaben), `effect` und `install` (`possible`, `reason`, `groups_only`, `groups_limited`, `audiences`). Anbieter sehen zusätzlich Entwürfe und die Pflegeangaben. |
 | `POST /catalog/{id}/install` | Body `{"justification", "audience": []}`. Ohne Zielgruppe für sich, sonst für eigene Gruppen aus der Sichtbarkeit des Eintrags, Teams nur bei Einträgen für alle (Konnektoren nur Gruppen); die zulässigen stehen in den Details unter `install.audiences`. Antwort `{"ok", "id", "kind"}` mit `kind` `access` oder `connector` (dann mit `catalog_id` im Antrag). `409` bei vorhandenem Zugriff, offenem Antrag oder einem Eintrag, der neu geprüft werden muss. |
 | `GET /admin/catalog` | Pflegbare Einträge (Admins alle, Anbieter die ihrer Gruppe), wählbare Anbietergruppen, alle Gruppen für die Sichtbarkeit, Inhaltstypen, Kategorien. |
 | `GET /admin/catalog/candidates?type=` | Objekte, die die Person aufnehmen darf und die noch nicht im Katalog stehen. |
@@ -273,7 +284,7 @@ Zugriffsanträge aus dem Katalog erscheinen in `GET /requests` mit `kind: "acces
 
 ## `GET /self-service/api/health`
 
-Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`. Ab 2.0 zusätzlich `sidebar` mit `enabled`, `installed` und `sha256` des Blocks in `loader.js` (je Replica), ohne Pfade. Ab 2.0.0-phase1.2 `chat` mit `registered` (Schnittstelle `app.state.wss_chat` auf dieser Replica) und `api`. `sidebar` meldet ab dann zusätzlich `entry` (Eintrag in der Seitenleiste an) und `chat_links` (Skript für Links aus Karten im Chat); `enabled` heißt: Block in `loader.js` gewünscht. Details mit Fehlergrund und Static-Verzeichnis stehen im Admin-Status (`GET /self-service/api/admin/status`, Feld `sidebar`).
+Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunkt-und-readiness). HTTP `200` bei `ok` und `warning`, `503` bei `error`. Ab 2.0 zusätzlich `sidebar` mit `enabled`, `installed` und `sha256` des Blocks in `loader.js` (je Replica), ohne Pfade. Ab 2.0.0-phase1.2 `chat` mit `registered` (Schnittstelle `app.state.wss_chat` auf dieser Replica) und `api` (ab 2.1.1: 3). `sidebar` meldet ab dann zusätzlich `entry` (Eintrag in der Seitenleiste an) und `chat_links` (Skript für Links aus Karten im Chat); `enabled` heißt: Block in `loader.js` gewünscht. Details mit Fehlergrund und Static-Verzeichnis stehen im Admin-Status (`GET /self-service/api/admin/status`, Feld `sidebar`).
 
 ## `POST /self-service/api/requests/{id}/approve`
 
@@ -302,7 +313,7 @@ Ohne Anmeldung. Antwort und Felder: [sicherheit.md](sicherheit.md#health-endpunk
 | 401 | nicht angemeldet oder Rolle nicht freigeschaltet |
 | 403 | nicht zuständig für eine Zielgruppe oder den Konnektor (ab 0.8), keine Berechtigung für diese Antragsart, weder Bearer-Header noch gleiche Herkunft, Vier-Augen-Prinzip, Antragsart oder Freigabetyp deaktiviert (auch bei der Freigabe), Approver erweitert Zielgruppen, Guard hat den nativen Aufruf abgefangen |
 | 404 | Antrag nicht gefunden, fremdes Modell/Skill (auch als Skill-Quelle), Function deaktiviert oder `portal_enabled` aus |
-| 409 | Ziel-ID der Modellkopie fremd belegt oder Schnappschuss verändert (ab 0.8); Prüfung zum Freigabezeitpunkt: Person gesperrt, nicht mehr Mitglied einer Zielgruppe, Zielgruppe gelöscht, Inhalt verändert, Skill verletzt die Regeln (Antrag bleibt offen); Konnektor bei der Freigabe nicht mehr vorhanden oder Config nicht persistent (Antrag dann `failed`), schon Zugriff, eigener Konnektor-Antrag offen, Antrag nicht mehr offen, Tool- oder Skill-ID vergeben oder schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
+| 409 | Ziel-ID der Modellkopie fremd belegt oder Schnappschuss verändert (ab 0.8); Prüfung zum Freigabezeitpunkt: Person gesperrt, nicht mehr Mitglied einer Zielgruppe, Zielgruppe gelöscht, Inhalt verändert, Skill verletzt die Regeln (Antrag bleibt offen); Konnektor bei der Freigabe nicht mehr vorhanden oder Config nicht persistent (Antrag dann `failed`), schon Zugriff, eigener Konnektor-Antrag offen, Antrag nicht mehr offen, Skill-ID vergeben, Tool- oder Skill-ID schon eingereicht, Skill-Name vergeben, Freigabe-Antrag für das Objekt läuft schon, Objekt bei der Freigabe gelöscht oder Owner gewechselt (Antrag dann `failed`) |
 | 413 | Tool-Code größer als `tool_max_kb`, Skill größer als `skill_max_kb` oder mit mehr als `skill_max_files` Dateien |
 | 422 | ungültige Eingabe, z. B. unbekannter Zielgruppen-Typ |
 | 429 | zu viele offene Anträge (inklusive fehlgeschlagener) oder Rate-Limit `rate_limit_per_minute` |

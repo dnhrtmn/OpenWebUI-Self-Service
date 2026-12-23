@@ -13,10 +13,10 @@ Nutzer:innen sollen in Open WebUI selbst Wissensdatenbanken beantragen, eigene M
 
 | | Wissensdatenbank | Freigabe Modell | Tool | Skill | Konnektor-Zugriff |
 |---|---|---|---|---|---|
-| Was wird genehmigt | das Anlegen | das Teilen mit Gruppen/Teams | Code und Installation | Inhalt und Veröffentlichung | Lesezugriff auf eine bestehende Verbindung |
+| Was wird genehmigt | das Anlegen | das Teilen mit Gruppen/Teams | die Übernahme durch das AI-Team (ab 1.0 keine Installation) | Inhalt und Veröffentlichung | Lesezugriff auf eine bestehende Verbindung |
 | Natives Recht für Nutzer:innen | `workspace.knowledge` über Pflege-Gruppe, Anlegen per Guard gesperrt | `workspace.models` nur für Autorengruppe, `sharing.models` aus | `workspace.tools` aus | `workspace.skills` nur für Autorengruppe, `sharing.skills` aus | keins (Verbindungen pflegen nur Admins) |
-| Prüfende | Approver-Gruppe | Approver-Gruppe | nur Admins | nur Admins | Admins (Valve `connector_reviewers`) |
-| Owner nach Freigabe | Antragsteller:in | unverändert (Antragsteller:in) | freigebende Admin-Person | freigebende Admin-Person (veröffentlichte Fassung) | – |
+| Prüfende | Approver-Gruppe | Approver-Gruppe | nur Admins | nur Admins | Admins (Valve `connector_reviewers`) oder Datenverantwortliche |
+| Owner nach Freigabe | Antragsteller:in | Original unverändert, Kopie: `publisher_user_id` | – (es wird nichts angelegt) | freigebende Admin-Person (veröffentlichte Fassung) | – |
 | Eingriff in Core-Routen | Guard auf `POST /api/v1/knowledge/create` | keiner | keiner | keiner | keiner, schreibt `tool_server.connections` |
 
 Ab 2.0 kommt die Art `access` hinzu: Lesezugriff auf einen Eintrag im Katalog „Plugins“ (Modell, Skill, Prompt-Vorlage, Wissensdatenbank, Tool). Sie genehmigt weder Anlegen noch Teilen eines eigenen Objekts, sondern die Nutzung eines geprüften Objekts. Prüfende sind die Anbietergruppe des Eintrags und Admins, es gibt keinen Eingriff in Core-Routen. Konnektoren im Katalog laufen über die Art `connector`.
@@ -50,7 +50,8 @@ Die Function hängt eine eigene Route `POST /api/v1/knowledge/create` **vor** de
 | Wer | Ergebnis |
 |---|---|
 | Admin (immer), Mitglied einer Approver-Gruppe | Weiter an den Original-Handler, native Anlage wie gewohnt |
-| Function deaktiviert oder `guard_native_create` aus | Weiter an den Original-Handler (Verhalten wie ohne Plugin) |
+| `guard_native_create` aus | Weiter an den Original-Handler (Verhalten wie ohne Plugin) |
+| alle anderen, Function deaktiviert oder `portal_enabled` aus | `403` „derzeit gesperrt“ (fail-closed, ab 0.7) |
 | alle anderen, Modus `capture` | Antrag aus Name, Beschreibung und Gruppen/Teams des nativen Dialogs, Antwort `403` mit Hinweistext (das Frontend zeigt ihn als Toast) |
 | alle anderen, Modus `block` | `403` mit Verweis auf das Portal |
 
@@ -131,15 +132,15 @@ Nie ausgegeben werden `key`, `headers` und OAuth-Daten. Die URL sehen nur Admins
 
 LiteLLM ist bewusst nicht angebunden. Ob ein Konnektor über LiteLLM läuft, tragen Admins als Katalogangabe ein.
 
-**Antrag und Freigabe.** Beantragt wird Lesezugriff für sich selbst oder für Gruppen, in denen die Person Mitglied ist. Teams gehen nicht, weil Open WebUI bei Verbindungen nur Personen und Gruppen prüft. Bei der Freigabe liest die Function `tool_server.connections` unmittelbar vorher neu, sucht die Verbindung über den Katalog-Schlüssel und ergänzt nur deren `access_grants`. Alle anderen Felder und Verbindungen bleiben unverändert, auch `key` und `headers`. Ein Altformat `access_control` wird dabei wie in Open WebUI selbst nach `access_grants` überführt. Anschließend publiziert die Function `config.tool_servers.updated`.
+**Antrag und Freigabe.** Beantragt wird Lesezugriff für sich selbst oder für Gruppen, in denen die Person Mitglied ist. Teams gehen nicht, weil Open WebUI bei Verbindungen nur Personen und Gruppen prüft. Bei der Freigabe liest die Function `tool_server.connections` neu, ab 1.0 in einer Transaktion mit Zeilensperre, sucht die Verbindung über den Katalog-Schlüssel und ergänzt nur deren `access_grants`. Alle anderen Felder und Verbindungen bleiben unverändert, auch `key` und `headers`. Ein Altformat `access_control` wird dabei wie in Open WebUI selbst nach `access_grants` überführt. Anschließend publiziert die Function `config.tool_servers.updated`.
 
 **Wirkung.** Open WebUI prüft den Zugriff bei jedem Aufruf direkt aus der Config in der Datenbank. Die Freigabe wirkt deshalb sofort auf allen Replicas, ohne Neustart und ohne Cache-Refresh. Voraussetzung ist `ENABLE_PERSISTENT_CONFIG=True` (Standard). Ist es aus, sind Anträge gesperrt.
 
 **Katalog-Schlüssel.** `<typ>:<info.id>`, z. B. `mcp:crm`. Verbindungen ohne ID bekommen `<typ>:url-<Hash aus URL und Pfad>`, damit der Schlüssel beim Umsortieren stabil bleibt und die URL nicht preisgibt. Empfehlung: jeder Verbindung eine ID geben. Open WebUI selbst adressiert OpenAPI-Verbindungen ohne ID über die Listenposition, Modelle verlieren beim Umsortieren also ihre Zuordnung.
 
-**Restrisiko.** Open WebUI speichert die Verbindungsliste als Ganzes. Speichert eine Admin-Person in den Einstellungen im selben Moment eine ältere Ansicht der Liste, überschreibt sie die Freigabe. Das Fenster ist klein, weil die Function direkt vor dem Schreiben neu liest. Abhilfe ist erneutes Freigeben, der Audit-Log zeigt die Freigabe.
+**Restrisiko.** Open WebUI speichert die Verbindungsliste als Ganzes. Speichert eine Admin-Person in den Einstellungen eine Ansicht, die vor der Freigabe geladen wurde, überschreibt sie die Freigabe; dagegen hilft auch die Zeilensperre nicht. Der Abgleich bemerkt das, setzt den Antrag auf `revoked` und meldet es. Abhilfe ist ein neuer Antrag, der Audit-Log zeigt die Freigabe.
 
-**Im Chat (ab 2.0.0-phase1.2).** Ein Filter erkennt Konnektoren ohne Zugriff in der Nachricht oder im gewählten Modell und weist das Modell darauf hin, eine Action stellt den Antrag aus dem Chat. Beide sind eigene Functions und nutzen die Schnittstelle `app.state.wss_chat` dieser Event-Function. Details: [chat-hinweis.md](chat-hinweis.md).
+**Im Chat (ab 2.0.0-phase1.2).** Ein Filter erkennt Konnektoren ohne Zugriff in der Nachricht oder im gewählten Modell und weist das Modell darauf hin, eine Action stellt den Antrag aus dem Chat. Ab 2.1.0 zeigt das Tool „Plugin Discovery“ Katalog, eigene Konnektoren und eigene Anträge als Karte. Alle drei liegen in eigenen Dateien und nutzen die Schnittstelle `app.state.wss_chat` dieser Event-Function. Details: [chat-hinweis.md](chat-hinweis.md), [discovery.md](discovery.md).
 
 ## Zuständigkeiten (ab 0.8)
 
@@ -148,14 +149,14 @@ Ohne weitere Angaben entscheiden die zentralen Approver (`approver_group_ids`) �
 | Zuordnung | Wirkung |
 |---|---|
 | Zielgruppe → Approver-Gruppe | Anträge, die diese Gruppe als Zielgruppe nennen, entscheidet die Approver-Gruppe des Fachbereichs. Zentrale Approver dürfen diese Zielgruppe nicht mehr freigeben. |
-| Konnektor → Gruppe der Datenverantwortlichen | Zugriffsanträge auf diesen Konnektor entscheiden die Datenverantwortlichen. Sie sehen die aktiven Zugriffe im Reiter „Rezertifizierung“ und können sie entziehen. |
+| Konnektor → Gruppe der Datenverantwortlichen | Zugriffsanträge auf diesen Konnektor entscheiden die Datenverantwortlichen im Reiter „Zu prüfen“. Sie sehen die aktiven Zugriffe im Reiter „Rezertifizierung“ und können sie entziehen. |
 
 Regeln:
 
 - Ein Antrag mit mehreren Zielgruppen kann mehrere Zuständige haben. Freigeben darf jede Person nur die Zielgruppen, für die sie zuständig ist; die übrigen wählt sie in der Prüfkarte ab. Für die abgewählten Gruppen braucht es einen neuen Antrag.
 - Admins (mit `admins_can_approve`) dürfen alles freigeben.
 - Tools und Skills entscheiden weiter ausschließlich Admins.
-- Die Inbox-Nachricht zu einem neuen Antrag geht an die Zuständigen der Zielgruppen bzw. des Konnektors.
+- Die Inbox-Nachricht zu einem neuen Antrag geht an die Zuständigen der Zielgruppen bzw. des Konnektors. Hat eine zugeordnete Gruppe keine Mitglieder, geht sie an die Admins.
 
 ## Rezertifizierung von Konnektor-Zugriffen (ab 0.8)
 
@@ -212,7 +213,7 @@ sequenceDiagram
     S->>I: Nachricht an Antragsteller:in
 ```
 
-Tools laufen bis zur Annahme genauso, die Annahme legt aber nichts an. Wissensdatenbanken und Freigaben laufen mit der Approver-Gruppe statt der Admins und mit `insert_new_knowledge` bzw. `set_access_grants`.
+Tools laufen bis zur Annahme genauso, die Annahme legt aber nichts an. Wissensdatenbanken und Freigaben laufen mit der Approver-Gruppe statt der Admins und mit `insert_new_knowledge` bzw. einer Modellkopie und einzelnen Grants.
 
 ## Statusmodell
 
@@ -252,10 +253,10 @@ Tabelle `kb_selfservice_request` in der Open-WebUI-Datenbank (Schema aus `DATABA
 | `description` | Text | Beschreibung (max. 2000) |
 | `justification` | Text | Begründung (max. 2000) |
 | `audience` | JSON | `[{"type": "group"\|"team", "id": "…"}]`, erhalten Lesezugriff |
-| `status` | Text, Index | `pending`, `approving`, `approved`, `rejected`, `failed`, `withdrawn` |
+| `status` | Text, Index | `pending`, `approving`, `approved`, `rejected`, `failed`, `withdrawn`, ab 0.7 `revoked`, ab 1.0 `revoking` |
 | `source` | Text | `portal`, `native` (abgefangener nativer Dialog), ab 2.0 `catalog`, ab 2.0.0-phase1.2 `chat` (Button „Konnektor freischalten“) |
-| `target_type` | Text | `model`, `skill` (Freigabe), `tool` bzw. `skill` (Einreichung), `connector` |
-| `target_id` | Text | ID des Modells/Skills (Freigabe), die beantragte Tool- oder Skill-ID bzw. der Katalog-Schlüssel des Konnektors |
+| `target_type` | Text | `model`, `skill` (Freigabe), `tool` bzw. `skill` (Einreichung), `connector`, bei `access` der Inhaltstyp |
+| `target_id` | Text | ID des Modells/Skills (Freigabe), die beantragte Tool- oder Skill-ID, der Katalog-Schlüssel des Konnektors bzw. bei `access` die ID des Katalogeintrags |
 | `payload` | JSON | Tool: `{"content", "analysis"}`. Skill: `{"files", "analysis", "source_skill_id", "source_version_id"}`. Konnektor: `{"personal", "type"}` |
 | `decided_by` | Text | Entscheider:in |
 | `decision_comment` | Text | Kommentar zur Entscheidung |
@@ -298,7 +299,7 @@ Partielle Unique-Indizes (ab 0.7.0) auf offene Anträge (`pending`, `failed`, `a
 
 `payload` ab 0.7.0 zusätzlich: Tool und Skill `sha256` (Hash des eingereichten Inhalts). Freigabe `granted` (die gesetzten Grants), `baseline` (Fingerabdruck des Objekts bei Freigabe), ggf. `drift`. Konnektor `granted`, ggf. `missing`.
 
-Ab 0.8.0: Freigabe im Kopie-Modus `mode = copy`, `published_id`, `snapshot`, `snapshot_sha256`, `version`. Konnektor ggf. `recert` (Entzug bei der Rezertifizierung). Nach Ablauf von `retention_days` bleiben nur Hashes, Zählungen, Grants und Entscheidung, dazu `purged_at`; die Begründung wird geleert.
+Ab 0.8.0: Freigabe im Kopie-Modus `mode = copy`, `published_id`, `snapshot`, `snapshot_sha256`, `version`. Konnektor ggf. `recert` (Entzug bei der Rezertifizierung). Nach Ablauf von `retention_days` bleiben nur Hashes, Zählungen, Grants, die Bezüge auf Objekt und Katalogeintrag und die Entscheidung, dazu `purged_at`; die Begründung wird geleert.
 
 ## Vorbild Prune (Classic298)
 
@@ -321,7 +322,7 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 - **Tools:** Code wird nie ausgeführt, nur geparst (im Thread-Pool mit Zeitlimit). Ab 1.0 legt auch die Annahme nichts an, die Umsetzung macht das AI-Team. Die Durchsicht ist ein Hinweis für die Prüfung. Größenlimit `tool_max_kb`. Tool-IDs werden auf Gültigkeit und laufende Einreichungen geprüft.
 - **Skills:** Nur eigene Skills taugen als Quelle. Erlaubte Endungen per Valve, Binärdateien standardmäßig abgelehnt, Pfade nur relativ ohne `..`, höchstens `skill_max_files` Dateien. Alle Hinweise werden gezählt. Skill-ID und Name werden auf Belegung und laufende Einreichungen geprüft. Veröffentlicht wird der Stand zum Zeitpunkt der Einreichung, nicht der aktuelle Stand des Originals.
 - **Rechte-Bypass mit Absicht:** Anlage und Freigabe laufen über interne Funktionen. Die Sharing-Rechte der antragstellenden Person greifen dabei nicht, über die Zielgruppe entscheiden die Prüfenden.
-- **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML. Die Portalseite sendet eine strikte CSP mit Nonce je Aufruf, `frame-ancestors 'none'` und `nosniff`. `route_prefix` ist auf `/[a-z0-9-]` beschränkt.
+- **XSS:** Alle Nutzereingaben inklusive Tool-Code werden per `textContent` ausgegeben, nie als HTML. Die Portalseite sendet eine strikte CSP mit Nonce je Aufruf, `frame-ancestors 'self'` (ab 2.0 für das Overlay, vorher `'none'`) und `nosniff`. `route_prefix` ist auf `/[a-z0-9-]` beschränkt.
 - **Missbrauch:** Längenlimits, maximal `max_open_requests_per_user` offene Anträge pro Person über alle Arten (inklusive fehlgeschlagener), atomar geprüft. Rate-Limit je Person für Prüf- und Antragsaufrufe. Listen seitenweise ohne Inhalte.
 - **Vertrauenswürdiger Code:** Event-Functions laufen im Open-WebUI-Prozess mit vollen Rechten. Installation nur durch Admins, Code vor dem Einspielen prüfen.
 - **Nachvollziehbarkeit:** Jede Aktion erzeugt eine JSON-Zeile im Log, mit SHA-256 des Inhalts bei Tools und Skills. Konnektor-Freigaben protokollieren vorher die alten Grants und den Hash der Verbindungsliste. Die Tabelle hält Antrag, Code und Entscheidung fest.
@@ -332,9 +333,9 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 - Eigene Event-Namen lehnt Open WebUI ab (`event_name()` prüft gegen den Katalog). Benachrichtigt wird deshalb direkt über die Inbox.
 - In der Prüfansicht lassen sich Zielgruppen nur abwählen. Erweitern geht nur für Admins über die API (`audience` im Freigabe-Aufruf).
 - Offene Anträge für „Zu prüfen“ werden je Person nach Zuständigkeit gefiltert (bis 2000 offene Anträge, darüber werden ältere nicht mehr angezeigt).
-- Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Tool- und Skill-Einreichungen gehen an alle Admins.
+- Für Wissensdatenbanken und Freigaben bekommen nur Mitglieder der Approver-Gruppen (samt Untergruppen) eine Inbox-Nachricht, Admins außerhalb dieser Gruppen nicht. Ist dort niemand, gehen sie ab 2.1.1 an die Admins, sofern `admins_can_approve` an ist. Tool- und Skill-Einreichungen gehen an alle Admins.
 - „Eigene Modelle und Skills“ lädt alle Workspace-Modelle und Skills und filtert nach Owner. Für einige Hundert Einträge reicht das.
 - Änderungen an geteilten Modellen wirken im Kopie-Modus erst nach einer neuen Freigabe. Erreicht die Kopie mehrere Fachbereiche, entscheidet die zentrale Freigabe (ab 1.0). Veröffentlichte Skills ändern nur Admins, eine Aktualisierung durch Nutzer:innen ist eine neue Einreichung.
-- Konnektoren: Zugriff entziehen geht nur nativ in den Admin-Einstellungen. Eine Anfrage nach einem neuen Konnektor ist noch keine Antragsart.
+- Konnektoren: Über den Self-Service erteilte Zugriffe entziehen Datenverantwortliche und Admins im Reiter „Rezertifizierung“ (ab 0.8), von Hand eingetragene nur nativ in den Admin-Einstellungen. Eine Anfrage nach einem neuen Konnektor ist noch keine Antragsart.
 - Konnektoren: Für Konnektoren mit eigener OAuth-Anmeldung regelt die Freigabe nur, wer den Konnektor sehen darf. Die Anmeldung beim Dienst selbst bleibt persönlich.
 - Admins können veröffentlichte Skills und Tools nativ bearbeiten. Das umgeht die Prüfung bewusst und ist nur über das Rollenkonzept abgesichert.

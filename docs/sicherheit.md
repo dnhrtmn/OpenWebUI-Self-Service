@@ -96,7 +96,7 @@ Der Guard vor `POST /api/v1/knowledge/create` lässt nur Admins, Approver oder e
 - **Function deaktiviert:** Portal und API antworten `404`, der Guard blockiert weiter, bis die Replica neu startet.
 - **`portal_enabled` aus:** wie deaktiviert, die Function bleibt aber aktiv (Abgleich, Drift, Compliance laufen weiter).
 - **Fehler beim Lesen von Valves oder Gruppen:** `503` für alle außer Admins.
-- **Ungültige Valves:** Standardwerte, Guard im Modus `block`, Health meldet `valves_invalid`.
+- **Ungültige Valves:** Portal aus (ab 1.0), Guard im Modus `block`, Health meldet `valves_invalid`.
 
 Abbau-Verfahren: `guard_native_create` ausschalten und speichern, 15 Sekunden warten, dann die Function deaktivieren oder löschen, dann alle Replicas neu starten. Nach dem Neustart gibt es keinen Guard mehr; ohne Function fällt Open WebUI auf das native Verhalten zurück. Das ist nur fail-closed, wenn der Health-Check die Replica dann aus dem Load Balancer nimmt.
 
@@ -105,16 +105,18 @@ Abbau-Verfahren: `guard_native_create` ausschalten und speichern, 15 Sekunden wa
 `GET /self-service/api/health` braucht keine Anmeldung und enthält keine personenbezogenen Daten.
 
 ```json
-{"status": "ok", "version": "0.7.0", "code_sha256": "…", "guard": "active", "function_active": true,
- "problems": [], "warnings": [], "policy_violations": 0, "policy_checked_at": 1765530000, "ts": 1765530123}
+{"status": "ok", "version": "2.1.1", "code_sha256": "…", "guard": "active", "function_active": true,
+ "problems": [], "warnings": [], "policy_violations": 0, "policy_checked_at": 1765530000, "maintenance_at": 1765530000,
+ "sidebar": {"enabled": true, "installed": true, "sha256": "…", "entry": true, "chat_links": true},
+ "chat": {"registered": true, "api": 3}, "ts": 1765530123}
 ```
 
 | Feld | Werte |
 |---|---|
 | `status` | `ok`, `warning` (HTTP 200), `error` (HTTP 503) |
 | `guard` | `active`, `disabled` (per Valve aus), `degraded` (Core-Handler nicht gefunden) |
-| `problems` | `valves_invalid`, `core_handler_missing`, `settings_unreadable` → HTTP 503 |
-| `warnings` | `function_inactive`, `guard_disabled`, `portal_disabled`, `route_prefix_invalid`, `unique_indexes_missing`, `policy_violations` |
+| `problems` | `valves_invalid`, `core_handler_missing`, `schema_missing`, `settings_unreadable` → HTTP 503 |
+| `warnings` | `function_inactive`, `guard_disabled`, `portal_disabled`, `route_prefix_invalid`, `unique_indexes_missing`, `policy_violations`, `revocation_stuck` (ab 1.0), `sidebar_not_installed` (ab 2.0) |
 | `code_sha256` | SHA-256 des eingespielten Function-Codes, zum Abgleich mit dem Repository |
 
 Wichtig: Ist die Function auf einer Replica nicht geladen, beantwortet der SPA-Catch-all von Open WebUI den Pfad mit `200` und HTML. Ein Check muss deshalb den JSON-Inhalt prüfen, nicht nur den Statuscode.
@@ -152,10 +154,12 @@ Steht ein Antrag länger als 10 Minuten auf `approving`, prüft der Abgleich, ob
 | Art | „Ergebnis vorhanden“ heißt |
 |---|---|
 | Wissensdatenbank | gespeicherte `knowledge_id` existiert, sonst Owner, Name und Anlagezeitpunkt passen |
-| Freigabe | alle beantragten Grants sind gesetzt |
-| Tool | Tool mit der ID und identischem Code existiert |
-| Skill | Skill mit der ID und identischer `SKILL.md` existiert |
+| Freigabe, Kopie | die Kopie trägt die Nummer dieses Antrags |
+| Freigabe, Original | alle beantragten Grants sind gesetzt |
+| Tool | immer, die Annahme legt ab 1.0 nichts an |
+| Skill | Skill mit der ID und identischen Dateien existiert (ab 1.0 alle Dateien, nicht nur `SKILL.md`) |
 | Konnektor | alle Grants stehen in der Verbindung |
+| Zugriff aus dem Katalog (ab 2.0) | alle Grants stehen am Objekt |
 
 Vorhanden → `approved` und Nachricht an Antragsteller:in. Sonst → `failed` und Nachricht an die prüfende Person. Eine erneute Freigabe legt nichts doppelt an.
 
@@ -174,7 +178,7 @@ Zeitpunkte: beim Start (spätestens nach 30 Sekunden), stündlich, bei `user.per
 
 ## Hintergrund-Task
 
-Jede Replica startet nach `system.startup.completed` einen Task (erster Lauf nach 30 Sekunden): alle 10 Minuten Abgleich hängender Freigaben, stündlich Drift-Erkennung, Konnektor-Abgleich und Compliance-Check. Mehrere Replicas stören sich nicht: Statuswechsel sind atomar, Meldungen werden über die Tabelle `selfservice_state` nur einmal verschickt. Ein Code-Update beendet den alten Task.
+Jede Replica startet nach `system.startup.completed` einen Task (erster Lauf nach 30 Sekunden): jede Minute der Block in `static/loader.js`, alle 10 Minuten Abgleich hängender Freigaben und Entzüge, stündlich Drift-Erkennung, Konnektor-Abgleich, Erinnerungen zur Rezertifizierung, Compliance-Check, Aufbewahrung, archivierte Konten und geprüfter Stand des Katalogs. Mehrere Replicas stören sich nicht: Statuswechsel sind atomar, Meldungen werden über die Tabelle `selfservice_state` nur einmal verschickt. Ein Code-Update beendet den alten Task.
 
 ## Was offen bleibt
 

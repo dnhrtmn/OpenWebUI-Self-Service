@@ -43,7 +43,7 @@ Grund für 2.1.1. Wer eine Testumgebung mit 2.1.0 auf Open WebUI 0.14.0 betreibt
 | Modul | Verwendet |
 |---|---|
 | `open_webui.env` | `DATABASE_SCHEMA` |
-| `app.state` (ab 2.0.0-phase1.2) | `wss_chat`: Schnittstelle für Filter und Action, erreichbar über `__request__.app.state` |
+| `app.state` (ab 2.0.0-phase1.2) | `wss_chat`: Schnittstelle für Filter, Action und Tool, erreichbar über `__request__.app.state` |
 | Filter-Inlet (ab 2.0.0-phase1.2) | `__user__`, `__request__`, `__model__` (`info.meta.toolIds`), `__metadata__` (`task`), `__event_emitter__` (`embeds` mit HTML-Text, `notification`) |
 | Tool (ab 2.1.0) | Rückgabe `(HTMLResponse inline, Kontext)`, Karten in `[id*="-tool-call-embed-"] iframe`; `tool_ids` im Body wertet Open WebUI erst nach den Filtern aus |
 | Chat-Seite (ab 2.0.0-phase1.2) | Einbettungen in `[id$="-embeds-container"] iframe` mit `sandbox` ohne `allow-same-origin`; Nachricht `iframe:height` setzt die Höhe |
@@ -51,13 +51,13 @@ Grund für 2.1.1. Wer eine Testumgebung mit 2.1.0 auf Open WebUI 0.14.0 betreibt
 | `open_webui.config` (ab 2.0) | `STATIC_DIR`: Static-Verzeichnis, in dem `loader.js` liegt |
 | `AccessGrants` (ab 2.0) | `get_accessible_resource_ids(user_id, resource_type, ids, permission, user_group_ids)`: Stand je Katalogeintrag in einer Abfrage je Typ |
 | `Prompts`, `Tools`, `Knowledges`, `Models`, `Skills` (ab 2.0) | `get_prompt_by_id`, `get_prompts`, `get_tool_by_id`, `get_tools(defer_content=True)`, `get_knowledge_by_id`, `get_knowledge_bases`, `get_model_by_id`, `get_all_models`, `get_skill_by_id`, `get_skills`: Objekte zum Katalog. Ressourcentypen der Grants: `model`, `skill`, `prompt`, `knowledge`, `tool` |
-| `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `EVENTS.CONFIG_TOOL_SERVERS_UPDATED`, `publish_event`; empfangen (Namen aus `EVENTS`): `function.enabling`, `function.disabling`, `function.valves_updated`, `function.updated`, `model.updated`, `skill.updated`, `config.tool_servers.updated`, `user.permissions_updated`, `group.updated`, `group.created`, `user.archived` |
+| `open_webui.events` | `publish_event` mit `EVENTS.KNOWLEDGE_CREATED`, `MODEL_CREATED`, `MODEL_ACCESS_UPDATED`, `SKILL_UPDATED`, `CONFIG_TOOL_SERVERS_UPDATED`, für Katalogzugriffe auch `PROMPT_ACCESS_UPDATED`, `KNOWLEDGE_ACCESS_UPDATED`, `TOOL_ACCESS_UPDATED`; empfangen (Namen aus `EVENTS`): `function.enabling`, `function.disabling`, `function.valves_updated`, `function.updated`, `model.updated`, `skill.updated`, `config.tool_servers.updated`, `user.permissions_updated`, `group.updated`, `group.created`, `user.archived` |
 | `open_webui.config` (optional) | `DEFAULT_USER_PERMISSIONS` (Compliance-Check) |
 | `open_webui.internal.db` | `get_async_db_context`, `engine` |
 | `open_webui.models.access_grants` | `AccessGrants.grant_access`, `AccessGrants.revoke_access` (ab 0.7; `set_access_grants` wird nicht mehr genutzt) |
 | `open_webui.models.config` | `Config.get`, `Config.upsert` (Schlüssel `tool_server.connections`, lesend `user.permissions`), `Config.persistent_enabled_for` |
 | `open_webui.models.functions` | `Functions.get_function_by_id`, `Functions.get_function_valves_by_id` |
-| `open_webui.models.groups` | `Groups.get_groups_by_member_id`, `get_group_user_ids_by_id`, `get_all_groups`, `add_users_to_group` |
+| `open_webui.models.groups` | `Groups.get_groups_by_member_id`, `get_group_user_ids_by_id` (beide mit `include_inherited=True`), `get_all_groups`, `add_users_to_group` |
 | `open_webui.models.knowledge` | `KnowledgeForm`, `Knowledges.insert_new_knowledge`, `Knowledges.get_knowledge_by_id`, ORM-Klasse `Knowledge` (Abgleich, optional) |
 | `open_webui.models.models` | `Models.get_models`, `get_all_models`, `get_model_by_id`, `update_model_updated_at_by_id`; ab 0.8 `ModelForm`, `Models.insert_new_model`, `Models.update_model_by_id` (legt einen Historien-Eintrag an) |
 | `open_webui.models.notifications` | `insert_notifications`, `emit_changes` |

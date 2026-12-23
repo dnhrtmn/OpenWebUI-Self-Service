@@ -4,15 +4,17 @@ Wer beantragen und wer entscheiden darf: zentrale Approver, Admins, ab 0.8 Fachb
 Zielgruppe (S15) und Datenverantwortliche je Konnektor (K5). Dazu Hilfen für access_grants."""
 
 import time
+from typing import Optional
 
 from pydantic import BaseModel
 from sqlalchemy import select
 
 from open_webui.internal.db import get_async_db_context
 from open_webui.models.groups import Groups
+from open_webui.models.teams import Teams
 from open_webui.models.users import Users
 
-from .core import ADMIN_KINDS, CACHE_TTL, _STATE, Teams, _csv, log
+from .core import ADMIN_KINDS, CACHE_TTL, _STATE, _csv, log
 from .db import T_RESP
 
 
@@ -82,6 +84,12 @@ def _can_decide_ctx(ctx: dict, rec: dict, v: dict) -> bool:
     return any(resp.get(("group", a["id"])) in ctx["member"] for a in rec.get("audience") or [] if a["type"] == "group")
 
 
+def _decides_any(ctx: dict) -> bool:
+    """Entscheidet die Person (ohne Admin-Rolle) überhaupt etwas? Zentrale Approver, Anbietergruppe, Fachbereich
+    einer Zielgruppe oder Datenverantwortliche. Gilt für die Liste „Zu prüfen“ und den Reiter im Portal."""
+    return ctx["central"] or bool(ctx["providers"]) or any(gid in ctx["member"] for gid in ctx["resp"].values())
+
+
 async def _can_decide(user, rec: dict, v: dict) -> bool:
     return _can_decide_ctx(await _decide_ctx(user, v), rec, v)
 
@@ -100,28 +108,36 @@ async def _without_archived(ids: set[str]) -> set[str]:
 
 
 async def _group_member_ids(gid: str) -> set[str]:
+    """Mitglieder inklusive Untergruppen, wie bei der Rechteprüfung (_member_ids, _is_approver)."""
     try:
-        return await _without_archived(set(await Groups.get_group_user_ids_by_id(gid)))
+        return await _without_archived(set(await Groups.get_group_user_ids_by_id(gid, include_inherited=True)))
     except Exception:
         log.warning("self-service: Gruppe %s nicht lesbar", gid)
         return set()
 
 
+async def _access_reviewers(pg: Optional[str], v: dict) -> set[str]:
+    """Wer über Zugriffe auf einen Katalogeintrag entscheidet: seine gültige Anbietergruppe, ohne Gruppe die zentrale
+    Freigabe, sonst Admins. pg: siehe catalog._provider_of."""
+    return (await _group_member_ids(pg) if pg else await _approver_user_ids(v)) or await _admin_user_ids()
+
+
 async def _reviewers_for(rec: dict, v: dict) -> set[str]:
-    """Empfänger der Inbox-Nachricht zu einem neuen Antrag."""
+    """Empfänger der Inbox-Nachricht zu einem neuen Antrag. Ist sonst niemand zuständig, gehen Anträge, die Admins
+    entscheiden dürfen, an die Admins; sie blieben sonst unbemerkt liegen."""
     kind, resp = rec["kind"], await _responsibilities()
     if kind in ADMIN_KINDS:
         return await _admin_user_ids()
     if kind == "access":
         pg = (rec.get("payload") or {}).get("provider_group_id")
-        if pg and pg in set(_csv(v.get("catalog_provider_group_ids", ""))):
-            return await _group_member_ids(pg) or await _admin_user_ids()
-        return await _approver_user_ids(v) or await _admin_user_ids()
+        return await _access_reviewers(pg if pg in set(_csv(v.get("catalog_provider_group_ids", ""))) else None, v)
     if kind == "connector":
         owners = resp.get(("connector", rec.get("target_id")))
         if owners:
             return await _group_member_ids(owners) or await _admin_user_ids()
-        return await _admin_user_ids() if "connector" in _admin_kinds(v) else await _approver_user_ids(v)
+        if "connector" in _admin_kinds(v):
+            return await _admin_user_ids()
+        return await _approver_user_ids(v) or await _fallback_admins(v)
     out, central = set(), False
     for a in rec.get("audience") or []:
         gid = resp.get(("group", a["id"])) if a["type"] == "group" else None
@@ -131,7 +147,11 @@ async def _reviewers_for(rec: dict, v: dict) -> set[str]:
             central = True
     if central or not rec.get("audience"):
         out |= await _approver_user_ids(v)
-    return out
+    return out or await _fallback_admins(v)
+
+
+async def _fallback_admins(v: dict) -> set[str]:
+    return await _admin_user_ids() if v["admins_can_approve"] else set()
 
 
 def _share_types(v: dict) -> list[str]:
@@ -141,11 +161,8 @@ def _share_types(v: dict) -> list[str]:
 async def _approver_user_ids(v: dict) -> set[str]:
     ids: set[str] = set()
     for gid in _csv(v["approver_group_ids"]):
-        try:
-            ids.update(await Groups.get_group_user_ids_by_id(gid))
-        except Exception:
-            log.warning("self-service: Approver-Gruppe %s nicht lesbar", gid)
-    return await _without_archived(ids)
+        ids |= await _group_member_ids(gid)
+    return ids
 
 
 async def _admin_user_ids() -> set[str]:

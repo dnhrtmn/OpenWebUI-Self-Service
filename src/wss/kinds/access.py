@@ -34,13 +34,12 @@ async def _do_access(request: Request, approver, rec: dict, audience: list, v: d
         except Exception as e:
             log.warning("self-service: updated_at nicht gesetzt: %s", e)
     name = item_type.upper()
-    event = getattr(EVENTS, f"{name}_ACCESS_UPDATED", None) or getattr(EVENTS, f"{name}_UPDATED", None)
-    if event is not None:
-        try:
-            await publish_event(request, event, actor=approver, subject_id=object_id, source=SOURCE,
-                                data={"name": rec["name"], "request_id": rec["id"], "catalog_id": p.get("catalog_id")})
-        except Exception as e:
-            log.warning("self-service: Event nicht publiziert: %s", e)
+    try:  # für Skills kennt Open WebUI kein eigenes ACCESS_UPDATED
+        event = getattr(EVENTS, "SKILL_UPDATED" if item_type == "skill" else f"{name}_ACCESS_UPDATED")
+        await publish_event(request, event, actor=approver, subject_id=object_id, source=SOURCE,
+                            data={"name": rec["name"], "request_id": rec["id"], "catalog_id": p.get("catalog_id")})
+    except Exception as e:
+        log.warning("self-service: Event nicht publiziert: %s", e)
     who = "Sie" if p.get("personal") else "Die gewählten Gruppen und Teams"
     return {"values": {"payload": {**p, "granted": wanted, "added": added}},
             "message": f"Ihr Antrag auf „{rec['name']}“ wurde freigegeben. {who} haben jetzt Lesezugriff, "

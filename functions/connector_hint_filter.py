@@ -11,10 +11,10 @@ description: Erkennt im Chat Konnektoren ohne Freigabe und passende Katalogeintr
 # Diese Datei wird nicht gebaut.
 #
 # Ablauf im Inlet:
-#   1. Schnittstelle der Event-Function holen: __request__.app.state.wss_chat (API >= 2).
+#   1. Schnittstelle der Event-Function holen: __request__.app.state.wss_chat (API >= 3).
 #   2. Letzte Nachricht der Person und das Modell übergeben. Die Event-Function liefert Konnektoren
 #      ohne Zugriff (Name, ID, Suchbegriffe, Katalog, Beschreibung; am Modell hinterlegte) und
-#      passende Katalogeinträge (Titel, Schlagworte), jeweils nur, was die Person sehen darf.
+#      beim Namen genannte Katalogeinträge (Titel), jeweils nur, was die Person sehen darf.
 #   3. Hinweis an die Systemnachricht hängen. Name und Beschreibung von Konnektoren pflegen Admins;
 #      Katalogtitel stammen von Anbietergruppen und stehen nur als zitierte Daten darin.
 #   4. Karte an die Antwort hängen (Ereignis "embeds"). Gestaltung und Ziele kommen aus der
@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("connector_hint_filter")
 
 BRIDGE_ATTR = "wss_chat"
-MIN_API = 2
+MIN_API = 3
 STATE_TEXT = {
     "requestable": "für die Person nicht freigeschaltet, noch nicht beantragt",
     "pending": "für die Person nicht freigeschaltet, ihr Antrag wird gerade geprüft",

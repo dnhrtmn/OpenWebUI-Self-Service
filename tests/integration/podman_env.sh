@@ -22,6 +22,7 @@ common_env=(
   -e WEBUI_SECRET_KEY=wss-integration
   -e OFFLINE_MODE=true -e HF_HUB_OFFLINE=1 -e RAG_EMBEDDING_MODEL_AUTO_UPDATE=false
   -e ENABLE_OLLAMA_API=false -e ENABLE_OPENAI_API=false -e ENABLE_VERSION_UPDATE_CHECK=false
+  -e ACCESS_TOKEN_MAX_AGE=4h  # Test-Clients melden sich einmal an, Standard sind 15 Minuten
 )
 
 wait_for() {  # URL

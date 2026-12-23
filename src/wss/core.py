@@ -7,8 +7,6 @@ import logging
 import re
 import time
 
-from open_webui.models.teams import Teams
-
 log = logging.getLogger("workspace_self_service")
 log.setLevel(logging.INFO)
 
@@ -22,8 +20,9 @@ OPEN_STATES = ("pending", "failed")  # freigeben, ablehnen, zurückziehen mögli
 LIMIT_STATES = ("pending", "failed", "approving")  # zählen fürs Limit und für Eindeutigkeit
 FINAL_STATES = ("approved", "rejected", "withdrawn", "revoked")
 RELEASE_SUFFIX = "-freigabe"  # ID der veröffentlichten Modellkopie: <Original-ID>-freigabe
-PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "granted", "baseline", "baseline_at",
-              "baseline_source", "drift", "missing", "personal", "type", "source_skill_id", "source_version_id", "recert")
+PURGE_KEEP = ("sha256", "snapshot_sha256", "mode", "published_id", "version", "granted", "added", "baseline", "baseline_at",
+              "baseline_source", "drift", "missing", "personal", "type", "source_skill_id", "source_version_id", "recert",
+              "catalog_id", "object_id", "provider_group_id")  # Bezug der Entscheidung bleibt, Inhalte nicht
 RECOVERY_AFTER = 600  # Sekunden in "approving", danach gilt eine Freigabe als unterbrochen
 MAINT_INTERVAL = 600  # Abgleich hängender Freigaben
 MAINT_HOURLY = 3600  # Drift-Erkennung und Compliance-Check
@@ -45,7 +44,6 @@ ITEM_LABEL = {"model": "Modell", "skill": "Skill", "prompt": "Prompt-Vorlage", "
 ITEM_EFFECT = {"model": "erscheint in der Modellauswahl", "skill": "wird im Chat angeboten",
                "prompt": "steht im Chat als /-Befehl bereit", "knowledge": "ist im Chat mit # nutzbar",
                "tool": "ist im Chat über + nutzbar", "connector": "ist im Chat als Tool-Server nutzbar"}
-CATALOG_STATES = ("draft", "published", "deprecated")
 AUTH_LABEL = {
     "none": "keine",
     "bearer": "API-Key (gemeinsam)",
@@ -55,6 +53,7 @@ AUTH_LABEL = {
     "oauth_2.1_static": "eigene Anmeldung (OAuth 2.1)",
     "oauth_2.1_cimd": "eigene Anmeldung (OAuth 2.1)",
 }
+PERSONAL_AUTH = ("oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd")  # jede Person meldet sich selbst beim Dienst an
 ROUTE_LABEL = {"direct": "direkt", "litellm": "über LiteLLM", "other": "sonstige"}
 TARGET_LABEL = {"model": "Modell", "skill": "Skill"}
 

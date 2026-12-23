@@ -6,7 +6,7 @@
 
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
-| 0.14.3 (Testziel) | 2 Replicas, PostgreSQL 16, Redis 7 | 113 von 113 Prüfungen bestanden (Function 2.1.1 mit Browser-Test und Chat-Hinweis, 24.12.2026, mit Prüfung der Version beider Replicas). Anmeldung im Browser über das Formular, kein Token im localStorage, Aktivität aus dem Overlay gemeldet |
+| 0.14.3 (Testziel) | 2 Replicas, PostgreSQL 16, Redis 7 | 116 von 116 Prüfungen bestanden (Function 2.1.1 mit Browser-Test und Chat-Hinweis, 24.12.2026, mit Prüfung der Version beider Replicas). Anmeldung im Browser über das Formular, kein Token im localStorage, Aktivität aus dem Overlay gemeldet |
 | 0.14.0 (nicht mehr unterstützt) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026; ebenso 2.1.0 am 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 | 0.13.0 (nicht mehr unterstützt) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 
@@ -27,7 +27,7 @@ In den Server-Logs der Läufe mit 2.1.0: keine Fehler der Function. Die einzigen
 - **Ab 1.0:** vier Konnektor-Freigaben gleichzeitig auf beiden Replicas ohne verlorenen Grant, zwei Entzüge gleichzeitig, abgebrochener Entzug wird von der Wartung fortgesetzt, vorab angelegte Modellkopie wird abgewiesen (S29), Prüfliste aus PostgreSQL ohne Code.
 - **Modelle:** eigenes Modell anlegen, teilen, Kopie mit Versionen 1 und 2, Diff mit echten `ModelMeta`/`ModelParams`, Historien-Eintrag in Open WebUI, Änderung am Original wirkt nicht.
 - **Konnektoren:** echte Verbindung, Katalog ohne Schlüssel, Antrag, Freigabe, Prüfung mit `has_connection_access`.
-- **Phase 2:** Zuständigkeit Zielgruppe → Fachbereich über beide Replicas, Rezertifizierung entfernt den Grant aus der echten Verbindung, Wartung über die API.
+- **Phase 2:** Zuständigkeit Zielgruppe → Fachbereich über beide Replicas, Untergruppe der Approver-Gruppe entscheidet mit und bekommt die Nachricht in der echten Inbox, Datenverantwortliche sehen „Zu prüfen“ (ab 2.1.1), Rezertifizierung entfernt den Grant aus der echten Verbindung, Wartung über die API.
 - **Mit `--db-url`:** unterbrochene Freigabe (Status direkt in der Datenbank gesetzt) wird abgeglichen, Retention löscht den Code eines alten Antrags.
 - **Betrieb:** Compliance-Check findet `workspace.tools` in einer Gruppe, Rate-Limit über Redis replica-übergreifend, deaktivierte Function: Guard blockiert weiter, Health-Warnung, API `404`.
 

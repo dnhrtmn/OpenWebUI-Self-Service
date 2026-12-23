@@ -49,7 +49,7 @@ Reihenfolge wie im Bundle (`MODULES` in `tools/build.py`):
 
 | Modul | Inhalt |
 |---|---|
-| `core.py` | Konstanten, Labels, Zustand je Replica (`_STATE`, `_RATE`), optionaler Import von `Teams` |
+| `core.py` | Konstanten, Labels, Zustand je Replica (`_STATE`, `_RATE`) |
 | `db.py` | Tabellen, Migration, atomare Zustandswechsel (`_insert_checked`, `_transition`) |
 | `settings.py` | Valves lesen, Routen-Präfix prüfen, Antragsarten an oder aus |
 | `sidebar.py` | Block in `static/loader.js` schreiben und entfernen (Seitenleiste „Plugins“, ab 2.0) |
@@ -88,7 +88,7 @@ Im Bundle teilen sich alle Module einen Namensraum. Die Quellen sollen trotzdem 
 7. **Die Seite hat genau ein `<style>` und ein `<script>`**, denn `_render_page` setzt die CSP-Nonce nur am ersten. Externe Ressourcen gibt es nicht.
 8. **Keine Zeichenfolgen `from utils`, `from apps`, `from main`, `from config`**, auch nicht in Kommentaren oder Texten. Open WebUI ersetzt sie beim Laden im ganzen Code (`upgrade_source`).
 
-Importe von Open WebUI, die es nur in manchen Versionen gibt, stehen als `try/except` im Modul. `Teams` in `core.py` ist das Beispiel.
+Importe von Open WebUI stehen direkt im Modul, seit 2.1.1 gibt es nur noch eine unterstützte Version. `try/except` umschließt nur, worauf die Function verzichten kann (z. B. `frontmatter`, `DEFAULT_USER_PERMISSIONS`).
 
 ## Fehlersuche: vom Traceback zur Quelle
 

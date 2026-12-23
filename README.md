@@ -8,10 +8,10 @@ Self-Service-Portal für Open WebUI mit **Freigabeschritt**. Nutzer:innen stelle
 | **Freigabe für ein Modell** | Ein eigenes, bisher privates Modell wird mit Gruppen/Teams geteilt (Lesezugriff) | Approver-Gruppe |
 | **Tool-Einreichung** | Ab 1.0 nur Einreichung: Admins nehmen Code oder Entwurf an, das AI-Team setzt das Tool selbst um (z. B. als MCP-Server). Das Portal installiert nichts und lädt keinen Code. | nur Admins |
 | **Skill-Einreichung** | Ein eigener Skill oder eine eingefügte `SKILL.md` wird nach Inhaltsprüfung als neuer Skill veröffentlicht. Owner wird die freigebende Admin-Person, Antragsteller:in und Zielgruppen bekommen Lesezugriff. | nur Admins |
-| **Konnektor-Zugriff** | Die Person oder gewählte Gruppen bekommen Lesezugriff auf einen bestehenden MCP- oder OpenAPI-Tool-Server. Die Function ergänzt dazu die Zugriffsrechte der Verbindung. | Admins (umstellbar auf Approver) |
+| **Konnektor-Zugriff** | Die Person oder gewählte Gruppen bekommen Lesezugriff auf einen bestehenden MCP- oder OpenAPI-Tool-Server. Die Function ergänzt dazu die Zugriffsrechte der Verbindung. | Admins (umstellbar auf Approver) oder Datenverantwortliche des Konnektors |
 | **Zugriff aus dem Katalog** (ab 2.0) | Die Person oder eigene Gruppen/Teams bekommen Lesezugriff auf ein geprüftes Modell, einen Skill, eine Prompt-Vorlage, eine Wissensdatenbank oder ein Tool aus dem Katalog. Kopiert oder installiert wird nichts. Konnektoren im Katalog laufen als Konnektor-Zugriff. | Anbietergruppe des Eintrags |
 
-Umgesetzt als **eine Event-Function** (Open WebUI ≥ 0.10), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
+Umgesetzt als **eine Event-Function** (Open WebUI 0.14.3), nach dem Muster des Plugins [Prune von Classic298](https://github.com/Classic298/open-webui-plugins/tree/main/prune). Alles läuft innerhalb von Open WebUI, ohne externe Dienste, und ist damit air-gapped-tauglich.
 
 > **Status:** Version 2.1.1 für Open WebUI 0.14.3 (Mindestversion und einziges Testziel; Anmeldung per Cookie, [docs/betrieb.md](docs/betrieb.md#update-auf-211-open-webui-0143)). Version 2.1.0: Katalog „Plugins“ mit Eintrag in der Seitenleiste (Phase 1 des Plans für Version 2), Konnektor-Hinweis im Chat ([docs/chat-hinweis.md](docs/chat-hinweis.md)) und Plugin Discovery im Chat ([docs/discovery.md](docs/discovery.md)). Update von 1.0.0: [docs/betrieb.md](docs/betrieb.md#update-auf-210), Sicherheit: [docs/sicherheit.md](docs/sicherheit.md). Quellcode in Modulen unter `src/wss/` ([docs/entwicklung.md](docs/entwicklung.md)). Integrationstests gegen laufende Instanzen mit zwei Replicas, PostgreSQL, Redis und Browser ([docs/integrationstests.md](docs/integrationstests.md)); der Chat-Hinweis ist dort enthalten, Action und Discovery noch nicht. Smoke-Test gegen nachgebaute Schnittstellen und CI bei jedem Push.
 
@@ -66,6 +66,7 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 | `portal_enabled` | an | Portal und API. Aus = nur noch der Guard wirkt. |
 | `sidebar_enabled` | aus | Ab 2.0: Eintrag in der Seitenleiste von Open WebUI, öffnet das Portal als Overlay (schreibt einen Block in `static/loader.js`) |
 | `sidebar_label` | `Plugins` | Beschriftung des Eintrags, höchstens 40 Zeichen |
+| `chat_links` | aus | Ab 2.0.0-phase1.2: Links aus Karten im Chat öffnen das Portal als Overlay (schreibt denselben Block, auch ohne Eintrag in der Seitenleiste) |
 | `enable_access` | an | Ab 2.0: Katalog (Reiter „Plugins“) und Zugriffsanträge auf Einträge |
 | `catalog_provider_group_ids` | leer | Ab 2.0: Gruppen-IDs der Anbieter (anfangs das AI-Team). Pflegen die Einträge ihrer Gruppe und entscheiden Anträge darauf. |
 | `enable_knowledge` | an | Anträge auf Wissensdatenbanken |
@@ -88,6 +89,7 @@ Unterschiede im Detail: [docs/kompatibilitaet.md](docs/kompatibilitaet.md).
 | `author_group_ids` | leer | Gruppen-IDs, die eigene Modelle und Skills bauen dürfen (Compliance-Check) |
 | `share_drift_action` | `revoke` | Geteiltes Modell oder Skill nach der Freigabe geändert: Freigabe entziehen oder nur melden (`notify`) |
 | `policy_check` | an | Rechte stündlich und bei Änderungen gegen die Policy prüfen |
+| `policy_exempt_permissions` | leer | Ab 2.1.1: bewusst freigegebene Rechte, die der Compliance-Check nicht meldet (nur Tether, Canvas und Artifacts) |
 | `skill_allowed_extensions` | `.md,.txt,.py,.json,.yaml,.yml,.csv` | Erlaubte Dateiendungen in Skills |
 | `skill_allow_binary` | aus | Binärdateien in Skills zulassen |
 | `skill_max_files` | 50 | Maximale Dateien je Skill |
@@ -107,7 +109,7 @@ functions/connector_hint_filter.py    Filter „Konnektor-Hinweis“ (ab 2.0.0-p
 functions/connector_request_action.py Action „Konnektor freischalten“ (ab 2.0.0-phase1.2, optional, nicht gebaut)
 workspace_tools/plugin_discovery.py   Tool „Plugin Discovery“ (ab 2.1.0, nicht gebaut)
 src/wss/                              Quellcode der Function in Modulen (ab 0.9)
-ui/                                   Portalseite: index.html, style.css, app.js
+ui/                                   Portalseite: index.html, style.css, app.js; Skript für static/loader.js: loader.js
 tools/build.py                        baut die Function aus src/ und ui/, prüft Regeln, ordnet Traceback-Zeilen zu
 tools/compare_ast.py                  Vergleich zweier Fassungen auf Syntaxbaum-Ebene (Reviews)
 tools/check.sh                        alle Prüfungen für jeden Commit (lokal und in der CI)

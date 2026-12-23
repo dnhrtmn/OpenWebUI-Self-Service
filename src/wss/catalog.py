@@ -17,7 +17,7 @@ from open_webui.internal.db import get_async_db_context
 
 from .core import ITEM_LABEL, LIMIT_STATES, _STATE, _csv, log, _now
 from .db import T, T_CAT, _list, _list_light
-from .access import _admin_user_ids, _approver_user_ids, _group_member_ids, _member_ids, _responsibilities
+from .access import _admin_user_ids, _group_member_ids, _member_ids, _responsibilities
 from .connectors import _catalog, _conn_access, _conn_config, _conn_key, _conn_metas, _conn_name, _connections, _model_tool_ids
 from .notify import _inbox
 from .fingerprint import _dump, _item_hash
@@ -303,7 +303,7 @@ async def _flag_review(e: dict, reason: str, v: dict) -> bool:
         return False
     log.warning("self-service: Katalogeintrag %s muss neu geprüft werden: %s", e["id"], reason)
     pg = _provider_of(e, v)
-    who = (await _group_member_ids(pg) if pg else set()) or await _approver_user_ids(v) or await _admin_user_ids()
+    who = (await _group_member_ids(pg) if pg else set()) or await _admin_user_ids()  # wer den Eintrag pflegen darf
     await _inbox(who, f"Katalogeintrag „{e['title']}“ muss neu geprüft werden: {reason} Er ist bis dahin ausgeblendet. "
                       f"Prüfen und speichern unter {_STATE['prefix']}#catalog", f"wss:catalog:{e['id']}:review:{_now()}", v)
     return True

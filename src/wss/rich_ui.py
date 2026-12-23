@@ -50,6 +50,7 @@ _UI_REQ_STATE = {
     "pending": ("Offen", "warn"), "approving": ("In Bearbeitung", "warn"), "approved": ("Freigegeben", "ok"),
     "rejected": ("Abgelehnt", "bad"), "failed": ("Fehler", "bad"), "withdrawn": ("Zurückgezogen", "muted"),
     "revoked": ("Entzogen", "muted"), "revoking": ("Wird entzogen", "warn"),
+    "accepted": ("Angenommen", "ok"),  # Tools: approved heißt angenommen, nicht installiert (ab 1.0)
 }
 
 _UI_CSS = """
@@ -204,10 +205,10 @@ def _ui_hint_card(connectors: list[dict], suggestions: list[dict], base: str) ->
     n_conn, n_sugg = len(connectors), len(suggestions)
     if n_conn and not n_sugg:
         title = "Konnektor nicht freigeschaltet" if n_conn == 1 else f"{n_conn} Konnektoren nicht freigeschaltet"
-        sub = "Für diese Anfrage fehlt dir der Zugriff."
+        sub = "Für diese Anfrage fehlt Ihnen der Zugriff."
         icon = "lock"
     elif n_sugg and not n_conn:
-        title = "Passt zu deiner Anfrage"
+        title = "Passt zu Ihrer Anfrage"
         sub = "Aus dem Katalog"
         icon = "search"
     else:
@@ -238,7 +239,7 @@ def _ui_entry_item(r: dict) -> dict:
 def _ui_discovery_card(query: str, results: list[dict], base: str) -> str:
     rows = "".join(_ui_row(_ui_entry_item(r), base) for r in results)
     if not rows:
-        rows = '<div class="empty">Nichts Passendes im Katalog gefunden. Im Self-Service kannst du selbst suchen.</div>'
+        rows = '<div class="empty">Nichts Passendes im Katalog gefunden. Im Self-Service können Sie selbst suchen.</div>'
     title = f"Im Katalog: „{' '.join(query.split())[:60]}“" if query.strip() else "Im Katalog"
     sub = f"{len(results)} Treffer" if results else "Keine Treffer"
     return _ui_page("search", title, sub, rows, base, "Alle Plugins", "#plugins")
@@ -265,9 +266,9 @@ def _ui_connectors_card(items: list[dict], base: str, limit_per_group: int = 6) 
         if len(part) > limit_per_group:
             body.append(f'<div class="empty">+ {len(part) - limit_per_group} weitere im Self-Service</div>')
     if not body:
-        body.append('<div class="empty">Für dich sind keine Konnektoren eingerichtet.</div>')
+        body.append('<div class="empty">Für Sie sind keine Konnektoren eingerichtet.</div>')
     ready = sum(1 for i in items if i["state"] == "ready")
-    return _ui_page("connector", "Deine Konnektoren", f"{ready} von {len(items)} nutzbar", "".join(body), base,
+    return _ui_page("connector", "Ihre Konnektoren", f"{ready} von {len(items)} nutzbar", "".join(body), base,
                     "Alle Konnektoren", "#connectors")
 
 
@@ -278,9 +279,10 @@ def _ui_requests_card(items: list[dict], base: str) -> str:
         icon = {"connector": "connector", "knowledge": "knowledge", "tool": "tool", "skill": "skill"}.get(
             r["kind"], r.get("target_type") if r.get("target_type") in _UI_ICON else "requests")
         rows.append(_ui_row({"kind": icon, "name": r["name"], "meta": meta, "desc": r.get("note") or "",
-                             "state": r["status"], "state_table": _UI_REQ_STATE}, base))
+                             "state": "accepted" if r["kind"] == "tool" and r["status"] == "approved" else r["status"],
+                             "state_table": _UI_REQ_STATE}, base))
     if not rows:
-        rows.append('<div class="empty">Du hast noch keine Anträge gestellt.</div>')
+        rows.append('<div class="empty">Sie haben noch keine Anträge gestellt.</div>')
     open_ = sum(1 for r in items if r["status"] in ("pending", "approving", "revoking"))
     sub = (f"Die letzten {len(items)}, davon {open_} offen" if open_ else f"Die letzten {len(items)}") if items else "Keine Anträge"
-    return _ui_page("requests", "Deine Anträge", sub, "".join(rows), base, "Alle Anträge", "#mine")
+    return _ui_page("requests", "Ihre Anträge", sub, "".join(rows), base, "Alle Anträge", "#mine")

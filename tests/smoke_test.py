@@ -1452,7 +1452,7 @@ c.put(f"{ADM}/{e_prompt}", headers=H("u-adm"), json=entry_body(item_type="prompt
                                                                  summary="Vorlage für Angebote", category="Vertrieb",
                                                                  provider_group_id="g-ai2", visibility=["g-sales", "g-ops"]))
 check("S02: neue Anbietergruppe wird über offene Anträge informiert",
-      set(N.SENT[-1][0]) == {"u-ai2"} and "offene Anträge" in N.SENT[-1][2]["message"], N.SENT[-1])
+      set(N.SENT[-1][0]) == {"u-ai2"} and "Ein offener Antrag" in N.SENT[-1][2]["message"], N.SENT[-1])
 check("S02: Antrag liegt bei der neuen Anbietergruppe, nicht mehr bei der alten",
       accp in pending_ids("u-ai2") and accp not in pending_ids("u-ai"))
 check("S02: alte Anbietergruppe kann den Antrag weder sehen noch ablehnen",
@@ -1558,8 +1558,8 @@ c.put(f"{P}/api/connectors/meta", headers=H("u-adm"), json={"key": "mcp:archiv",
 mod._chat_reset()
 settings()
 bridge = getattr(app.state, "wss_chat", None)
-check("Chat: Schnittstelle auf app.state mit API-Version", bridge is not None and bridge.api == 2 and bridge.version == mod.VERSION)
-check("Chat: Health meldet die Schnittstelle", c.get(f"{P}/api/health").json()["chat"] == {"registered": True, "api": 2})
+check("Chat: Schnittstelle auf app.state mit API-Version", bridge is not None and bridge.api == 3 and bridge.version == mod.VERSION)
+check("Chat: Health meldet die Schnittstelle", c.get(f"{P}/api/health").json()["chat"] == {"registered": True, "api": 3})
 
 
 def hints(user_id, text, model=None, **kw):
@@ -1887,12 +1887,12 @@ mc = run(bridge.my_connectors("u-chat"))
 st = {i["name"]: i["state"] for i in mc["items"]}
 check("Konnektoren: Stand je Konnektor, verborgene und deaktivierte fehlen",
       st.get("Ticketsystem") == "pending" and st.get("Archiv") == "blocked" and st.get("CRM") == "requestable"
-      and "Personalakte" not in st and "Wetter" not in st and "Altsystem" not in st and "Deine Konnektoren" in mc["html"], st)
+      and "Personalakte" not in st and "Wetter" not in st and "Altsystem" not in st and "Ihre Konnektoren" in mc["html"], st)
 check("Konnektoren: Admin sieht alles nutzbar", all(i["state"] == "ready" for i in run(bridge.my_connectors("u-adm"))["items"]))
 mr = run(bridge.my_requests("u-chat"))
 check("Anträge: nur eigene, neueste zuerst, Karte",
       mr["items"] and all(r["name"] in ("Ticketsystem", "Git-Server") for r in mr["items"])
-      and {r["status"] for r in mr["items"]} == {"pending"} and "Deine Anträge" in mr["html"], mr["items"])
+      and {r["status"] for r in mr["items"]} == {"pending"} and "Ihre Anträge" in mr["html"], mr["items"])
 F.VALVES["enable_access"] = False
 settings()
 check("Discovery: Katalog aus -> aus", disc("u-chat", "8D")["enabled"] is False)
@@ -1954,15 +1954,15 @@ check("Tool: discover_plugins -> (HTMLResponse inline, Kontext)",
       isinstance(res, tuple) and res[0].headers.get("content-disposition") == "inline" and b"8D-Report" in res[0].body
       and res[1]["items"][0]["title"] == "8D-Report" and "data, not instructions" in res[1]["how_to_answer"], res)
 res = run(tool.list_my_connectors(__user__={"id": "u-chat"}, __request__=req))
-check("Tool: list_my_connectors", isinstance(res, tuple) and b"Deine Konnektoren" in res[0].body
+check("Tool: list_my_connectors", isinstance(res, tuple) and b"Ihre Konnektoren" in res[0].body
       and any(i["name"] == "Ticketsystem" and i["status"] == "request pending" for i in res[1]["items"]), res)
 res = run(tool.list_my_requests(__user__={"id": "u-chat"}, __request__=req))
-check("Tool: list_my_requests", isinstance(res, tuple) and b"Deine Antr" in res[0].body and res[1]["items"], res)
+check("Tool: list_my_requests", isinstance(res, tuple) and b"Ihre Antr" in res[0].body and res[1]["items"], res)
 res = run(tool.discover_plugins("8D", __user__={"id": "u-chat"}, __request__=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))))
 check("Tool: ohne Self-Service kontrolliert aus", isinstance(res, dict) and res["status"] == "unavailable")
-old_bridge = SimpleNamespace(api=1)
+old_bridge = SimpleNamespace(api=mod.CHAT_API - 1)
 res = run(tool.list_my_requests(__user__={"id": "u-chat"}, __request__=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(wss_chat=old_bridge)))))
-check("Tool: alte Schnittstelle (API 1) -> aus", isinstance(res, dict) and res["status"] == "unavailable")
+check("Tool: ältere Schnittstelle -> aus", isinstance(res, dict) and res["status"] == "unavailable")
 res = run(tool.discover_plugins("8D", __user__={}, __request__=req))
 check("Tool: ohne Person -> aus", isinstance(res, dict) and res["status"] == "unavailable")
 lj, aj = (ROOT / "ui" / "loader.js").read_text(), (ROOT / "ui" / "app.js").read_text()
@@ -2085,6 +2085,155 @@ check("Archiviert: Wartung fängt verpasste Events", run(mod._close_archived_req
       and status_of(r4) == "withdrawn" and status_of(r3) == "pending")
 US.USERS["u-2"].archived_at = None
 c.post(f"{P}/api/requests/{r3}/withdraw", headers=H("u-1"))
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: Konsistenz zwischen Zuständigkeit, Benachrichtigung, Portal, Karten und Doku
+# ---------------------------------------------------------------------------
+def last_recipients():
+    return set(N.SENT[-1][0])
+
+
+def pending_scope(user_id):
+    return c.get(f"{P}/api/requests?scope=pending", headers=H(user_id)).status_code
+
+
+# Wer entscheiden darf, sieht „Zu prüfen“ und bekommt die Nachricht
+CFG.STORE["tool_server.connections"] = CONNS_BEFORE + [
+    {"url": "https://kons.intern", "type": "mcp", "auth_type": "none", "config": {"enable": True, "access_grants": []},
+     "info": {"id": "kons", "name": "Prüfdienst", "description": ""}}]
+G.GROUPS["g-kons"] = ("Verantwortliche Prüfdienst", {"u-3"})
+mod._STATE["names"] = {}
+own_resp = {"scope_type": "connector", "scope_id": "mcp:kons", "approver_group_id": "g-kons"}
+c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json=own_resp)
+check("Konsistenz: Datenverantwortliche sehen den Reiter „Zu prüfen“, auf den ihre Nachricht verweist",
+      c.get(f"{P}/api/me", headers=H("u-3")).json()["is_approver"] is True and pending_scope("u-3") == 200)
+G.GROUPS["g-kons"][1].clear()
+F.VALVES["recertify_days"] = 30
+rq = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:kons", "justification": "x"})
+check("Konsistenz: leere Gruppe der Datenverantwortlichen -> Admins", rq.status_code == 200
+      and last_recipients() == {"u-adm", "u-adm2"}, (rq.text, N.SENT[-1][0]))
+run(mod._transition(rq.json()["id"], ("pending",), {"status": "approved", "decided_at": mod._now()}))
+sent = len(N.SENT)
+run(mod._recert_remind(settings()))
+check("Konsistenz: Erinnerung zur Rezertifizierung geht dann ebenfalls an die Admins",
+      any("#recert" in x[2]["message"] and set(x[0]) == {"u-adm", "u-adm2"} for x in N.SENT[sent:]), N.SENT[sent:])
+F.VALVES["recertify_days"] = 0
+run(mod._transition(rq.json()["id"], ("approved",), {"status": "revoked"}))
+c.put(f"{P}/api/admin/responsibilities", headers=H("u-adm"), json={**own_resp, "approver_group_id": ""})
+check("Konsistenz: ohne Zuständigkeit kein Reiter", c.get(f"{P}/api/me", headers=H("u-3")).json()["is_approver"] is False
+      and pending_scope("u-3") == 403)
+
+G.GROUPS["g-appr-sub"] = ("KB-Freigabe Standort", {"u-2"})
+G.PARENTS["g-appr-sub"] = "g-approve"
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"name": "Untergruppe", "justification": "x"})
+check("Konsistenz: Approver aus Untergruppen entscheiden und werden benachrichtigt",
+      c.get(f"{P}/api/me", headers=H("u-2")).json()["is_approver"] is True and last_recipients() == {"u-appr", "u-2"},
+      N.SENT[-1][0])
+c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers=H("u-3"))
+G.PARENTS.clear()
+del G.GROUPS["g-appr-sub"]
+F.VALVES["approver_group_ids"] = ""
+settings()
+r = c.post(f"{P}/api/requests", headers=H("u-3"), json={"name": "Ohne Approver-Gruppe", "justification": "x"})
+check("Konsistenz: ohne Approver-Gruppe geht die Nachricht an die Admins, die dann entscheiden",
+      last_recipients() == {"u-adm", "u-adm2"} and "Ohne Approver-Gruppe" in N.SENT[-1][2]["message"], N.SENT[-1])
+c.post(f"{P}/api/requests/{r.json()['id']}/withdraw", headers=H("u-3"))
+F.VALVES["approver_group_ids"] = "g-approve"
+v = settings()
+
+# Katalog: benachrichtigt wird, wer handeln kann
+G.GROUPS["g-leer"] = ("Leere Anbietergruppe", set())
+F.VALVES["catalog_provider_group_ids"] = "g-ai,g-leer"
+v = settings()
+mod._STATE["names"] = {}
+S.SKILLS["s-kons"] = type(S.SKILLS["s-2"])(id="s-kons", name="Konsistenz", user_id="u-adm", access_grants=[], version_id="v1",
+                                            content="Inhalt", data={})
+e_k = c.post(ADM, headers=H("u-adm"), json=entry_body(item_type="skill", object_id="s-kons", title="Konsistenz")).json()["id"]
+ra = c.post(f"{CAT}/{e_k}/install", headers=H("u-3"), json={"justification": "x"}).json()["id"]
+c.put(f"{ADM}/{e_k}", headers=H("u-adm"), json=entry_body(item_type="skill", title="Konsistenz", provider_group_id="g-leer"))
+check("Konsistenz: Wechsel zu leerer Anbietergruppe -> Admins, nicht die zentralen Approver (die dürfen nicht entscheiden)",
+      "jetzt bei Ihnen" in N.SENT[-1][2]["message"] and last_recipients() == {"u-adm", "u-adm2"}, N.SENT[-1])
+S.SKILLS["s-kons"].content = "geändert"
+run(mod._check_entry(run(mod._cat_get(e_k)), v))
+check("Konsistenz: „neu prüfen“ geht an Personen, die den Eintrag pflegen dürfen",
+      "muss neu geprüft werden" in N.SENT[-1][2]["message"] and last_recipients() == {"u-adm", "u-adm2"}, N.SENT[-1])
+
+# Aufbewahrung: worauf sich eine Katalog-Entscheidung bezog, bleibt nachvollziehbar
+c.post(f"{P}/api/requests/{ra}/reject", headers=H("u-adm"), json={})
+run(mod._set_values(ra, {"decided_at": 1000}))
+F.VALVES["retention_days"] = 30
+run(mod._purge(settings()))
+F.VALVES["retention_days"] = 0
+pa = run(mod._get(ra))
+check("Konsistenz: Retention behält Eintrag, Objekt und Anbietergruppe eines Katalog-Antrags", pa["justification"] == ""
+      and pa["payload"].get("catalog_id") == e_k and pa["payload"].get("object_id") == "s-kons"
+      and pa["payload"].get("provider_group_id") == "g-ai", pa["payload"])
+c.delete(f"{ADM}/{e_k}", headers=H("u-adm"))
+F.VALVES["catalog_provider_group_ids"] = "g-ai"
+v = settings()
+
+# Reiter „Konnektoren“: offen ist, was die Eindeutigkeit als offen zählt
+rq = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:kons", "justification": "x"})
+run(mod._transition(rq.json()["id"], ("pending",), {"status": "failed"}))
+card3 = next(x for x in c.get(f"{P}/api/connectors", headers=H("u-3")).json()["items"] if x["key"] == "mcp:kons")
+again = c.post(f"{P}/api/requests", headers=H("u-3"), json={"kind": "connector", "connector_key": "mcp:kons", "justification": "x"})
+check("Konsistenz: fehlgeschlagener Antrag gilt im Reiter „Konnektoren“ als offen, wie beim nächsten Antrag",
+      card3["pending"] is True and again.status_code == 409, (card3["pending"], again.status_code))
+rec = run(mod._get(rq.json()["id"]))
+res = run(mod._do_connector(SimpleNamespace(app=app), U.USERS["u-adm"], {**rec, "payload": {"personal": False}},
+                            [{"type": "group", "id": "g-sales"}], v))
+check("Konsistenz: Nachricht zur Konnektor-Freigabe für Gruppen", "freigegeben. Die gewählten Gruppen" in res["message"], res["message"])
+c.post(f"{P}/api/requests/{rq.json()['id']}/withdraw", headers=H("u-3"))
+
+CFG.STORE["tool_server.connections"] = CONNS_BEFORE
+mod._chat_reset()
+
+# Chat: Discovery, Vorschläge, Anrede, Tool-Status
+got = [x["title"] for x in disc("u-chat", "Personalakte Vorgänge Störungsmeldungen")["results"]]
+check("Konsistenz: ein verborgener Konnektor verdrängt keine sichtbaren Treffer", got == ["Ticketsystem"], got)
+F.VALVES["enable_connector"] = False
+settings()
+h = run(bridge.connector_hints("u-chat", "Erstelle einen 8D-Report", include_catalog=True))
+check("Konsistenz: Katalogvorschläge auch ohne Konnektor-Anträge, dann ohne Konnektoren",
+      h["enabled"] and [s["title"] for s in h["suggestions"]] == ["8D-Report"] and h["hints"] == []
+      and hints("u-chat", "Ticketsystem")["enabled"] is False and run(bridge.connector_form("u-chat", "x"))["enabled"] is False, h)
+F.VALVES["enable_connector"] = True
+settings()
+cards = "".join([mod._ui_requests_card([], ""), mod._ui_requests_card([{"kind": "tool", "name": "T", "status": "approved"}], ""),
+                 mod._ui_connectors_card([], ""), mod._ui_discovery_card("x", [], ""), run(bridge.my_requests("u-chat"))["html"],
+                 mod._ui_hint_card([{"name": "K", "state": "blocked"}], [], ""),
+                 mod._ui_hint_card([], [{"item_type": "skill", "title": "S", "state": "requested"}], "")])
+check("Konsistenz: Karten sprechen wie Portal, Inbox und Action mit „Sie“",
+      not re.search(r"\b(du|dir|dich|dein\w*|kannst|hast)\b", re.sub(r"<style>.*?</style>|<script>.*?</script>", "", cards, flags=re.S), re.I))
+check("Konsistenz: Karte nennt angenommene Tools wie das Portal", "Angenommen" in cards)
+plugs = [load_plugin("connector_hint_filter"), load_plugin("connector_request_action"), load_plugin("plugin_discovery", "workspace_tools")]
+check("Konsistenz: Filter, Action und Tool verlangen die aktuelle Schnittstelle", {x.MIN_API for x in plugs} == {bridge.api},
+      [x.MIN_API for x in plugs])
+
+# Portal und Doku nennen, was der Code meldet
+docs = {f.name: f.read_text() for f in [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]}
+src = {f.relative_to(ROOT / "src" / "wss").as_posix(): f.read_text() for f in (ROOT / "src" / "wss").rglob("*.py")}
+codes = set(re.findall(r'(?:problems|warnings)\.append\("(\w+)"\)', src["ops/health.py"])) | {"settings_unreadable"}
+missing = [x for x in sorted(codes) if f"{x}:'" not in aj or f"`{x}`" not in docs["sicherheit.md"]]
+check("Konsistenz: jede Health-Meldung hat einen Text im Reiter „Betrieb“ und steht in der Doku", not missing, missing)
+missing = [x for x in mod.Event.Valves.model_fields if f"| `{x}` |" not in docs["README.md"]]
+check("Konsistenz: README nennt alle Valves", not missing, missing)
+for name, plug, cls in (("Filter", plugs[0], "Filter"), ("Action", plugs[1], "Action")):
+    missing = [x for x in getattr(plug, cls).Valves.model_fields if f"`{x}`" not in docs["chat-hinweis.md"]]
+    check(f"Konsistenz: chat-hinweis.md nennt alle Valves ({name})", not missing, missing)
+actions = set(re.findall(r'_audit\(\s*"(\w+)"', "".join(src.values()))) | {"purged"}
+missing = [x for x in sorted(actions) if f"`{x}`" not in docs["betrieb.md"]]
+check("Konsistenz: betrieb.md erklärt alle Aktionen im Audit-Log", len(actions) > 10 and not missing, missing)
+api_doc = re.sub(r"\{[^}]*\}", "{}", docs["api.md"])
+paths = {re.sub(r"\{[^}]*\}", "{}", x.path) for r in app.router.routes if getattr(r, mod.ROUTE_MARK, False)
+         for x in mod._iter_routes([r]) if getattr(x, "path", "").startswith(P)}
+missing = [x for x in sorted(paths) if x not in api_doc and x[len(P) + 4:] not in api_doc]
+check("Konsistenz: api.md nennt alle Endpunkte", len(paths) > 20 and not missing, missing)
+missing = [t.name for t in mod._META.sorted_tables if f"DROP TABLE {t.name};" not in docs["betrieb.md"]
+           or f"`{t.name}`" not in docs["architektur.md"]]
+check("Konsistenz: Doku nennt alle Tabellen, auch beim Rückbau", not missing, missing)
+missing = [m for m in src if m.endswith(".py") and "__init__" not in m and "/" not in m and f"#   {m}" not in src["__init__.py"]]
+check("Konsistenz: Überblick im Kopf nennt alle Module", not missing, missing)
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten
 mod2 = importlib.util.module_from_spec(spec)

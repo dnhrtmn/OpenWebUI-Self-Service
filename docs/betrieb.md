@@ -9,10 +9,10 @@
 | Valves ändern | Jede Replica liest die Valves bei Bedarf aus der Datenbank (Cache 15 s), wirkt also überall innerhalb von 15 s. Ausnahme: `route_prefix` (Neustart). |
 | Function deaktivieren | Jede Replica prüft den Aktiv-Status aus der Datenbank (Cache 15 s): API antwortet `404`, der Guard blockiert weiter (fail-closed, ab 0.7). Die Routen selbst verschwinden erst beim Neustart. |
 | Gleichzeitige Freigabe | Atomarer Statuswechsel in der Datenbank, genau ein Aufruf gewinnt, die anderen erhalten `409` |
-| Tool-Freigabe | Der native Handler legt das Tool an und lädt das Modul auf der Replica, die die Freigabe verarbeitet. Die anderen Replicas laden es wie jedes Tool beim ersten Gebrauch aus der Datenbank. |
+| Tool-Annahme | Ändert nur den Status in der Datenbank. Ab 1.0 wird kein Tool angelegt und kein Code geladen. |
 | Konnektor-Freigabe | Schreibt `tool_server.connections` in der Datenbank. Open WebUI liest die Liste bei jeder Zugriffsprüfung neu, die Freigabe wirkt sofort auf allen Replicas. |
 | Gleichzeitige Anträge | Limit und Eindeutigkeit prüft eine Transaktion mit `pg_advisory_xact_lock` je Person, partielle Unique-Indizes fangen den Rest ab (ab 0.7) |
-| Hintergrund-Task | Läuft auf jeder Replica: alle 10 Minuten Abgleich hängender Freigaben, stündlich Drift-Erkennung, Konnektor-Abgleich, Compliance-Check. Meldungen gehen trotzdem nur einmal raus (Tabelle `selfservice_state`). |
+| Hintergrund-Task | Läuft auf jeder Replica: jede Minute der Block in `static/loader.js`, alle 10 Minuten Abgleich hängender Freigaben und Entzüge, stündlich der Rest (siehe [Wartung](#wartung)). Meldungen gehen trotzdem nur einmal raus (Tabelle `selfservice_state`). |
 | Rate-Limit | Mit Redis (`app.state.redis` von Open WebUI) über alle Replicas, sonst je Replica |
 
 Redis ist für die Function nicht nötig, wird für das Rate-Limit aber genutzt, wenn Open WebUI es verwendet.
@@ -125,6 +125,8 @@ Von 1.0.0 aus:
 4. **Abmeldung bei Inaktivität:** Mit `BROWSER_SESSION_IDLE_TIMEOUT` meldet das Portal Eingaben als Aktivität, Arbeit im Overlay meldet also niemanden ab.
 5. **Compliance-Check:** Er kennt jetzt die Rechte aus Open WebUI 0.14.1 (`features.tether`, `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts`). Gemeldet werden sie nur, wenn die Funktion global an ist (`ENABLE_TETHER`, `ENABLE_CANVAS`, `ENABLE_ARTIFACTS`). Bewusst freigegebene Rechte trägt man im neuen Valve `policy_exempt_permissions` ein.
 6. **Archivierte Konten:** Offene Anträge archivierter Personen werden beim Event `user.archived` zurückgezogen (Begründung „Konto archiviert“), die stündliche Wartung fängt verpasste Events ab. Archivierte zählen nicht mehr als Prüfende, damit der Rückfall auf die Admins greift.
+7. **Benachrichtigungen:** Mitglieder von Untergruppen bekommen jetzt Nachrichten, wenn sie entscheiden dürfen. Ist für einen Antrag sonst niemand zuständig, geht die Nachricht an die Admins. Datenverantwortliche sehen den Reiter „Zu prüfen“.
+8. **Chat:** Filter, Action und Tool verlangen API 3. Mit älterer Event-Function bleibt der Filter still, Action und Tool melden, dass der Self-Service nicht erreichbar ist. Health meldet `"chat": {"registered": true, "api": 3}`.
 
 ## Migrationen ohne DDL zur Laufzeit
 
@@ -141,7 +143,8 @@ Bei jedem Update der Function das Skript aus der neuen Version erneut einspielen
 Jede Replica führt die Wartung selbst aus (jede Minute die Seitenleiste, alle 10 Minuten Abgleich, stündlich der Rest). Sofort ausführen: Reiter „Betrieb“ → „Wartung jetzt ausführen“ oder `POST /self-service/api/admin/maintenance`. Die Antwort zählt, was passiert ist:
 
 ```json
-{"reconciled": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0, "purged": 12, "archived_closed": 0}
+{"reconciled": 0, "revocations_resumed": 0, "drift": 0, "connector_missing": 0, "recert_reminders": 1, "policy_violations": 0,
+ "purged": 12, "archived_closed": 0, "catalog_review": 0}
 ```
 
 ## Katalog „Plugins“ (ab 2.0)
@@ -152,7 +155,7 @@ Der Katalog zeigt geprüfte Objekte, die es in Open WebUI schon gibt: Modelle, S
 - **Was aufgenommen werden kann:** Modelle, Skills und Tools im Besitz von Admins oder des Veröffentlichungskontos (`publisher_user_id`); eigene Modelle laufen vorher über „Modell freigeben“, Skills über „Skill einreichen“. Prompt-Vorlagen von Admins oder eigene. Wissensdatenbanken nehmen ihre Owner oder Admins auf. Konnektoren Admins oder die Datenverantwortlichen (Zuständigkeit je Konnektor), nur wenn Anträge für den Konnektor erlaubt und er nicht verborgen ist.
 - **Wer entscheidet:** die aktuelle Anbietergruppe des Eintrags, dazu Admins. Gilt auch für Anträge, die vor einem Wechsel der Gruppe gestellt wurden; die neue Gruppe bekommt dann eine Nachricht. Einträge ohne Anbietergruppe (nur Admins können das so anlegen) oder mit einer Gruppe, die nicht mehr in `catalog_provider_group_ids` steht, entscheiden die zentralen Approver. Konnektoren entscheiden weiter die Zuständigen wie im Reiter „Konnektoren“.
 - **Sichtbarkeit ist eine Grenze:** Nutzer:innen sehen veröffentlichte Einträge für alle oder für eine ihrer Gruppen. Für Gruppen beantragen lässt sich ein Eintrag nur für Gruppen aus seiner Sichtbarkeit, für Teams nur, wenn er für alle sichtbar ist. Entwürfe und abgekündigte Einträge sehen nur Anbieter und Admins. Wird ein Eintrag nach dem Antrag abgekündigt, zurückgezogen, eingeschränkt oder für die Person unsichtbar, lässt sich der Antrag nur noch ablehnen (bzw. die betroffene Zielgruppe abwählen).
-- **Geprüfter Stand („neu prüfen“):** Beim Anlegen speichert der Eintrag Owner und Fingerabdruck des Objekts. Ändert sich ein Modell, Skill, Tool oder eine Prompt-Vorlage danach, wechselt ein Modell, Skill oder Tool zu einem anderen Owner als Admins oder dem Veröffentlichungskonto, wechselt der Owner einer Prompt-Vorlage oder Wissensdatenbank, wird ein Konnektor deaktiviert oder für Anträge gesperrt, dann markiert die Function den Eintrag (beim Ansehen, Hinzufügen, Freigeben oder stündlich), blendet ihn aus und benachrichtigt die Anbietergruppe. Wieder sichtbar wird er, wenn jemand, der das Objekt aufnehmen darf, es prüft und mit dem Haken „Objekt erneut geprüft“ speichert. Erteilte Zugriffe bleiben in dieser Zeit bestehen.
+- **Geprüfter Stand („neu prüfen“):** Beim Anlegen speichert der Eintrag Owner und Fingerabdruck des Objekts. Ändert sich ein Modell, Skill, Tool oder eine Prompt-Vorlage danach, wechselt ein Modell, Skill oder Tool zu einem anderen Owner als Admins oder dem Veröffentlichungskonto, wechselt der Owner einer Prompt-Vorlage oder Wissensdatenbank, wird ein Konnektor deaktiviert oder für Anträge gesperrt, dann markiert die Function den Eintrag (beim Ansehen, Hinzufügen, Freigeben oder stündlich), blendet ihn aus und benachrichtigt die Anbietergruppe (ohne Gruppe oder Mitglieder die Admins). Wieder sichtbar wird er, wenn jemand, der das Objekt aufnehmen darf, es prüft und mit dem Haken „Objekt erneut geprüft“ speichert. Erteilte Zugriffe bleiben in dieser Zeit bestehen.
 - **Löschen** entfernt nur den Eintrag. Erteilte Zugriffe bleiben, sie stehen weiter in den Rechten des Objekts.
 - **Ausschalten:** `enable_access` aus blendet Reiter und API aus (`403`), bestehende Zugriffe bleiben.
 - **Prüfen, wer Zugriff hat:** wie bisher in den Zugriffsrechten des Objekts in Open WebUI; jeder Zugriff aus dem Katalog ist zusätzlich ein Antrag mit Status `approved` (Quelle `catalog`) im Audit-Log.
@@ -166,7 +169,7 @@ Mit dem Valve `sidebar_enabled` erscheint in der Seitenleiste von Open WebUI ein
 - **Wer den Eintrag sieht:** alle Angemeldeten, für die `/self-service/api/sidebar` antwortet. Portal aus, Function inaktiv oder `sidebar_enabled` aus blenden den Eintrag aus, auch wenn der Block noch in der Datei steht.
 - **Mehrere Replicas:** Jede Replica hat ihr eigenes Static-Verzeichnis. Die Function schreibt beim Start, bei Änderungen an der Function und jede Minute im Wartungs-Task. Ein Valve-Wechsel erreicht die anderen Replicas deshalb nach spätestens einer Minute. Gemessen auf zwei Replicas: Nach dem Deaktivieren war der Eintrag auf der auslösenden Replica sofort weg, auf der anderen nach unter 75 Sekunden.
 - **Einbetten verboten:** Setzt der Betrieb `XFRAME_OPTIONS=DENY` oder eine CSP mit `frame-ancestors 'none'` für Open WebUI, öffnet der Eintrag das Portal als eigene Seite statt als Overlay.
-- **Voraussetzung:** ein beschreibbares Static-Verzeichnis (`STATIC_DIR`, im Image standardmäßig `/app/backend/open_webui/static`). Prüfung: siehe Plan „Version 2: Integrierter Marktplatz“. Ist es schreibgeschützt, läuft das Portal weiter, Health meldet die Warnung `sidebar_not_installed` und der Admin-Status unter `sidebar.error` den Grund.
+- **Voraussetzung:** ein beschreibbares Static-Verzeichnis (`STATIC_DIR`, im Image standardmäßig `/app/backend/open_webui/static`). Ist es schreibgeschützt, läuft das Portal weiter, Health meldet die Warnung `sidebar_not_installed` und der Admin-Status unter `sidebar.error` den Grund.
 - **Abschalten:** Valve aus oder Function deaktivieren entfernt den Block. Nach einem Neustart von Open WebUI ist `loader.js` ohnehin wieder im Auslieferungszustand.
 
 ## Upgrades von Open WebUI
@@ -192,12 +195,14 @@ AUDIT {"component": "workspace_self_service", "action": "approved", "kind": "too
 
 | `action` | Auslöser |
 |---|---|
-| `submitted` | Antrag über das Portal oder den abgefangenen nativen Dialog |
-| `approved` | Freigabe erfolgreich (Wissensdatenbank angelegt, Freigabe gesetzt, Skill veröffentlicht; Tool ab 1.0 angenommen, nicht installiert) |
+| `submitted` | Antrag über das Portal, den abgefangenen nativen Dialog, den Katalog oder den Button im Chat |
+| `approved` | Freigabe erfolgreich (Wissensdatenbank angelegt, Freigabe oder Zugriff gesetzt, Skill veröffentlicht; Tool ab 1.0 angenommen, nicht installiert) |
 | `rejected` | Ablehnung |
-| `withdrawn` | Antragsteller:in hat zurückgezogen |
+| `withdrawn` | Antragsteller:in hat zurückgezogen, ab 2.1.1 auch bei archiviertem Konto (`reason`: `user_archived`) |
 | `failed` | Ausführung der Freigabe fehlgeschlagen (mit `detail`) |
 | `connector_meta` | Admin hat Katalogangaben gespeichert |
+| `catalog_publish` | Katalogeintrag angelegt oder geändert (`change`, `before`, `reconfirmed`, `visibility`, `version`) |
+| `catalog_delete` | Katalogeintrag gelöscht |
 | `connector_write` | vor dem Schreiben einer Konnektor-Freigabe bzw. eines Entzugs: `grants_before`, `grants_added` bzw. `grants_removed`, `list_sha256_before`, `list_sha256_after` |
 | `reconciled_approved`, `reconciled_failed` | Abgleich einer unterbrochenen Freigabe |
 | `revoked_drift` | Freigabe nach Änderung des Objekts entzogen (`revoked` = entzogene Grants) |
@@ -262,10 +267,10 @@ Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<strin
 |---|---|---|
 | Portal zeigt die normale Open-WebUI-Oberfläche oder „Seite nicht gefunden“ | Routen auf dieser Replica noch nicht eingehängt | Log auf `bereit unter` prüfen, Replica neu starten |
 | Portal leitet auf `/` um | nicht angemeldet, Rolle `pending` oder Function deaktiviert | Anmeldung, Rolle bzw. Aktiv-Status prüfen |
-| Reiter „Zu prüfen“ fehlt | weder Approver noch Admin | `approver_group_ids` (IDs, keine Namen!) bzw. `admins_can_approve` prüfen |
+| Reiter „Zu prüfen“ fehlt | weder Approver, Fachbereich, Datenverantwortliche, Anbietergruppe noch Admin | `approver_group_ids` und `catalog_provider_group_ids` (IDs, keine Namen!), Zuständigkeiten im Reiter „Betrieb“ prüfen |
 | Approver sieht keine Tool- oder Skill-Einreichungen | gewollt: Tools und Skills prüfen nur Admins | – |
 | Admin sieht keine Wissensdatenbank- und Freigabe-Anträge | `admins_can_approve` aus | Valve einschalten oder Admin in die Approver-Gruppe aufnehmen |
-| Keine Inbox-Nachrichten | `ENABLE_NOTIFICATIONS` aus, `notify_inbox` aus oder Empfänger nicht in einer Approver-Gruppe | Einstellungen prüfen. Tool-Einreichungen gehen an alle Admins. |
+| Keine Inbox-Nachrichten | `ENABLE_NOTIFICATIONS` aus, `notify_inbox` aus oder Empfänger nicht zuständig | Einstellungen prüfen. Tool-Einreichungen gehen an alle Admins. |
 | Approver landet im nativen Dialog bei „Antrag eingereicht“ | Approver-Status nicht erkannt | `approver_group_ids` prüfen |
 | Pflegende dürfen nativ anlegen | KB-Pflege hängt unter KB-Freigabe (Untergruppe zählt als Mitglied) | Gruppen nebeneinander anordnen |
 | „Modell freigeben“ zeigt keine Einträge | Person besitzt keine Workspace-Modelle (oder ist nicht in der Modell-Autorengruppe) | – |
@@ -274,8 +279,7 @@ Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<strin
 | `409` bei Skill-Einreichung | Skill-ID oder Name vergeben bzw. schon eingereicht | andere ID bzw. anderen Namen wählen |
 | Normale Nutzer:innen können Skills im Chat anlegen | `workspace.skills` oder `workspace.skills_import` über Standardrechte oder eine Gruppe aktiv | Rechte nur der Skill-Autorengruppe geben |
 | Nutzer:innen können Modelle trotzdem selbst teilen | `sharing.models`/`sharing.skills` über Standardrechte oder eine Gruppe aktiv | Sharing-Rechte überall außer bei Admins ausschalten |
-| `409` bei Tool-Einreichung | Tool-ID vergeben oder schon eingereicht | andere ID wählen |
-| Tool-Freigabe endet mit „Anlage fehlgeschlagen: …“ | Modul lädt nicht (Importfehler, fehlende Pakete, pip offline) | Ursache in der Meldung und im Log, Paket bereitstellen, erneut freigeben oder ablehnen |
+| `409` bei Tool-Einreichung | für diese Tool-ID läuft schon eine Einreichung | Entscheidung abwarten oder andere ID wählen |
 | Skill-Freigabe endet mit „Anlage fehlgeschlagen: …“ | ID oder Name inzwischen vergeben, ungültige Datei | Antrag ablehnen und mit anderer ID/anderem Namen neu einreichen lassen |
 | Freigabe endet mit `409` „existiert nicht mehr“ / „nicht mehr Owner“ | Modell/Skill gelöscht oder Owner gewechselt | Antrag ablehnen, ggf. neu stellen lassen |
 | `429 Zu viele offene Anträge` | Limit erreicht (alle Arten zusammen, inklusive fehlgeschlagener) | Entscheidung abwarten oder `max_open_requests_per_user` erhöhen |
@@ -285,8 +289,9 @@ Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<strin
 | Konnektor steht auf „nutzbar“, im Chat passiert nichts | Eigene OAuth-Anmeldung beim Dienst fehlt, oder der Tool-Server ist nicht erreichbar | Im Chat beim Konnektor anmelden, Log auf `Access denied`/Verbindungsfehler prüfen |
 | Konnektor fehlt im Katalog | deaktiviert, verborgen oder Valve `enable_connector` aus | Admin-Ansicht im Portal prüfen |
 | Nicht-Admins erhalten `503` beim Anlegen einer Wissensdatenbank | Guard kann Valves oder Gruppen nicht lesen (Datenbank) | Log auf `Guard ohne Entscheidungsgrundlage` prüfen |
-| Health meldet `valves_invalid` | gespeicherte Valves passen nicht zum Schema (z. B. Text statt Zahl) | Valves korrigieren; bis dahin gelten Standardwerte, Guard im Modus `block` |
+| Health meldet `valves_invalid` | gespeicherte Valves passen nicht zum Schema (z. B. Text statt Zahl) | Valves korrigieren; bis dahin ist das Portal aus und der Guard blockiert |
 | Freigabe endet mit `400` „Bitte bestätigen …“ | Skill-Freigaben brauchen die Bestätigung | Haken in der Prüfkarte setzen |
+| Health-Warnung `sidebar_not_installed` | Static-Verzeichnis fehlt oder ist schreibgeschützt | Grund im Admin-Status unter `sidebar.error`, siehe [Seitenleiste](#seitenleiste-plugins-ab-20) |
 | Health-Warnung `revocation_stuck` | Entzug hängt auf `revoking`, auch die Wartung konnte ihn nicht abschließen (z. B. Datenbank nicht erreichbar) | Log `Entzug … nicht fortgesetzt` prüfen, Ursache beheben, `POST /api/admin/maintenance` |
 | Prüfkarte zeigt „Freigabe unterbrochen“ | Replica während der Freigabe abgebrochen, der Abgleich fand kein Ergebnis | Ist-Zustand in Open WebUI prüfen, dann erneut freigeben oder ablehnen. Es gibt keinen automatischen Neuversuch. |
 | Freigabe endet mit `409` „nicht mehr Mitglied in …“ | Antragsteller:in hat die Gruppe verlassen | Zielgruppe in der Prüfkarte abwählen oder ablehnen |
@@ -305,9 +310,9 @@ Tracebacks aus der Function zeigen Zeilen der eingespielten Datei (`File "<strin
 
 ## Rückbau
 
-1. `guard_native_create` ausschalten und speichern, 15 Sekunden warten. Ab jetzt gilt das native Verhalten beim Anlegen von Wissensdatenbanken. Ohne diesen Schritt blockiert der Guard bis zum Neustart weiter (fail-closed).
+1. Filter, Action und Tool aus dem Chat entfernen. `guard_native_create`, `sidebar_enabled` und `chat_links` ausschalten und speichern, eine Minute warten, damit jede Replica den Block aus `static/loader.js` entfernt. Ab jetzt gilt das native Verhalten beim Anlegen von Wissensdatenbanken. Ohne diesen Schritt blockiert der Guard bis zum Neustart weiter (fail-closed).
 2. Function deaktivieren. Die API antwortet ab sofort `404`.
 3. Healthcheck auf `/self-service/api/health` aus Load Balancer und Quadlet entfernen.
 4. Function löschen und alle Replicas neu starten, damit die Routen verschwinden.
-5. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`, `DROP TABLE selfservice_connector_meta;`, `DROP TABLE selfservice_state;` und `DROP TABLE selfservice_responsibility;`. Veröffentlichte Modellkopien (`…-freigabe`) bleiben als normale Modelle bestehen.
-6. Angelegte Wissensdatenbanken, gesetzte Freigaben, bis 0.9 installierte Tools, veröffentlichte Skills und Konnektor-Zugriffe bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.
+5. Antragsdaten bei Bedarf sichern (inklusive Tool-Code für die Revision), dann optional `DROP TABLE kb_selfservice_request;`, `DROP TABLE selfservice_connector_meta;`, `DROP TABLE selfservice_state;`, `DROP TABLE selfservice_responsibility;` und `DROP TABLE selfservice_catalog;`. Veröffentlichte Modellkopien (`…-freigabe`) bleiben als normale Modelle bestehen.
+6. Angelegte Wissensdatenbanken, gesetzte Freigaben, bis 0.9 installierte Tools, veröffentlichte Skills, Konnektor-Zugriffe und Zugriffe aus dem Katalog bleiben erhalten, ebenso die Mitgliedschaften in KB-Pflege.
