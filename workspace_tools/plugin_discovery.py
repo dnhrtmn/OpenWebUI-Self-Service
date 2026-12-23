@@ -1,7 +1,7 @@
 """
 title: Plugin Discovery (Self-Service)
 author: dnhrtmn
-version: 1.0.0
+version: 1.1.0
 required_open_webui_version: 0.14.3
 description: Zeigt im Chat, was der Self-Service für die Person bereithält: passende Katalogeinträge, die eigenen Konnektoren und die eigenen Anträge, jeweils als Karte mit Weg ins Portal. Nur lesend. Braucht die Event-Function „Workspace Self-Service“ ab 2.1.0.
 """
@@ -69,13 +69,16 @@ class Tools:
         models, tools and prompt templates that fit a system name or business topic.
         Use it when the user asks what is available for a topic or department (e.g. "purchasing", "8D report",
         "GitHub pull requests"), or when the request needs a company system you have no tool for.
-        Do not use it for ordinary questions that need no company system.
+        Do not use it for ordinary questions that need no company system, or when the system prompt already
+        contains a <self_service_hint> that names the matching connector.
         :param query: Short system name or business topic in the user's language, e.g. "Einkauf" or "8D-Report".
         :param item_type: Optional filter: connector, skill, knowledge, model, tool or prompt. Empty for all.
         """
         bridge = _bridge(__request__)
         if bridge is None or not (__user__ or {}).get("id"):
             return _unavailable()
+        if not str(query or "").strip():  # ohne Suche käme eine beliebige Liste als Karte
+            return {"status": "error", "message": "Provide a system name or topic in 'query'."}
         try:
             found = await bridge.discover(__user__["id"], query, item_type, self.valves.max_results)
         except Exception as e:
@@ -90,8 +93,10 @@ class Tools:
 
     async def list_my_connectors(self, __user__: Optional[dict] = None, __request__=None):
         """
-        Show which company connectors the user can use now, has requested, can request, or cannot request.
-        Use it when the user asks which connectors, integrations or company systems are available to them.
+        Show the complete list of all company connectors with the user's access status.
+        Use it only when the user explicitly asks for an overview of their connectors, integrations or company
+        systems (e.g. "Which connectors can I use?"). Do not use it to find the right connector for a task or
+        when the user names a system or topic; use discover_plugins with that name or topic instead.
         """
         bridge = _bridge(__request__)
         if bridge is None or not (__user__ or {}).get("id"):

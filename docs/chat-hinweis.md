@@ -45,10 +45,12 @@ Ein Konnektor zählt nur, wenn er aktiv ist, die Person keinen Zugriff hat (`has
 
 | Grund | Wann | Stärke |
 |---|---|---|
-| `model` | Das gewählte Modell hat den Konnektor in `meta.toolIds`. | sicher |
 | `name` | Name, ID oder ein Suchbegriff der Admins steht als ganzes Wort in der Nachricht (`Git-Server`, `crm`, `YouTrack`). | sicher |
 | `catalog` | Titel oder Schlagwort eines Katalogeintrags, den die Person sehen darf. | sicher |
-| `description` | Mindestens `min_description_hits` (Standard 2) verschiedene Wörter aus der Beschreibung bzw. Kurzbeschreibung im Katalog. Vergleich über die ersten 6 Buchstaben (`Kundendaten` ~ `Kundendatenbank`), ohne Füllwörter. | Heuristik |
+| `description` | Mindestens `min_description_hits` (Standard 2) verschiedene Wörter aus der Beschreibung bzw. Kurzbeschreibung im Katalog. Vergleich über die ersten 6 Buchstaben (`Kundendaten` ~ `Kundendatenbank`), ohne Füllwörter. Entfällt, wenn ein anderer Konnektor beim Namen genannt ist. | Heuristik |
+| `model` | Das gewählte Modell hat den Konnektor in `meta.toolIds`, die Nachricht hat aber keinen Bezug zu ihm. | nur Hinweis an das Modell, **nie Karte** |
+
+**Gemeinsame Begriffe zählen nicht (ab 2.1.1).** Suchbegriffe und Beschreibungswörter, die mehr als zwei aktive Konnektoren teilen (`CHAT_COMMON`), und Katalog-Schlagworte an mehr als einem Konnektor unterscheiden nichts und lösen keinen Hinweis aus. Name, ID und Katalogtitel gelten immer.
 
 Groß- und Kleinschreibung, Umlaute (`ä` = `ae`) und Satzzeichen spielen keine Rolle. Kürzere Namen als 3 Zeichen und reine Füllwörter erkennt der Hinweis nicht.
 
@@ -80,7 +82,7 @@ Enthalten sind nur Name, Beschreibung, eigener Stand und die „Hinweise für Nu
 
 ## Die Karte
 
-Der Filter hängt die Karte mit dem Ereignis `embeds` an die Antwort, zu der die Nachricht gehört. Open WebUI speichert sie mit der Nachricht, sie bleibt nach dem Neuladen und erscheint **über** dem Antworttext (Position gibt Open WebUI vor). Karten gibt es nur bei Treffern in der aktuellen Nachricht; für Konnektoren, die nur im Modell hinterlegt sind, nur bei der ersten Nachricht eines Chats. Je Konnektor zeigt sie Name, Beschreibung und Stand: „Zugriff beantragen“, „Antrag läuft“ mit Link auf „Meine Anträge“ oder „Nicht beantragbar“ mit Grund.
+Der Filter hängt die Karte mit dem Ereignis `embeds` an die Antwort, zu der die Nachricht gehört. Open WebUI speichert sie mit der Nachricht, sie bleibt nach dem Neuladen und erscheint **über** dem Antworttext (Position gibt Open WebUI vor). Karten gibt es nur für Konnektoren mit Bezug zur aktuellen Nachricht. Konnektoren, die nur im Modell hinterlegt sind, kennt allein das Modell (bis 2.1.0 standen sie bei der ersten Nachricht auf der Karte). Je Konnektor zeigt sie Name, Beschreibung und Stand: „Zugriff beantragen“, „Antrag läuft“ mit Link auf „Meine Anträge“ oder „Nicht beantragbar“ mit Grund.
 
 **Warum ein Skript in der Seite?** Open WebUI rendert die Karte in einem abgeschotteten iframe (`sandbox` ohne `allow-same-origin` und ohne `allow-popups-to-escape-sandbox`). Ein normaler Link daraus öffnet einen Tab, der ebenfalls abgeschottet ist: Dort kann das Portal die Anmeldung nicht lesen und bleibt leer. Deshalb schickt die Karte beim Klick eine Nachricht (`wss-open` mit festem Ziel wie `#connectors/mcp:tickets`) an das Skript, das die Event-Function in `static/loader.js` schreibt. Das Skript öffnet das Portal als Overlay mit aufgeklapptem Antrag, genau wie der Eintrag in der Seitenleiste. Es nimmt nur Nachrichten von iframes in einer Chat-Antwort an und nur Ziele `#connectors[/Schlüssel]` und `#mine`. Auf `wss-ping` antwortet es mit dem Farbschema (hell/dunkel), damit die Karte zu Open WebUI passt.
 
@@ -116,7 +118,7 @@ Der Antrag läuft wie im Reiter „Konnektoren“: Art `connector`, Quelle `chat
 | `min_description_hits` | 2 | verschiedene Beschreibungswörter für einen Treffer |
 | `max_hints` | 3 | höchstens so viele Konnektoren je Nachricht |
 | `include_blocked` | an | auch Konnektoren ohne Antragsmöglichkeit nennen |
-| `card` | an | Karte an der Antwort (Treffer in der Nachricht; Modell-Treffer nur bei der ersten Nachricht eines Chats) |
+| `card` | an | Karte an der Antwort, nur für Treffer in der Nachricht |
 | `notify` | aus | zusätzlich ein Toast, gleiche Regeln |
 | `action_label` | leer | nur mit der Action: Name des Buttons, den der Hinweis nennt |
 | `portal_base_url` | leer | absolute Adresse für Links, sonst relativ |

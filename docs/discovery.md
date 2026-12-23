@@ -10,7 +10,7 @@ Das LLM erzeugt dabei weder HTML noch Links. Alle Karten rendert der Self-Servic
 |---|---|---|---|
 | Self-Service | `functions/workspace_self_service.py` | Event | Schnittstelle `app.state.wss_chat` (API 2): Discovery, eigene Konnektoren, eigene Anträge, Karten |
 | Plugin Discovery | `workspace_tools/plugin_discovery.py` | Tool | Drei Methoden für das Modell, Rückgabe Karte + Kontext |
-| Konnektor-Hinweis | `functions/connector_hint_filter.py` (1.2.0) | Filter | Konnektor-Hinweis wie bisher, dazu Katalogvorschläge; schaltet das Tool optional in jedem Chat zu |
+| Konnektor-Hinweis | `functions/connector_hint_filter.py` (1.3.0) | Filter | Konnektor-Hinweis wie bisher, dazu Katalogvorschläge; schaltet das Tool optional in jedem Chat zu |
 | Skript in der Seite | Block in `static/loader.js` (Valve `chat_links`) | von der Event-Function geschrieben | Öffnet auf Klick in einer Karte das Portal-Overlay an der richtigen Stelle |
 
 ## Was wann greift
@@ -23,11 +23,11 @@ Das LLM erzeugt dabei weder HTML noch Links. Alle Karten rendert der Self-Servic
 | „Prüfe meine offenen GitHub Pull Requests.“ | Filter (Name/Suchbegriff) | Konnektor nicht freigeschaltet, „Zugriff beantragen“ |
 | „Erstelle einen 8D-Report …“ | Filter (Katalogtitel) | Skill „8D-Report“, „Hinzufügen“ |
 
-Der Filter arbeitet ohne Modellaufruf und erkennt nur Namen: Konnektoren über Name, ID und Suchbegriffe, Katalogeinträge über ihren Titel. Themen wie „Einkauf“ sind Sache des Tools; so erscheinen Einträge nicht zweimal.
+Der Filter arbeitet ohne Modellaufruf und erkennt nur Namen: Konnektoren über Name, ID und Suchbegriffe, Katalogeinträge über ihren Titel. `list_my_connectors` zeigt immer die vollständige Liste; die Tool-Beschreibung erlaubt es dem Modell ab 1.1.0 nur bei einer ausdrücklichen Frage nach der Übersicht. Themen wie „Einkauf“ sind Sache des Tools; so erscheinen Einträge nicht zweimal.
 
 ## Discovery: Suche und Stand
 
-`discover_plugins(query, item_type)` durchsucht die für die Person sichtbaren, geprüften Katalogeinträge und Konnektoren ohne sichtbaren Eintrag. Punkte je Fundstelle (ganze Wörter, Umlaute gefaltet): Suchbegriff/Name eines Konnektors 100, Titel 80, Schlagwort 60, Kategorie 40, Wortanfang im Titel 30, im Schlagwort 20, in der Kurzbeschreibung 15 (je höchstens zweimal). Treffer ab 25 Punkten, höchstens 5 (Valve `max_results`, bis 10). Kein Embedding, kein zusätzlicher LLM-Aufruf.
+`discover_plugins(query, item_type)` durchsucht die für die Person sichtbaren, geprüften Katalogeinträge und Konnektoren ohne sichtbaren Eintrag. Punkte je Fundstelle (ganze Wörter, Umlaute gefaltet): Suchbegriff/Name eines Konnektors 100, Titel 80, Schlagwort 60, Kategorie 40, Wortanfang im Titel 30, im Schlagwort 20, in der Kurzbeschreibung 15 (je höchstens zweimal). Treffer ab 25 Punkten und mit mindestens der Hälfte der Punkte des besten Treffers, höchstens 5 (Valve `max_results`, bis 10). Kein Embedding, kein zusätzlicher LLM-Aufruf.
 
 | Stand | Bedeutung | Knopf |
 |---|---|---|
@@ -43,7 +43,7 @@ Ziele sind nur Portal-Anker: `#plugins/<Eintrag>` (Details mit Formular „Hinzu
 1. Self-Service auf 2.1.0 aktualisieren, alle Replicas neu starten. Health: `"chat": {"registered": true, "api": 2}`.
 2. Valve `chat_links` an (oder `sidebar_enabled`), sonst öffnen Klicks in Karten das Portal nicht.
 3. `workspace_tools/plugin_discovery.py` unter Arbeitsbereich → Tools einspielen, ID `wss_plugin_discovery`, Lesezugriff für alle.
-4. Filter `functions/connector_hint_filter.py` (1.2.0) aktualisieren, global. Valve `discovery_tool_id = wss_plugin_discovery` schaltet das Tool in jedem Chat zu (siehe Hindernisse), sonst das Tool den Modellen zuordnen.
+4. Filter `functions/connector_hint_filter.py` (1.3.0) aktualisieren, global. Valve `discovery_tool_id = wss_plugin_discovery` schaltet das Tool in jedem Chat zu (siehe Hindernisse), sonst das Tool den Modellen zuordnen.
 5. Modelle mit nativem Function Calling betreiben (Erweiterte Parameter → Function Calling: Nativ). In vLLM Tool-Calling mit passendem Parser aktivieren.
 6. Katalog pflegen: aussagekräftige Titel, Schlagworte, Kategorien; bei Konnektoren Suchbegriffe.
 

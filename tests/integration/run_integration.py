@@ -19,10 +19,12 @@ Optional:
 import argparse
 import concurrent.futures as cf
 import hashlib
+import http.server
 import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 
@@ -716,6 +718,114 @@ if V20:
     check("P01: /api/sidebar auf beiden Replicas, nur Schalter und Beschriftung",
           all(x.status_code == 200 and set(x.json()) == {"enabled", "label"} for x in sb), [x.text for x in sb])
     set_valves(max_open_requests_per_user=3)
+
+# ---------------------------------------------------------------------------
+# Konnektor-Hinweis im Chat (Filter): Karte nur für den Konnektor, um den es geht. Echter Chat im Browser,
+# das Modell ist ein nachgebauter OpenAI-Endpunkt, der die Systemnachricht festhält.
+# ---------------------------------------------------------------------------
+if args.browser and sync_playwright:
+    SEEN = []
+
+    class FakeModel(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, body, ctype="application/json"):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._send(json.dumps({"object": "list", "data": [{"id": "wss-fake", "object": "model"}]}).encode())
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            SEEN.append(req)
+            msg = {"role": "assistant", "content": "Testantwort"}
+            if req.get("stream"):
+                chunk = {"id": "x", "object": "chat.completion.chunk", "model": "wss-fake",
+                         "choices": [{"index": 0, "delta": msg, "finish_reason": None}]}
+                end = {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                self._send("".join(f"data: {x}\n\n" for x in (json.dumps(chunk), json.dumps(end), "[DONE]")).encode(),
+                           "text/event-stream")
+            else:
+                self._send(json.dumps({"id": "x", "object": "chat.completion", "model": "wss-fake",
+                                       "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]}).encode())
+
+    fake = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+    r = post(A, "/openai/config/update", adm, json={
+        "ENABLE_OPENAI_API": True, "OPENAI_API_BASE_URLS": [f"http://127.0.0.1:{fake.server_port}/v1"],
+        "OPENAI_API_KEYS": ["x"], "OPENAI_API_CONFIGS": {"0": {"enable": True}}})
+    check("Chat: nachgebautes Modell angebunden", r.status_code == 200, r.text)
+    CHAT_CONNS = [("jira", "Jira", "Tickets und Projekte suchen, lesen und bearbeiten"),
+                  ("confluence", "Confluence", "Dokumente und Projekte suchen, lesen und bearbeiten"),
+                  ("sharepoint", "SharePoint", "Dokumente und Projekte suchen, lesen und bearbeiten"),
+                  ("youtrack", "YouTrack", "Tickets und Projekte suchen, lesen und auswerten")]
+    conns = get(A, "/api/v1/configs/tool_servers", adm).json()["TOOL_SERVER_CONNECTIONS"] or []
+    conns = [x for x in conns if not (x.get("info") or {}).get("id", "").startswith("chat-")]
+    conns += [{"url": f"http://127.0.0.1:9/{i}", "path": "", "type": "mcp", "auth_type": "none", "key": "",
+               "config": {"enable": True, "access_grants": []},
+               "info": {"id": f"chat-{i}", "name": n, "description": d}} for i, n, d in CHAT_CONNS]
+    r = post(A, "/api/v1/configs/tool_servers", adm, json={"TOOL_SERVER_CONNECTIONS": conns})
+    check("Chat: Konnektoren angelegt", r.status_code == 200, r.text)
+    # Basismodell registrieren und freigeben, sonst "Model not found" (has_base_model_access); schadet nicht, wenn vorhanden
+    post(A, "/api/v1/models/create", adm, json={
+        "id": "wss-fake", "name": "WSS Fake", "base_model_id": None, "params": {}, "meta": {},
+        "access_grants": [{"principal_type": "user", "principal_id": "*", "permission": "read"}]})
+    chat_model = f"it-chat-{RUN}"
+    r = post(A, "/api/v1/models/create", adm, json={
+        "id": chat_model, "name": f"IT Chat {RUN}", "base_model_id": "wss-fake", "params": {},
+        "meta": {"toolIds": [f"server:mcp:chat-{i}" for i, _, _ in CHAT_CONNS]},
+        "access_grants": [{"principal_type": "user", "principal_id": "*", "permission": "read"}]})
+    check("Chat: Modell mit allen Konnektoren angelegt", r.status_code == 200, r.text)
+    FLT = open(os.path.join(os.path.dirname(args.function), "connector_hint_filter.py"), encoding="utf-8").read()
+    form = {"id": "connector_hint_filter", "name": "Konnektor-Hinweis", "content": FLT, "meta": {"description": "Integrationstest"}}
+    r = post(A, "/api/v1/functions/create", adm, json=form)
+    if r.status_code != 200:
+        r = post(A, "/api/v1/functions/id/connector_hint_filter/update", adm, json=form)
+    check("Chat: Filter eingespielt", r.status_code == 200, r.text)
+    f_now = get(A, "/api/v1/functions/id/connector_hint_filter", adm).json()
+    if not f_now.get("is_active"):
+        post(A, "/api/v1/functions/id/connector_hint_filter/toggle", adm)
+    if not f_now.get("is_global"):
+        post(A, "/api/v1/functions/id/connector_hint_filter/toggle/global", adm)
+    time.sleep(3)
+
+    with sync_playwright() as pw:
+        br = pw.chromium.launch(executable_path=args.browser, args=["--no-sandbox", "--no-proxy-server"])
+        ctx = br.new_context(viewport={"width": 1280, "height": 900})
+        pg = browser_page(ctx, A, "dora")
+        for text, want in (("Hallo, wie geht es dir?", []),
+                           ("Welche offenen Punkte habe ich in Jira?", ["Jira"]),
+                           ("Kannst du in SharePoint Dokumente und Projekte suchen und bearbeiten?", ["SharePoint"])):
+            SEEN.clear()
+            got = err = None
+            try:
+                pg.goto(f"{A}/?model={chat_model}", wait_until="domcontentloaded")
+                pg.wait_for_selector("#chat-input", timeout=20000)
+                pg.wait_for_timeout(1500)
+                pg.click("#chat-input")
+                pg.keyboard.type(text)
+                pg.keyboard.press("Enter")
+                pg.wait_for_selector("text=Testantwort", timeout=30000)
+                pg.wait_for_timeout(2000)
+                frames = pg.locator('[id$="-embeds-container"] iframe')
+                html = "".join(frames.nth(i).content_frame.locator("body").inner_html() for i in range(frames.count()))
+                got = [n for i, n, _ in CHAT_CONNS if f'#connectors/mcp:chat-{i}"' in html]
+                if want:
+                    pg.screenshot(path=f"/tmp/wss-hint-{want[0]}.png")
+            except Exception as e:
+                err = str(e)[:300]
+                pg.screenshot(path="/tmp/wss-hint-error.png")
+            check(f"Chat im Browser: Karte zu „{text}“", got == want, (got, want, err, pg.url))
+            hint = [m for q in SEEN for m in q.get("messages", []) if m["role"] == "system" and "<self_service_hint>" in str(m["content"])]
+            check("Chat im Browser: Modell kennt die fehlenden Konnektoren", bool(hint), json.dumps(SEEN)[:500])
+        br.close()
+    post(A, "/api/v1/functions/id/connector_hint_filter/toggle/global", adm)
+    fake.shutdown()
 
 # ---------------------------------------------------------------------------
 # Rechte-Policy, Rate-Limit über Redis, Deaktivierung

@@ -6,7 +6,7 @@
 
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
-| 0.14.3 (Testziel) | 2 Replicas, PostgreSQL 16, Redis 7 | 103 von 103 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026, mit Prüfung der Version beider Replicas). Anmeldung im Browser über das Formular, kein Token im localStorage, Aktivität aus dem Overlay gemeldet |
+| 0.14.3 (Testziel) | 2 Replicas, PostgreSQL 16, Redis 7 | 113 von 113 Prüfungen bestanden (Function 2.1.1 mit Browser-Test und Chat-Hinweis, 24.12.2026, mit Prüfung der Version beider Replicas). Anmeldung im Browser über das Formular, kein Token im localStorage, Aktivität aus dem Overlay gemeldet |
 | 0.14.0 (nicht mehr unterstützt) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026; ebenso 2.1.0 am 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 | 0.13.0 (nicht mehr unterstützt) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 
@@ -72,4 +72,4 @@ Von Hand gegen Open WebUI 0.14.0 geprüft (eine Instanz, SQLite, Modell über ei
 - Health meldet `chat.registered = true`.
 - Karte (Filter 1.1.0): hängt nur an der Antwort mit Treffer, nicht an anderen; bleibt nach dem Neuladen. Mit `chat_links` öffnet „Zugriff beantragen“ das Overlay `?embed=1#connectors/mcp:monitoring` mit gefiltertem Konnektor und aufgeklapptem Antrag, kein neuer Tab. Ohne `chat_links` erscheint in der Karte der Strg-Klick-Hinweis. Gegengeprüft: Ein normaler Link aus dem abgeschotteten iframe öffnet einen Tab mit Herkunft `null`, in dem `localStorage` gesperrt ist (Grund für das Skript).
 
-Gegen 0.14.3 ist der Chat-Hinweis noch nicht von Hand geprüft, in `run_integration.py` ist er noch nicht aufgenommen. Im Quellcode von 0.14.3 vorhanden: das Ereignis `request:elicitation`, der Embeds-Container und die Zuordnung der Actions je Modell oder global (`utils/models.py`).
+Gegen 0.14.3 prüft `run_integration.py --browser` den Filter in einem echten Chat (nachgebauter Modell-Endpunkt, vier ähnliche Konnektoren am Modell): keine Karte bei „Hallo“, sonst nur der genannte Konnektor. Action und Plugin Discovery sind dort noch nicht aufgenommen.

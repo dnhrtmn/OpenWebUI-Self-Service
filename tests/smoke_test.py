@@ -1715,11 +1715,13 @@ body = {"messages": [{"role": "user", "content": "Hallo"}, {"role": "assistant",
                      {"role": "user", "content": "Und jetzt?"}]}
 out = run(fmod.Filter().inlet(body, __user__={"id": "u-chat"}, __request__=req, __model__=model, __metadata__={},
                               __event_emitter__=emit))
-check("Filter: Modell-Hinweis im Prompt, Karte nur bei der ersten Nachricht",
+check("Filter: Modell-Hinweis im Prompt, keine Karte in späteren Nachrichten",
       "Service-Assistent" in out["messages"][0]["content"] and not EMITTED, EMITTED)
 EMITTED.clear()
-inlet("Hallo", model=model)
-check("Filter: Modell-Hinweis bei der ersten Nachricht mit Karte", len(embeds()) == 1 and "Ticketsystem" in embeds()[0], EMITTED)
+out = inlet("Hallo", model=model)
+check("Filter: nur am Modell hinterlegt -> Hinweis im Prompt, auch bei der ersten Nachricht keine Karte",
+      "Service-Assistent" in out["messages"][0]["content"] and "über die Karte" not in out["messages"][0]["content"]
+      and not EMITTED, EMITTED)
 
 # Links aus der Karte: Skript in static/loader.js auch ohne Eintrag in der Seitenleiste (Valve chat_links)
 OWC.STATIC_DIR = static
@@ -1966,6 +1968,69 @@ check("Tool: ohne Person -> aus", isinstance(res, dict) and res["status"] == "un
 lj, aj = (ROOT / "ui" / "loader.js").read_text(), (ROOT / "ui" / "app.js").read_text()
 check("Loader: Karten aus Tool-Aufrufen und Ziel #plugins/<id>",
       "-tool-call-embed-" in lj and "connectors|mine|plugins" in lj and "focusEntry" in aj)
+
+# ---------------------------------------------------------------------------
+# Ab 2.1.1: Karte nur für Konnektoren, die zur Nachricht passen (viele ähnliche Konnektoren, fast alle am Modell)
+# ---------------------------------------------------------------------------
+CONNS_BEFORE = CFG.STORE["tool_server.connections"]
+MANY = [("jira", "Jira", "Tickets und Projekte suchen, lesen und bearbeiten"),
+        ("confluence", "Confluence", "Dokumente und Seiten im Intranet suchen, lesen und bearbeiten"),
+        ("youtrack", "YouTrack", "Tickets und Projekte suchen, lesen und auswerten"),
+        ("github", "GitHub Enterprise", "Repositories, Pull Requests und Projekte suchen und bearbeiten"),
+        ("sap", "SAP", "Bestellungen und Lieferanten suchen und auswerten"),
+        ("mail", "Postfach", "E-Mails im Postfach suchen und lesen"),
+        ("drawio", "draw.io", "Diagramme erstellen und bearbeiten"),
+        ("sharepoint", "SharePoint", "Dokumente und Projekte suchen, lesen und bearbeiten")]
+CFG.STORE["tool_server.connections"] = [
+    {"url": f"https://{i}.intern", "type": "mcp", "auth_type": "none", "config": {"enable": True, "access_grants": []},
+     "info": {"id": i, "name": n, "description": d}} for i, n, d in MANY]
+tagged = [c.post(ADM, headers=H("u-adm"), json=entry_body(
+    item_type="connector", object_id=f"mcp:{i}", title=n, summary=d, provider_group_id="", visibility=["*"],
+    tags=["Intranet", "Unternehmensdaten"])).json().get("id") for i, n, d in MANY]
+mod._chat_reset()
+all_model = {"id": "m-all", "name": "Assistent", "info": {"meta": {"toolIds": [f"server:mcp:{i}" for i, _, _ in MANY]}}}
+
+
+def carded(text, model=all_model, **kw):
+    """Namen der Konnektoren auf der Karte zur Nachricht."""
+    EMITTED.clear()
+    inlet(text, model=model, **kw)
+    html = "".join(embeds())
+    return [n for i, n, _ in MANY if f'data-hash="#connectors/mcp:{i}"' in html]
+
+
+check("Karte: Testbestand angelegt", all(tagged), tagged)
+for text, want in (("Hallo, wie geht es dir?", []),
+                   ("Fass mir den folgenden Text zusammen", []),
+                   ("Welche offenen Punkte habe ich in Jira?", ["Jira"]),
+                   ("Kannst du in SharePoint die Dokumente und Projekte suchen und bearbeiten?", ["SharePoint"]),
+                   ("Kannst du mir Dokumente zu Projekten bearbeiten?", []),
+                   ("Was steht dazu im Intranet?", []),
+                   ("Welche Bestellungen bei Lieferanten sind offen?", ["SAP"])):
+    for m, label in ((all_model, "alle am Modell"), (None, "ohne Modell")):
+        got = carded(text, m)
+        check(f"Karte ({label}): {text}", got == want, (got, want))
+
+out = inlet("Welche offenen Punkte habe ich in Jira?", model=all_model)
+sysm = out["messages"][0]["content"]
+check("Karte: Treffer steht im Hinweis zuerst, mit Bezug aufs Modell, Karte nur für ihn genannt",
+      sysm.index("- Jira") < sysm.index("- Confluence") and "„Assistent“" in sysm and "(nur für Jira)" in sysm, sysm)
+later = {"messages": [{"role": "user", "content": "Hallo"}, {"role": "assistant", "content": "Hi"},
+                      {"role": "user", "content": "Und in Jira?"}]}
+EMITTED.clear()
+run(fmod.Filter().inlet(later, __user__={"id": "u-chat"}, __request__=req, __model__=all_model, __metadata__={},
+                        __event_emitter__=emit))
+check("Karte: genannter Konnektor auch in späteren Nachrichten, obwohl am Modell hinterlegt",
+      len(embeds()) == 1 and "mcp:jira" in embeds()[0] and "mcp:confluence" not in embeds()[0], EMITTED)
+got = [x["title"] for x in disc("u-chat", "Jira Projekte bearbeiten")["results"]]
+check("Discovery: genannter Konnektor statt aller mit ähnlicher Beschreibung", got == ["Jira"], got)
+res = run(load_plugin("plugin_discovery", "workspace_tools").Tools().discover_plugins(
+    " ", __user__={"id": "u-chat"}, __request__=req))
+check("Tool: leere Suche liefert keine Liste und keine Karte", isinstance(res, dict) and res["status"] == "error", res)
+for e_id in tagged:
+    c.delete(f"{ADM}/{e_id}", headers=H("u-adm"))
+CFG.STORE["tool_server.connections"] = CONNS_BEFORE
+mod._chat_reset()
 
 # ---------------------------------------------------------------------------
 # Ab 2.1.1: Anmeldung per Cookie (Open WebUI 0.14.2 legt kein Token mehr im localStorage ab)
