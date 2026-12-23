@@ -91,12 +91,11 @@ class Event:
         if name == "system.startup.completed":  # feuert auf jeder Replica
             await _init(__app__, valves)
             return
-        # 0.13.x: function.enable_started; 0.14: function.enabling
-        if own and name in ("function.enable_started", "function.enabling", "function.valves_updated", "function.updated"):
+        if own and name in (EVENTS.FUNCTION_ENABLING.name, EVENTS.FUNCTION_VALVES_UPDATED.name, EVENTS.FUNCTION_UPDATED.name):
             _STATE["cache"] = {}
             await _init(__app__, valves, force=True)
             return
-        if own and name in ("function.disable_started", "function.disabling"):
+        if own and name == EVENTS.FUNCTION_DISABLING.name:
             _STATE["cache"] = {}
             _sidebar_sync(valves, active=False)  # andere Replicas: das Skript blendet den Eintrag aus, die Wartung räumt auf
             return
@@ -107,14 +106,11 @@ class Event:
 
 async def _on_event(name: str, subject_id: Optional[str]) -> None:
     """Fremde Änderungen sofort prüfen. Events kommen ohne Wiederholung, der stündliche Abgleich fängt Lücken."""
-    def ev(attr: str, fallback: str) -> str:  # Namen aus dem Katalog, damit Umbenennungen auffallen
-        return getattr(getattr(EVENTS, attr, None), "name", fallback)
-
-    model_upd, skill_upd = ev("MODEL_UPDATED", "model.updated"), ev("SKILL_UPDATED", "skill.updated")
-    servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
-    policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
-                     ev("GROUP_CREATED", "group.created")}
-    user_archived = ev("USER_ARCHIVED", "user.archived")  # ab Open WebUI 0.14.1
+    # Namen aus dem Katalog von Open WebUI 0.14.3, Umbenennungen fallen im Integrationstest auf
+    model_upd, skill_upd = EVENTS.MODEL_UPDATED.name, EVENTS.SKILL_UPDATED.name
+    servers_upd = EVENTS.CONFIG_TOOL_SERVERS_UPDATED.name
+    policy_events = {EVENTS.USER_PERMISSIONS_UPDATED.name, EVENTS.GROUP_UPDATED.name, EVENTS.GROUP_CREATED.name}
+    user_archived = EVENTS.USER_ARCHIVED.name
     if name == servers_upd:  # Chat-Hinweis: Verbindungen geändert, Index sofort neu aufbauen
         _chat_reset()
     if name not in {model_upd, skill_upd, servers_upd, user_archived} | policy_events:

@@ -7,11 +7,7 @@ import logging
 import re
 import time
 
-
-try:  # Teams gibt es erst ab Open WebUI 0.14 (Access-Grant-Principal "team")
-    from open_webui.models.teams import Teams
-except ImportError:
-    Teams = None
+from open_webui.models.teams import Teams
 
 log = logging.getLogger("workspace_self_service")
 log.setLevel(logging.INFO)
@@ -36,7 +32,7 @@ MAINT_START_DELAY = 30
 MAINTENANCE_ENABLED = True  # Tests schalten den Hintergrund-Task ab
 ANALYZE_TIMEOUT = 10
 PREFIX_RE = re.compile(r"^/[a-z0-9][a-z0-9-]{0,39}$")
-VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
+VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in Open WebUI 0.14.3
 KINDS = ("knowledge", "share", "tool", "skill", "connector", "access")
 ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
 CONFIRM_KINDS = ("skill",)  # Freigabe macht den Inhalt sofort wirksam -> ausdrückliche Bestätigung (S02)

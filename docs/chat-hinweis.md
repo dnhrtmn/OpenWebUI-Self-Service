@@ -88,7 +88,7 @@ Das Skript schreibt die Event-Function, wenn `chat_links` **oder** `sidebar_enab
 
 ## Der Button (optional)
 
-Mit der Karte ist der Button nicht nötig. Er stellt den Antrag ohne Umweg über das Portal und bleibt als Option für ausgewählte Modelle. Open WebUI zeigt eine Action unter **jeder** Antwort der Modelle, denen sie zugeordnet ist (oder aller, wenn sie global ist). Ein Button nur unter passenden Antworten ist nicht möglich (`utils/models.py`, 0.13 und 0.14). Deshalb sucht der Button beim Klick selbst:
+Mit der Karte ist der Button nicht nötig. Er stellt den Antrag ohne Umweg über das Portal und bleibt als Option für ausgewählte Modelle. Open WebUI zeigt eine Action unter **jeder** Antwort der Modelle, denen sie zugeordnet ist (oder aller, wenn sie global ist). Ein Button nur unter passenden Antworten ist nicht möglich (`utils/models.py`, 0.14.3). Deshalb sucht der Button beim Klick selbst:
 
 1. Er liest die letzte Nachricht der Person vor der Antwort **und die Antwort selbst**. Mit dem Filter nennt das Modell den fehlenden Konnektor in seiner Antwort, das trägt auch nach „Wie beantrage ich das?“.
 2. Gibt es Treffer, bietet das Formular nur diese an. Sonst alle Konnektoren, die die Person beantragen kann (aktiv, nicht verborgen, beantragbar, ohne Zugriff, ohne laufenden Antrag). Der Button ist damit auch ein allgemeiner Weg zum Konnektor-Antrag.
@@ -96,7 +96,7 @@ Mit der Karte ist der Button nicht nötig. Er stellt den Antrag ohne Umweg über
 
 Der Antrag läuft wie im Reiter „Konnektoren“: Art `connector`, Quelle `chat`, für sich oder für eigene Gruppen (Teams kennt Open WebUI bei Verbindungen nicht). Es gelten dieselben Limits, Zuständigkeiten, Inbox-Nachrichten, das Rate-Limit (`write`) und das Audit-Log. Freigeben kann der Button nichts.
 
-**Formular.** `form = "form"` (Standard) öffnet einen Dialog mit Auswahl und Begründung. Dafür nutzt die Action das Ereignis `request:elicitation`, das Open WebUI 0.13 und 0.14 für MCP-Server mitbringt (`ElicitationDialog.svelte`, JSON-Schema mit `oneOf`). Der Titel des Dialogs ist `dialog_title`. `form = "simple"` nutzt zwei einfache Dialoge (`input` mit Auswahl, dann Textfeld) und beantragt nur für die Person selbst, als Rückfall, falls sich der Formular-Dialog ändert.
+**Formular.** `form = "form"` (Standard) öffnet einen Dialog mit Auswahl und Begründung. Dafür nutzt die Action das Ereignis `request:elicitation`, das Open WebUI für MCP-Server mitbringt (`ElicitationDialog.svelte`, JSON-Schema mit `oneOf`). Der Titel des Dialogs ist `dialog_title`. `form = "simple"` nutzt zwei einfache Dialoge (`input` mit Auswahl, dann Textfeld) und beantragt nur für die Person selbst, als Rückfall, falls sich der Formular-Dialog ändert.
 
 ## Einrichtung
 

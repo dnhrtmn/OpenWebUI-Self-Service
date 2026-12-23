@@ -2,7 +2,7 @@
 title: Konnektor freischalten
 author: dnhrtmn
 version: 1.0.0
-required_open_webui_version: 0.13.0
+required_open_webui_version: 0.14.3
 icon_url: data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjNzE3MTdhIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNOSAydjVNMTUgMnY1TTYgN2gxMnY0YTYgNiAwIDAgMS0xMiAwVjd6TTEyIDE3djUiLz48L3N2Zz4=
 description: Button unter der Antwort: beantragt über den Self-Service Zugriff auf einen Konnektor, für sich oder eine eigene Gruppe, mit Begründung. Schlägt die Konnektoren vor, nach denen gefragt wurde. Braucht die Event-Function „Workspace Self-Service“ ab 2.0.0-phase1.2.
 """
@@ -19,7 +19,7 @@ description: Button unter der Antwort: beantragt über den Self-Service Zugriff 
 # Prüfenden, Inbox-Nachrichten und Audit-Zeilen. Freigeben kann die Action nichts.
 #
 # Formular: form = ein Dialog mit Auswahl und Begründung (Ereignis request:elicitation, in Open
-# WebUI 0.13 und 0.14 für MCP-Server eingebaut). simple = zwei einfache Dialoge (input), nur
+# WebUI für MCP-Server eingebaut). simple = zwei einfache Dialoge (input), nur
 # für sich selbst; als Rückfall, falls sich das Formular in einer neuen Version ändert.
 # ---------------------------------------------------------------------------
 

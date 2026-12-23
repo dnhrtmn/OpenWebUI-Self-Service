@@ -14,7 +14,7 @@
   const OK_AFTER = 300000, RETRY_AFTER = 10000;  // ms: erneut fragen nach Erfolg bzw. nach einem vorübergehenden Fehler
   const AUTH_RETRY = 2000, AUTH_TRIES = 5;      // 401 beim Laden: Open WebUI erneuert die Sitzung evtl. gerade
 
-  // An- und Abmeldung (ab 2.1.1): Seit Open WebUI 0.14.2 liegt kein Token mehr im localStorage, angemeldet wird per
+  // An- und Abmeldung (ab 2.1.1): Open WebUI legt kein Token im localStorage ab, angemeldet wird per
   // HttpOnly-Cookie. Den Stand verwirft deshalb die Anmeldeseite (/auth) und der Kanal "webui-session", über den
   // Open WebUI An- und Abmeldungen an alle Fenster meldet. Danach wird sofort neu gefragt.
   const onAuthPage = () => location.pathname === "/auth" || location.pathname.startsWith("/auth/");

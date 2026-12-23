@@ -1,7 +1,7 @@
 (function(){
 const P=__PREFIX_JSON__;
-// Anmeldung über das Cookie von Open WebUI (gleiche Herkunft, ab 2.1.1). Seit Open WebUI 0.14.2 liegt im Browser
-// kein Token mehr im localStorage; das HttpOnly-Cookie "token" setzt Open WebUI bei jeder Erneuerung neu.
+// Anmeldung über das Cookie von Open WebUI (gleiche Herkunft, ab 2.1.1). Open WebUI legt im Browser kein Token im
+// localStorage ab; das HttpOnly-Cookie "token" setzt es bei jeder Erneuerung neu.
 const EMBEDDED=window.self!==window.top;
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
@@ -11,7 +11,7 @@ const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
 let me=null,items=[],current='mine',conns=[],focusConn='',focusEntry='';
-// Zugangstoken leben ab Open WebUI 0.14.2 nur 15 Minuten. Im Overlay erneuert Open WebUI die Sitzung über den
+// Zugangstoken leben standardmäßig 15 Minuten (ACCESS_TOKEN_MAX_AGE). Im Overlay erneuert Open WebUI die Sitzung über den
 // eigenen fetch-Wrapper im Elternfenster; ein Aufruf darüber setzt auch das Cookie neu. Als eigene Seite geht das
 // nicht (dafür braucht es den Browser-Schlüssel von Open WebUI), dann führt der Weg über die Startseite.
 async function renew(){
@@ -665,18 +665,17 @@ if(EMBEDDED){
   document.body.classList.add('embedded');
   document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
 }
-// Abmeldung bei Inaktivität (Open WebUI ab 0.14.2, BROWSER_SESSION_IDLE_TIMEOUT): Open WebUI zählt nur Eingaben im
+// Abmeldung bei Inaktivität (BROWSER_SESSION_IDLE_TIMEOUT): Open WebUI zählt nur Eingaben im
 // eigenen Fenster, Eingaben im Portal sieht es nicht. Wie Open WebUI selbst höchstens alle 30 Sekunden melden und
 // die anderen Fenster über den Kanal "webui-session" informieren. Ab- und Anmeldung in einem anderen Tab gelten auch hier.
 (function(){
-  const GAP=30000;let last=-Infinity,off=false,bc=null;
+  const GAP=30000;let last=-Infinity,bc=null;
   try{bc=new BroadcastChannel('webui-session');
     bc.onmessage=function(e){if(e.data==='logout')relogin();else if(e.data==='login')location.reload();};}catch(e){}
   async function seen(ev){
-    if(off||!ev.isTrusted||document.hidden)return;
+    if(!ev.isTrusted||document.hidden)return;
     const now=performance.now();if(now-last<GAP)return;last=now;
     try{const r=await fetch('/api/v1/auths/sessions/activity',{method:'POST',credentials:'same-origin',cache:'no-store'});
-      if(r.status===404||r.status===405){off=true;return;}  // Open WebUI vor 0.14.2: keine Abmeldung bei Inaktivität
       if(r.ok&&bc)bc.postMessage('activity');
     }catch(e){last=now-GAP+1000;}
   }

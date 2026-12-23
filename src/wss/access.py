@@ -87,7 +87,7 @@ async def _can_decide(user, rec: dict, v: dict) -> bool:
 
 
 async def _without_archived(ids: set[str]) -> set[str]:
-    """Archivierte Konten (Open WebUI ab 0.14.1) bleiben in ihren Gruppen, können sich aber nicht mehr anmelden.
+    """Archivierte Konten bleiben in ihren Gruppen, können sich aber nicht mehr anmelden.
     Als Prüfende und Empfänger:innen zählen sie nicht, sonst fiele z. B. der Rückfall auf die Admins weg."""
     if not ids:
         return ids
@@ -96,7 +96,7 @@ async def _without_archived(ids: set[str]) -> set[str]:
     except Exception as e:
         log.debug("self-service: Archivstatus nicht lesbar: %s", e)
         return ids
-    return ids - {u.id for u in users if getattr(u, "archived_at", None)}
+    return ids - {u.id for u in users if u.archived_at}
 
 
 async def _group_member_ids(gid: str) -> set[str]:
@@ -150,26 +150,24 @@ async def _approver_user_ids(v: dict) -> set[str]:
 
 async def _admin_user_ids() -> set[str]:
     try:
-        res = await Users.get_users(filter={"roles": ["admin"]}, limit=500)
+        res = await Users.get_users(filter={"roles": ["admin"], "archived": False}, limit=500)
         users = res.get("users", []) if isinstance(res, dict) else res
-        return {u["id"] if isinstance(u, dict) else u.id for u in users
-                if not (u.get("archived_at") if isinstance(u, dict) else getattr(u, "archived_at", None))}
+        return {u["id"] if isinstance(u, dict) else u.id for u in users}
     except Exception as e:
         log.warning("self-service: Admins nicht lesbar: %s", e)
         return set()
 
 
 async def _user_audiences(user) -> list[dict]:
-    """Zielgruppen, die die Person beantragen darf: eigene Gruppen, ab 0.14 auch eigene Teams."""
+    """Zielgruppen, die die Person beantragen darf: eigene Gruppen und eigene Teams."""
     out = [
         {"type": "group", "id": g.id, "name": g.name}
         for g in await Groups.get_groups_by_member_id(user.id, include_inherited=True)
     ]
-    if Teams is not None:
-        try:
-            out += [{"type": "team", "id": t.id, "name": t.name} for t in await Teams.get_teams_by_member_id(user.id)]
-        except Exception as e:  # Teams deaktiviert / Tabelle fehlt
-            log.debug("self-service: Teams nicht lesbar: %s", e)
+    try:
+        out += [{"type": "team", "id": t.id, "name": t.name} for t in await Teams.get_teams_by_member_id(user.id)]
+    except Exception as e:
+        log.debug("self-service: Teams nicht lesbar: %s", e)
     return out
 
 
@@ -178,11 +176,10 @@ async def _audience_names() -> dict[tuple, str]:
     if c and time.monotonic() - c["at"] < CACHE_TTL:
         return c["names"]
     names = {("group", g.id): g.name for g in await Groups.get_all_groups()}
-    if Teams is not None:
-        try:
-            names.update({("team", t.id): t.name for t in await Teams.get_all_teams()})
-        except Exception as e:
-            log.debug("self-service: Teams nicht lesbar: %s", e)
+    try:
+        names.update({("team", t.id): t.name for t in await Teams.get_all_teams()})
+    except Exception as e:
+        log.debug("self-service: Teams nicht lesbar: %s", e)
     _STATE["names"] = {"at": time.monotonic(), "names": names}
     return names
 

@@ -115,11 +115,11 @@ Von 1.0.0 aus:
 5. Offene Zugriffsanträge zählen gegen `max_open_requests_per_user` (Standard 3). Für den Pilot ggf. erhöhen.
 6. Die Header der Portalseite ändern sich von selbst (`frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`, `font-src 'self'`). Setzt ein Proxy davor eigene Header, siehe [Seitenleiste](#seitenleiste-plugins-ab-20) unter „Einbetten verboten“.
 
-### Update auf 2.1.1 (Open WebUI ab 0.14.2)
+### Update auf 2.1.1 (Open WebUI 0.14.3)
 
-Pflicht vor dem Upgrade von Open WebUI auf 0.14.2 oder neuer. Ab 0.14.2 legt Open WebUI im Browser kein Token mehr im localStorage ab. Mit 2.1.0 leitet das Portal dann sofort auf `/` um, und der Eintrag in der Seitenleiste erscheint nicht. 2.1.1 läuft auch mit Open WebUI 0.13 und 0.14.0. Keine neuen Tabellen oder Spalten.
+2.1.1 setzt Open WebUI 0.14.3 voraus, ältere Versionen werden nicht mehr unterstützt. Ab 0.14.2 legt Open WebUI im Browser kein Token mehr im localStorage ab. Mit 2.1.0 leitet das Portal dann sofort auf `/` um, und der Eintrag in der Seitenleiste erscheint nicht. Open WebUI und Function werden deshalb im selben Wartungsfenster aktualisiert. Keine neuen Tabellen oder Spalten.
 
-1. **Event-Function** aktualisieren und alle Replicas neu starten. Health meldet `"version": "2.1.1"`.
+1. **Open WebUI** auf 0.14.3 aktualisieren, dann die **Event-Function** und die übrigen Functions (Filter, Action, Tool) ersetzen und alle Replicas neu starten. Health meldet `"version": "2.1.1"`.
 2. **Anmeldung:** Portal und Seitenleiste melden sich per HttpOnly-Cookie von Open WebUI an. Schreibende Aufrufe ohne Bearer-Header müssen von derselben Herkunft kommen (Fetch Metadata). Skripte mit Bearer-Header oder API-Key laufen unverändert.
 3. **Proxy:** nginx reicht `Host` unverändert durch (`proxy_set_header Host $host;`), sonst lehnt die Herkunftsprüfung Browser ohne Fetch Metadata ab. Moderne Browser senden `Sec-Fetch-Site` und sind davon nicht betroffen.
 4. **Abmeldung bei Inaktivität:** Mit `BROWSER_SESSION_IDLE_TIMEOUT` meldet das Portal Eingaben als Aktivität, Arbeit im Overlay meldet also niemanden ab.

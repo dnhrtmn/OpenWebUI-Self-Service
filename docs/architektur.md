@@ -27,12 +27,12 @@ Functions sind bewusst keine Antragsart: Sie lassen sich nur von Admins anlegen 
 
 Open WebUI kennt für Wissensdatenbanken keine eigene „Anlegen“-Berechtigung. `workspace.knowledge` steuert zwei Dinge gleichzeitig:
 
-| Wirkung | Fundstelle (0.13.0 und 0.14.0) |
+| Wirkung | Fundstelle (0.14.3) |
 |---|---|
 | Backend: `POST /api/v1/knowledge/create` verlangt `workspace.knowledge` (oder Admin) | `routers/knowledge.py`, `create_new_knowledge` |
-| Frontend: ohne `workspace.knowledge` leitet `/workspace/knowledge/...` auf `/` um, der Menüpunkt fehlt | `workspace/+layout.svelte` (0.13) bzw. `Workspace.svelte` (0.14) |
+| Frontend: ohne `workspace.knowledge` leitet `/workspace/knowledge/...` auf `/` um, der Menüpunkt fehlt | `Workspace.svelte` |
 
-Hochladen, Entfernen, Verschieben und Ordner in einer bestehenden Wissensdatenbank prüft das Backend nur über Owner- bzw. Schreibrecht. Die Lösung hat deshalb zwei Teile: einen eigenen Antragsweg **und** einen Guard vor dem nativen Endpunkt. Andere Wege, als Nicht-Admin eine Wissensdatenbank anzulegen, gibt es in 0.13.0 und 0.14.0 nicht, auch kein Chat-Built-in.
+Hochladen, Entfernen, Verschieben und Ordner in einer bestehenden Wissensdatenbank prüft das Backend nur über Owner- bzw. Schreibrecht. Die Lösung hat deshalb zwei Teile: einen eigenen Antragsweg **und** einen Guard vor dem nativen Endpunkt. Andere Wege, als Nicht-Admin eine Wissensdatenbank anzulegen, gibt es in 0.14.3 nicht, auch kein Chat-Built-in. `insert_new_knowledge` rufen außer `create_new_knowledge` nur `/external/knowledge/create` und `/external/source/create` auf, beide nur für Admins (`get_admin_user`).
 
 ### Bewertete Optionen
 
@@ -61,7 +61,7 @@ Mitglieder einer **Untergruppe** einer Approver-Gruppe gelten ebenfalls als Appr
 Auch hier schaltet `workspace.models` Oberfläche und Anlegen gleichzeitig frei (ebenso `workspace.skills` bei Skills). Ein Guard wie bei Wissensdatenbanken wäre aber aufwendig und brüchig:
 
 - Neben `/create` legen auch `/models/import`, `/skills/import` und `/skills/id/{id}/clone` Objekte an.
-- In 0.14 legen die Chat-Built-ins Modelle, Skills und Tools direkt im Chat an. Sie rufen die Anlage-Funktionen in Python auf (`tools/builtin.py`) und laufen an jedem Routen-Guard vorbei. Abfangen ließe sich das nur, indem man `Models.insert_new_model` und `Skills.insert_new_skill` zur Laufzeit ersetzt.
+- Die Chat-Built-ins legen Modelle, Skills und Tools direkt im Chat an. Sie rufen die Router-Funktionen `create_new_model`, `create_new_skill` und `create_new_tools` in Python auf (`tools/builtin.py`). Deren Rechteprüfung gilt, ein Guard vor der HTTP-Route greift aber nicht. Abfangen ließe sich das nur, indem man diese Funktionen zur Laufzeit ersetzt.
 
 Gleichzeitig ist ein privates Modell weitgehend unkritisch: Es ist nur für die Person selbst sichtbar. Kritisch wird es erst beim Teilen. Dafür hat Open WebUI eigene Rechte (`sharing.models`, `sharing.public_models`). Sind sie aus, entfernt Open WebUI beim Anlegen und Importieren alle Freigaben (`filter_allowed_access_grants`), und beim Ändern lässt es nur das vollständige Entfernen zu (`validate_access_grants`).
 
@@ -86,7 +86,7 @@ Die Function setzt die Lesezugriffe direkt auf dem Original (`AccessGrants.grant
 
 Ein Skill ist eine `SKILL.md` mit Anweisungen plus beliebigen Dateien, auch Skripten. Open WebUI führt davon selbst nichts aus. Zwei Eigenschaften machen Skills trotzdem heikler als Modelle:
 
-- **Automatisches Angebot:** Sind die Skill-Built-ins aktiv, listet Open WebUI alle Skills, auf die jemand Zugriff hat, im Systemprompt jedes Chats auf (`utils/middleware.py`, 0.13 und 0.14). Das Modell lädt sie selbstständig, wenn die Beschreibung passt. Ein geteilter Skill wirkt also in allen Chats der Zielgruppe, ohne dass ihn jemand auswählt.
+- **Automatisches Angebot:** Sind die Skill-Built-ins aktiv, bekommt das Modell in jedem Chat alle Skills angeboten, auf die jemand Zugriff hat (verstecktes Tool-Ergebnis `<available_skills>`, `utils/middleware.py`). Das Modell lädt sie selbstständig, wenn die Beschreibung passt. Ein geteilter Skill wirkt also in allen Chats der Zielgruppe, ohne dass ihn jemand auswählt.
 - **Ausführung über die Werkzeuge der Nutzer:innen:** Ein Skill kann das Modell anleiten, Skripte oder Befehle auszuführen, über den Code Interpreter (`CODE_INTERPRETER_ENGINE`, Standard Pyodide im Browser, optional Jupyter), eine Open-Terminal-Maschine oder Tools mit Schreibaktionen. Das geschieht mit den Rechten der Person, die gerade chattet.
 
 Ein Freigabe-Antrag, der nur die Sichtbarkeit regelt, reicht dafür nicht: Ändert die Owner:in den Skill danach, landet die Änderung sofort bei allen.
@@ -110,7 +110,7 @@ Tools sind Python-Code, der im Open-WebUI-Prozess läuft:
 
 **Entscheidung:**
 
-- Nutzer:innen haben kein `workspace.tools`. Damit scheitern auch die 0.14-Chat-Built-ins für Tools.
+- Nutzer:innen haben kein `workspace.tools`. Damit scheitern auch die Chat-Built-ins für Tools (`manage_tool`).
 - Im Portal reichen sie ID, Name, Beschreibung, Begründung und Code ein. Die Function prüft den Code **ohne ihn auszuführen** (`ast.parse`): Syntax, Klasse `Tools`, öffentliche Methoden, Imports, auffällige Aufrufe (z. B. `subprocess`, `eval`, `open`, Netzwerkmodule) und `requirements`. Das Ergebnis ist ein Hinweis für die Prüfung, kein Sicherheitsurteil.
 - Nur Admins prüfen. Ab 1.0 **installiert das Portal nichts**: Annehmen übergibt die Einreichung an das AI-Team, das selbst über die Umsetzung entscheidet, zum Beispiel als MCP-Server. Die Function lädt den Code nie, eine Bestätigung beim Annehmen ist deshalb nicht nötig. Die Tool-ID ist ein Vorschlag und darf auch ein vorhandenes Tool meinen.
 - Bis 0.9 rief die Freigabe den nativen Handler `create_new_tools` auf (Owner = freigebende Admin-Person). Das entfällt, damit die Function keine Plattform zur Ausführung beliebigen Codes wird (Review vom 13.12.2026, S01/S02).
@@ -309,8 +309,8 @@ Nicht übernommen: Redis-Claims und Live-Reload über Redis Pub/Sub. Die Koordin
 ## Sicherheitskonzept
 
 - **Authentifizierung:** Seite über die Open-WebUI-Sitzung (`get_current_user`), API über `get_verified_user`. Gesperrte Rollen (z. B. `pending`) werden abgewiesen.
-- **CSRF:** Zustandsändernde Aufrufe mit `Authorization: Bearer` (Skripte, API-Keys) oder aus dem Browser nur von derselben Herkunft (Fetch Metadata `Sec-Fetch-Site: same-origin`, ohne Fetch Metadata ein `Origin` passend zum Host). Fremde Seiten, Nachbar-Subdomains und abgeschottete Rahmen (`Origin: null`) bekommen `403`. Bis 2.1.0 galt: nie ohne Bearer-Header. Seit Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage, das Portal meldet sich deshalb per HttpOnly-Cookie an. Open WebUI prüft ab 0.14.2 die Herkunft zusätzlich selbst.
-- **Sitzung im Overlay (ab 2.1.1):** Läuft der Zugangstoken (ab Open WebUI 0.14.2 nach 15 Minuten) ab, lässt das Portal die Sitzung über Open WebUI im Elternfenster erneuern und wiederholt den Aufruf einmal. Eingaben im Portal meldet es als Aktivität (`/api/v1/auths/sessions/activity`, Kanal `webui-session`), damit die Abmeldung bei Inaktivität nicht greift, während jemand im Overlay arbeitet. Als eigene Seite führt eine abgelaufene Sitzung über die Startseite.
+- **CSRF:** Zustandsändernde Aufrufe mit `Authorization: Bearer` (Skripte, API-Keys) oder aus dem Browser nur von derselben Herkunft (Fetch Metadata `Sec-Fetch-Site: same-origin`, ohne Fetch Metadata ein `Origin` passend zum Host). Fremde Seiten, Nachbar-Subdomains und abgeschottete Rahmen (`Origin: null`) bekommen `403`. Bis 2.1.0 galt: nie ohne Bearer-Header. Open WebUI legt im Browser kein Token im localStorage ab, das Portal meldet sich deshalb per HttpOnly-Cookie an. Open WebUI prüft die Herkunft zusätzlich selbst.
+- **Sitzung im Overlay (ab 2.1.1):** Läuft der Zugangstoken (standardmäßig nach 15 Minuten) ab, lässt das Portal die Sitzung über Open WebUI im Elternfenster erneuern und wiederholt den Aufruf einmal. Eingaben im Portal meldet es als Aktivität (`/api/v1/auths/sessions/activity`, Kanal `webui-session`), damit die Abmeldung bei Inaktivität nicht greift, während jemand im Overlay arbeitet. Als eigene Seite führt eine abgelaufene Sitzung über die Startseite.
 - **Rollen:** Approver-Status wird bei jedem Aufruf aus den Gruppenmitgliedschaften gelesen (inklusive vererbter Gruppen). Tool- und Skill-Einreichungen entscheiden ausschließlich Admins. Die Liste „Zu prüfen“ zeigt nur die Arten, die die Person entscheiden darf.
 - **Vier-Augen-Prinzip:** Der eigene Antrag kann nicht freigegeben werden, auch nicht von Admins (abschaltbar über `allow_self_approval`).
 - **Zielgruppen:** Antragsteller:innen wählen nur Gruppen und Teams, in denen sie selbst Mitglied sind. Bei der Freigabe prüft die Function die Mitgliedschaft erneut. Approver dürfen Zielgruppen nur streichen, erweitern dürfen nur Admins. Öffentliche Freigaben (`anyone`) sind nicht möglich.

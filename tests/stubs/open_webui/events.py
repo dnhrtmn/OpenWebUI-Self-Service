@@ -11,6 +11,16 @@ EVENTS = SimpleNamespace(
     PROMPT_ACCESS_UPDATED=SimpleNamespace(name='prompt.access_updated'),
     KNOWLEDGE_ACCESS_UPDATED=SimpleNamespace(name='knowledge.access_updated'),
     TOOL_ACCESS_UPDATED=SimpleNamespace(name='tool.access_updated'),
+    # Empfangene Events (Namen wie in Open WebUI 0.14.3)
+    MODEL_UPDATED=SimpleNamespace(name='model.updated'),
+    USER_PERMISSIONS_UPDATED=SimpleNamespace(name='user.permissions_updated'),
+    GROUP_UPDATED=SimpleNamespace(name='group.updated'),
+    GROUP_CREATED=SimpleNamespace(name='group.created'),
+    USER_ARCHIVED=SimpleNamespace(name='user.archived'),
+    FUNCTION_ENABLING=SimpleNamespace(name='function.enabling'),
+    FUNCTION_DISABLING=SimpleNamespace(name='function.disabling'),
+    FUNCTION_VALVES_UPDATED=SimpleNamespace(name='function.valves_updated'),
+    FUNCTION_UPDATED=SimpleNamespace(name='function.updated'),
 )
 async def publish_event(request, event, **kw):
     name = getattr(event, 'name', event)

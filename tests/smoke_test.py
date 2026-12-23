@@ -857,8 +857,9 @@ run(mod._policy_check(v))
 
 # Ab 2.1.1: Rechte aus Open WebUI 0.14.1 (Tether, Canvas, Artifacts), geprüft nur bei globaler Funktion
 CFG.STORE["user.permissions"]["features"] = {"tether": True}
+CFG.STORE["tether.enable"] = False
 pol = run(mod._policy_check(v))
-check("Policy: features.tether bei abgeschaltetem Tether (kein Schlüssel tether.enable) nicht gemeldet",
+check("Policy: features.tether bei global abgeschaltetem Tether nicht gemeldet",
       not any(x["permission"] == "features.tether" for x in pol["violations"]), pol)
 CFG.STORE.update({"tether.enable": True, "canvas.enable": True, "artifacts.enable": False})
 G.PERMISSIONS["g-sales"] = {"sharing": {"canvas": True, "public_artifacts": True}, "workspace": {"tools": True}}
@@ -1248,7 +1249,7 @@ from types import SimpleNamespace  # noqa: E402
 from open_webui.models import prompts as PR  # noqa: E402
 
 G.GROUPS["g-ai"] = ("AI-Team", {"u-ai"})
-U.USERS["u-ai"] = SimpleNamespace(id="u-ai", name="Ines AI-Team", email="ines@example.org", role="user")
+U.USERS["u-ai"] = SimpleNamespace(id="u-ai", name="Ines AI-Team", email="ines@example.org", role="user", archived_at=None)
 K.KNOWLEDGE["kb-hr"] = SimpleNamespace(id="kb-hr", name="HR-Richtlinien", user_id="u-ai", description="Urlaub, Reisen",
                                        access_grants=[])
 K.KNOWLEDGE["kb-fremd"] = SimpleNamespace(id="kb-fremd", name="Fremde Ablage", user_id="u-2", description="", access_grants=[])
@@ -1415,8 +1416,8 @@ check("Hinzufügen: Konnektor-Stand 'beantragt'", cat_items("u-2")[0]["Doku-Such
 # Regressionstests zum Code-Review der Phase 1 (S01–S05, P01)
 G.GROUPS["g-ai2"] = ("AI-Team Süd", {"u-ai2"})
 G.GROUPS["g-ops"] = ("Betrieb", {"u-3", "u-4"})
-U.USERS["u-ai2"] = SimpleNamespace(id="u-ai2", name="Jan AI-Team Süd", email="jan@example.org", role="user")
-U.USERS["u-4"] = SimpleNamespace(id="u-4", name="Kai Betrieb", email="kai@example.org", role="user")
+U.USERS["u-ai2"] = SimpleNamespace(id="u-ai2", name="Jan AI-Team Süd", email="jan@example.org", role="user", archived_at=None)
+U.USERS["u-4"] = SimpleNamespace(id="u-4", name="Kai Betrieb", email="kai@example.org", role="user", archived_at=None)
 F.VALVES.update(catalog_provider_group_ids="g-ai,g-ai2")
 settings()
 mod._STATE["names"] = {}
@@ -1540,7 +1541,7 @@ settings()
 # Konnektor-Hinweis im Chat (ab 2.0.0-phase1.2): Schnittstelle, Filter, Action
 # ---------------------------------------------------------------------------
 G.GROUPS["g-chat"] = ("Service", {"u-chat"})
-U.USERS["u-chat"] = SimpleNamespace(id="u-chat", name="Fritz Service", email="fritz@example.org", role="user")
+U.USERS["u-chat"] = SimpleNamespace(id="u-chat", name="Fritz Service", email="fritz@example.org", role="user", archived_at=None)
 CFG.STORE["tool_server.connections"] += [
     {"url": "https://mcp-tickets.intern", "type": "mcp", "auth_type": "oauth_2.1", "key": "GEHEIM-TICKETS",
      "config": {"enable": True, "access_grants": []},
@@ -2007,7 +2008,7 @@ check("Archiviert: Approver zählen nicht", run(mod._approver_user_ids(v)) == se
 check("Archiviert: Admins ohne archivierte", run(mod._admin_user_ids()) == {"u-adm"}, run(mod._admin_user_ids()))
 check("Archiviert: Gruppenmitglieder ohne archivierte", run(mod._group_member_ids("g-sales")) == {"u-1"})
 for uid in ("u-appr", "u-adm2"):
-    del US.USERS[uid].archived_at
+    US.USERS[uid].archived_at = None
 US.USERS["u-2"].archived_at = 1765000000
 run(ev.event({"subject": {"id": "u-2"}}, __event_name__="user.archived", __app__=app, __id__="workspace_self_service"))
 check("Archiviert: Event zieht offene Anträge zurück", status_of(r1) == "withdrawn" and status_of(r2) == "withdrawn"
@@ -2017,7 +2018,7 @@ check("Archiviert: Begründung und Audit", run(mod._get(r1))["decision_comment"]
 r4 = c.post(f"{P}/api/requests", headers=H("u-2"), json={"name": "Event verpasst", "justification": "x"}).json()["id"]
 check("Archiviert: Wartung fängt verpasste Events", run(mod._close_archived_requests()) == 1
       and status_of(r4) == "withdrawn" and status_of(r3) == "pending")
-del US.USERS["u-2"].archived_at
+US.USERS["u-2"].archived_at = None
 c.post(f"{P}/api/requests/{r3}/withdraw", headers=H("u-1"))
 
 # In-place-Code-Update: Modul neu laden und über das Enable-Event neu mounten

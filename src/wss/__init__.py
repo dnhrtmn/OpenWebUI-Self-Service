@@ -2,7 +2,7 @@
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
 version: 2.1.1
-required_open_webui_version: 0.13.0
+required_open_webui_version: 0.14.3
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste und Karten im Chat (mit Filter und Tool). Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
@@ -70,6 +70,6 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   event.py        Event-Function
 #   ui/             Portal-Seite (index.html, style.css, app.js), Seitenleiste (loader.js)
 #
-# Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
+# Mit Integrationstests gegen Open WebUI 0.14.3 geprüft (tests/integration/), Mindestversion ab 2.1.1.
 # Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
 # ---------------------------------------------------------------------------

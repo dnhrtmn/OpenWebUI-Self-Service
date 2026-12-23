@@ -2,7 +2,7 @@
 
 ## Voraussetzungen
 
-- Open WebUI **0.14.3** (getestet). 0.13.x und 0.14.0 laufen mit 2.1.1 noch, werden aber nicht mehr getestet. Event-Functions gibt es ab 0.10.0.
+- Open WebUI **0.14.3** (Mindestversion ab 2.1.1, getestet). Für 0.13.x und 0.14.0 bleibt 2.1.0, ab 0.14.2 läuft nur 2.1.1.
 - `ENABLE_FUNCTIONS` aktiv (Standard)
 - Inbox aktiv: `ENABLE_NOTIFICATIONS=True` (Standard), sonst gibt es keine Benachrichtigungen
 - PostgreSQL oder SQLite als Open-WebUI-Datenbank. Die Function legt ihre Tabelle selbst an und ergänzt bei Updates fehlende Spalten. Der DB-User braucht dafür `CREATE`- und `ALTER`-Rechte im Schema.
@@ -33,7 +33,7 @@ Eigene Modelle und Skills bauen nur ausgewählte Personen. Dafür je eine Gruppe
 | `sharing.skills`, `sharing.public_skills` | aus | aus | aus |
 
 - **Import-Rechte zählen mit:** Open WebUI lässt das Anlegen auch mit `*_import` zu. Für alle anderen müssen sie deshalb aus sein.
-- **Chat-Built-ins (0.14):** Das Anlegen von Skills und Modellen im Chat hängt an denselben Rechten, steht also nur den Autor:innen offen.
+- **Chat-Built-ins:** Das Anlegen von Skills und Modellen im Chat hängt an denselben Rechten, steht also nur den Autor:innen offen.
 - **Gruppenhierarchie:** Eine Autorengruppe nie über andere Gruppen hängen, sonst erben alle Mitglieder der Untergruppen die Autorenrechte.
 - **Teilen:** Modelle über den Freigabe-Antrag (Approver-Gruppe), Skills über die Skill-Einreichung (Admins). Private Skills werden nur in den eigenen Chats angeboten.
 
@@ -57,13 +57,13 @@ Verbindungen zu Tool-Servern (MCP, OpenAPI) legen nur Admins an. An den Rechten 
 - Bestehende Gruppenfreigaben bleiben, wie sie sind. Der Self-Service ergänzt nur.
 - Konnektoren mit sensiblen Daten in den Katalogangaben auf „keine Anträge“ stellen oder verbergen.
 - `ENABLE_PERSISTENT_CONFIG` muss an sein (Standard). Sonst kann die Function keine Freigaben speichern und sperrt Anträge.
-- Ab 0.14 braucht, wer ein Modell mit Konnektor speichert, selbst Zugriff auf den Konnektor. Autorengruppen also bei Bedarf freigeben lassen.
+- Wer ein Modell mit Konnektor speichert, braucht selbst Zugriff auf den Konnektor. Autorengruppen also bei Bedarf freigeben lassen.
 
 ### Allgemeine Hinweise
 
 - Rechte addieren sich: Open WebUI kombiniert Standardrechte und alle Gruppen, das großzügigste Recht gewinnt. **Keine Gruppe** außer Admins sollte Sharing-Rechte oder `workspace.tools` haben, sonst lässt sich der Freigabeschritt umgehen.
 - Mitglieder einer Untergruppe zählen auch zur übergeordneten Gruppe. KB-Pflege darf deshalb **nicht** unter KB-Freigabe hängen, sonst gelten alle Pflegenden als Approver.
-- Ab 0.14 gibt es zusätzlich `access_grants.allow_teams`. Für die Freigabe spielt es keine Rolle, weil die Prüfenden die Zielgruppe festlegen.
+- Zusätzlich gibt es `access_grants.allow_teams`. Für die Freigabe spielt es keine Rolle, weil die Prüfenden die Zielgruppe festlegen.
 
 ### Standardrechte per Umgebungsvariable
 
@@ -106,7 +106,7 @@ Für den Kopie-Modus zusätzlich ein Service-Konto anlegen (Admin-Panel → Benu
 **Neuinstallation:**
 
 1. Inhalt von `functions/workspace_self_service.py` kopieren.
-2. Open WebUI 0.13: *Admin-Panel → Functions → +*. Open WebUI 0.14: *Einstellungen → Functions → +*.
+2. *Admin-Panel → Functions → +* (`/admin/functions`).
 3. Einfügen, speichern. Open WebUI erkennt den Typ „Event“ an der Klasse `Event`.
 4. Function **aktivieren**.
 

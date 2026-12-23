@@ -1,4 +1,4 @@
-"""Archivierte Konten (Open WebUI ab 0.14.1): offene Anträge schließen.
+"""Archivierte Konten: offene Anträge schließen.
 
 Archivierte Personen können sich nicht mehr anmelden, ihre Anträge blieben sonst offen und zählten weiter
 gegen das Limit, wenn das Konto wiederhergestellt wird. Auslöser ist das Event user.archived, die stündliche
@@ -22,7 +22,7 @@ async def _archived_ids(user_ids) -> set[str]:
     except Exception as e:
         log.debug("self-service: Archivstatus nicht lesbar: %s", e)
         return set()
-    return {u.id for u in users if getattr(u, "archived_at", None)}
+    return {u.id for u in users if u.archived_at}
 
 
 async def _close_archived_requests(user_id: Optional[str] = None) -> int:

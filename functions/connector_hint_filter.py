@@ -2,7 +2,7 @@
 title: Konnektor-Hinweis (Self-Service)
 author: dnhrtmn
 version: 1.2.0
-required_open_webui_version: 0.13.0
+required_open_webui_version: 0.14.3
 description: Erkennt im Chat Konnektoren ohne Freigabe und passende Katalogeinträge, die die Person noch nicht nutzt. Sagt dem Modell, wie es damit umgehen soll, und hängt an genau diese Antwort eine Karte mit dem Weg ins Self-Service. Braucht die Event-Function „Workspace Self-Service“ ab 2.1.0.
 """
 

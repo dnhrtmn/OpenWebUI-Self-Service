@@ -2,7 +2,7 @@
 title: Workspace Self-Service – Anträge & Freigaben
 author: dnhrtmn
 version: 2.1.1
-required_open_webui_version: 0.13.0
+required_open_webui_version: 0.14.3
 description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, das Teilen eigener Modelle, die Einreichung von Tools und Skills mit Prüfung durch Admins, einen Konnektor-Katalog mit Zugriffsanträgen und ab 2.0 einen Katalog geprüfter Inhalte („Plugins“) mit Eintrag in der Seitenleiste und Karten im Chat (mit Filter und Tool). Event-Function nach dem Prune-Muster (Classic298), nur Open WebUI, keine externen Dienste.
 """
 
@@ -70,7 +70,7 @@ description: Self-Service-Portal mit Freigabeschritt für Wissensdatenbanken, da
 #   event.py        Event-Function
 #   ui/             Portal-Seite (index.html, style.css, app.js), Seitenleiste (loader.js)
 #
-# Mit Integrationstests gegen Open WebUI 0.13.0 und 0.14.0 geprüft (tests/integration/).
+# Mit Integrationstests gegen Open WebUI 0.14.3 geprüft (tests/integration/), Mindestversion ab 2.1.1.
 # Dokumentation: docs/ im Repository OpenWebUI-Self-Service.
 # ---------------------------------------------------------------------------
 
@@ -87,11 +87,7 @@ import logging
 import re
 import time
 
-
-try:  # Teams gibt es erst ab Open WebUI 0.14 (Access-Grant-Principal "team")
-    from open_webui.models.teams import Teams
-except ImportError:
-    Teams = None
+from open_webui.models.teams import Teams
 
 log = logging.getLogger("workspace_self_service")
 log.setLevel(logging.INFO)
@@ -116,7 +112,7 @@ MAINT_START_DELAY = 30
 MAINTENANCE_ENABLED = True  # Tests schalten den Hintergrund-Task ab
 ANALYZE_TIMEOUT = 10
 PREFIX_RE = re.compile(r"^/[a-z0-9][a-z0-9-]{0,39}$")
-VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in 0.13/0.14
+VERIFIED_ROLES = ("user", "admin")  # = VERIFIED_USER_ROLES in Open WebUI 0.14.3
 KINDS = ("knowledge", "share", "tool", "skill", "connector", "access")
 ADMIN_KINDS = ("tool", "skill")  # Inhalt kann Code ausführen bzw. anleiten -> nur Admins
 CONFIRM_KINDS = ("skill",)  # Freigabe macht den Inhalt sofort wirksam -> ausdrückliche Bestätigung (S02)
@@ -737,7 +733,7 @@ async def _can_decide(user, rec: dict, v: dict) -> bool:
 
 
 async def _without_archived(ids: set[str]) -> set[str]:
-    """Archivierte Konten (Open WebUI ab 0.14.1) bleiben in ihren Gruppen, können sich aber nicht mehr anmelden.
+    """Archivierte Konten bleiben in ihren Gruppen, können sich aber nicht mehr anmelden.
     Als Prüfende und Empfänger:innen zählen sie nicht, sonst fiele z. B. der Rückfall auf die Admins weg."""
     if not ids:
         return ids
@@ -746,7 +742,7 @@ async def _without_archived(ids: set[str]) -> set[str]:
     except Exception as e:
         log.debug("self-service: Archivstatus nicht lesbar: %s", e)
         return ids
-    return ids - {u.id for u in users if getattr(u, "archived_at", None)}
+    return ids - {u.id for u in users if u.archived_at}
 
 
 async def _group_member_ids(gid: str) -> set[str]:
@@ -800,26 +796,24 @@ async def _approver_user_ids(v: dict) -> set[str]:
 
 async def _admin_user_ids() -> set[str]:
     try:
-        res = await Users.get_users(filter={"roles": ["admin"]}, limit=500)
+        res = await Users.get_users(filter={"roles": ["admin"], "archived": False}, limit=500)
         users = res.get("users", []) if isinstance(res, dict) else res
-        return {u["id"] if isinstance(u, dict) else u.id for u in users
-                if not (u.get("archived_at") if isinstance(u, dict) else getattr(u, "archived_at", None))}
+        return {u["id"] if isinstance(u, dict) else u.id for u in users}
     except Exception as e:
         log.warning("self-service: Admins nicht lesbar: %s", e)
         return set()
 
 
 async def _user_audiences(user) -> list[dict]:
-    """Zielgruppen, die die Person beantragen darf: eigene Gruppen, ab 0.14 auch eigene Teams."""
+    """Zielgruppen, die die Person beantragen darf: eigene Gruppen und eigene Teams."""
     out = [
         {"type": "group", "id": g.id, "name": g.name}
         for g in await Groups.get_groups_by_member_id(user.id, include_inherited=True)
     ]
-    if Teams is not None:
-        try:
-            out += [{"type": "team", "id": t.id, "name": t.name} for t in await Teams.get_teams_by_member_id(user.id)]
-        except Exception as e:  # Teams deaktiviert / Tabelle fehlt
-            log.debug("self-service: Teams nicht lesbar: %s", e)
+    try:
+        out += [{"type": "team", "id": t.id, "name": t.name} for t in await Teams.get_teams_by_member_id(user.id)]
+    except Exception as e:
+        log.debug("self-service: Teams nicht lesbar: %s", e)
     return out
 
 
@@ -828,11 +822,10 @@ async def _audience_names() -> dict[tuple, str]:
     if c and time.monotonic() - c["at"] < CACHE_TTL:
         return c["names"]
     names = {("group", g.id): g.name for g in await Groups.get_all_groups()}
-    if Teams is not None:
-        try:
-            names.update({("team", t.id): t.name for t in await Teams.get_all_teams()})
-        except Exception as e:
-            log.debug("self-service: Teams nicht lesbar: %s", e)
+    try:
+        names.update({("team", t.id): t.name for t in await Teams.get_all_teams()})
+    except Exception as e:
+        log.debug("self-service: Teams nicht lesbar: %s", e)
     _STATE["names"] = {"at": time.monotonic(), "names": names}
     return names
 
@@ -893,7 +886,7 @@ from fastapi import HTTPException, Request
 
 
 def _same_origin(request: Request) -> bool:
-    """Kommt der Aufruf aus einer Seite derselben Herkunft? Fetch Metadata wie Open WebUI ab 0.14.2
+    """Kommt der Aufruf aus einer Seite derselben Herkunft? Fetch Metadata wie Open WebUI
     (utils/sessions.same_origin). Sec-Fetch-Site und Origin setzt der Browser, Skripte können sie nicht fälschen."""
     site = request.headers.get("sec-fetch-site")
     origin = request.headers.get("origin")
@@ -907,8 +900,8 @@ def _same_origin(request: Request) -> bool:
 
 def _require_write_auth(request: Request) -> None:
     # CSRF-Härtung für zustandsändernde Aufrufe: mit Bearer-Header (Skripte, API-Keys) oder aus dem Browser
-    # nur von derselben Herkunft. Seit Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage,
-    # das Portal meldet sich per Cookie an. Bis 2.1.0 galt: nie ohne Bearer-Header.
+    # nur von derselben Herkunft. Open WebUI legt im Browser kein Token im localStorage ab, das Portal meldet
+    # sich per Cookie an. Bis 2.1.0 galt: nie ohne Bearer-Header.
     if request.headers.get("authorization", "").lower().startswith("bearer "):
         return
     if not _same_origin(request):
@@ -4100,8 +4093,8 @@ POLICY_FORBIDDEN = ("workspace.tools", "workspace.tools_import", "sharing.models
                     "sharing.skills", "sharing.public_skills")
 POLICY_AUTHORS = ("workspace.models", "workspace.models_import", "workspace.skills", "workspace.skills_import")
 POLICY_MAINTAINERS = ("workspace.knowledge",)
-# Ab 2.1.1, Rechte aus Open WebUI 0.14.1. Geprüft nur, wenn die Funktion global an ist (Config-Schlüssel), und
-# abschaltbar über das Valve policy_exempt_permissions, wenn ein Recht bewusst freigegeben ist.
+# Ab 2.1.1. Geprüft nur, wenn die Funktion global an ist (Config-Schlüssel), und abschaltbar über das Valve
+# policy_exempt_permissions, wenn ein Recht bewusst freigegeben ist.
 POLICY_OPTIONAL = {
     # Über Tether eingebundene MCP- und OpenAPI-Server sieht nur die Person selbst: an Katalog und Freigabe vorbei.
     "features.tether": ("tether.enable", "umgeht Konnektor-Katalog und Freigabe"),
@@ -4138,7 +4131,7 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
     authors = set(_csv(v.get("author_group_ids", "")))
     maintainers = set(_csv(v.get("maintainer_group_id", ""))) | set(_csv(v.get("approver_group_ids", "")))
     exempt = set(_csv(v.get("policy_exempt_permissions", "")))
-    # Ohne Schlüssel (Open WebUI vor 0.14.1) gilt die Funktion als aus, das Recht gibt es dort nicht.
+    # Funktion global aus: das Recht wirkt nicht und wird nicht gemeldet.
     gates = {gate: bool(await Config.get(gate, False)) for gate, _ in POLICY_OPTIONAL.values()}
     optional = {key: rule for key, (gate, rule) in POLICY_OPTIONAL.items() if gates[gate] and key not in exempt}
     violations = []
@@ -4179,7 +4172,7 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
 # ===========================================================================
 # src/wss/ops/archived.py
 # ===========================================================================
-# Archivierte Konten (Open WebUI ab 0.14.1): offene Anträge schließen.
+# Archivierte Konten: offene Anträge schließen.
 #
 # Archivierte Personen können sich nicht mehr anmelden, ihre Anträge blieben sonst offen und zählten weiter
 # gegen das Limit, wenn das Konto wiederhergestellt wird. Auslöser ist das Event user.archived, die stündliche
@@ -4203,7 +4196,7 @@ async def _archived_ids(user_ids) -> set[str]:
     except Exception as e:
         log.debug("self-service: Archivstatus nicht lesbar: %s", e)
         return set()
-    return {u.id for u in users if getattr(u, "archived_at", None)}
+    return {u.id for u in users if u.archived_at}
 
 
 async def _close_archived_requests(user_id: Optional[str] = None) -> int:
@@ -5639,12 +5632,11 @@ class Event:
         if name == "system.startup.completed":  # feuert auf jeder Replica
             await _init(__app__, valves)
             return
-        # 0.13.x: function.enable_started; 0.14: function.enabling
-        if own and name in ("function.enable_started", "function.enabling", "function.valves_updated", "function.updated"):
+        if own and name in (EVENTS.FUNCTION_ENABLING.name, EVENTS.FUNCTION_VALVES_UPDATED.name, EVENTS.FUNCTION_UPDATED.name):
             _STATE["cache"] = {}
             await _init(__app__, valves, force=True)
             return
-        if own and name in ("function.disable_started", "function.disabling"):
+        if own and name == EVENTS.FUNCTION_DISABLING.name:
             _STATE["cache"] = {}
             _sidebar_sync(valves, active=False)  # andere Replicas: das Skript blendet den Eintrag aus, die Wartung räumt auf
             return
@@ -5655,14 +5647,11 @@ class Event:
 
 async def _on_event(name: str, subject_id: Optional[str]) -> None:
     """Fremde Änderungen sofort prüfen. Events kommen ohne Wiederholung, der stündliche Abgleich fängt Lücken."""
-    def ev(attr: str, fallback: str) -> str:  # Namen aus dem Katalog, damit Umbenennungen auffallen
-        return getattr(getattr(EVENTS, attr, None), "name", fallback)
-
-    model_upd, skill_upd = ev("MODEL_UPDATED", "model.updated"), ev("SKILL_UPDATED", "skill.updated")
-    servers_upd = ev("CONFIG_TOOL_SERVERS_UPDATED", "config.tool_servers.updated")
-    policy_events = {ev("USER_PERMISSIONS_UPDATED", "user.permissions_updated"), ev("GROUP_UPDATED", "group.updated"),
-                     ev("GROUP_CREATED", "group.created")}
-    user_archived = ev("USER_ARCHIVED", "user.archived")  # ab Open WebUI 0.14.1
+    # Namen aus dem Katalog von Open WebUI 0.14.3, Umbenennungen fallen im Integrationstest auf
+    model_upd, skill_upd = EVENTS.MODEL_UPDATED.name, EVENTS.SKILL_UPDATED.name
+    servers_upd = EVENTS.CONFIG_TOOL_SERVERS_UPDATED.name
+    policy_events = {EVENTS.USER_PERMISSIONS_UPDATED.name, EVENTS.GROUP_UPDATED.name, EVENTS.GROUP_CREATED.name}
+    user_archived = EVENTS.USER_ARCHIVED.name
     if name == servers_upd:  # Chat-Hinweis: Verbindungen geändert, Index sofort neu aufbauen
         _chat_reset()
     if name not in {model_upd, skill_upd, servers_upd, user_archived} | policy_events:
@@ -5842,8 +5831,8 @@ button.tile strong{font-size:15px}button.tile .sum{font-size:13px}
 </main><script>
 (function(){
 const P=__PREFIX_JSON__;
-// Anmeldung über das Cookie von Open WebUI (gleiche Herkunft, ab 2.1.1). Seit Open WebUI 0.14.2 liegt im Browser
-// kein Token mehr im localStorage; das HttpOnly-Cookie "token" setzt Open WebUI bei jeder Erneuerung neu.
+// Anmeldung über das Cookie von Open WebUI (gleiche Herkunft, ab 2.1.1). Open WebUI legt im Browser kein Token im
+// localStorage ab; das HttpOnly-Cookie "token" setzt es bei jeder Erneuerung neu.
 const EMBEDDED=window.self!==window.top;
 const STATUS={pending:'offen',approving:'in Bearbeitung',approved:'freigegeben',rejected:'abgelehnt',failed:'Fehler',withdrawn:'zur\\u00fcckgezogen',revoked:'entzogen',revoking:'wird entzogen'};
 const PER_PAGE=20;
@@ -5853,7 +5842,7 @@ const CTYPE={mcp:'MCP',openapi:'OpenAPI'};
 const TARGET={model:'Modell',skill:'Skill',tool:'Tool'};
 function reviewer(){return me.is_approver||me.is_admin_reviewer;}
 let me=null,items=[],current='mine',conns=[],focusConn='',focusEntry='';
-// Zugangstoken leben ab Open WebUI 0.14.2 nur 15 Minuten. Im Overlay erneuert Open WebUI die Sitzung über den
+// Zugangstoken leben standardmäßig 15 Minuten (ACCESS_TOKEN_MAX_AGE). Im Overlay erneuert Open WebUI die Sitzung über den
 // eigenen fetch-Wrapper im Elternfenster; ein Aufruf darüber setzt auch das Cookie neu. Als eigene Seite geht das
 // nicht (dafür braucht es den Browser-Schlüssel von Open WebUI), dann führt der Weg über die Startseite.
 async function renew(){
@@ -6507,18 +6496,17 @@ if(EMBEDDED){
   document.body.classList.add('embedded');
   document.addEventListener('keydown',function(e){if(e.key==='Escape')window.parent.postMessage({type:'wss-close'},location.origin);});
 }
-// Abmeldung bei Inaktivität (Open WebUI ab 0.14.2, BROWSER_SESSION_IDLE_TIMEOUT): Open WebUI zählt nur Eingaben im
+// Abmeldung bei Inaktivität (BROWSER_SESSION_IDLE_TIMEOUT): Open WebUI zählt nur Eingaben im
 // eigenen Fenster, Eingaben im Portal sieht es nicht. Wie Open WebUI selbst höchstens alle 30 Sekunden melden und
 // die anderen Fenster über den Kanal "webui-session" informieren. Ab- und Anmeldung in einem anderen Tab gelten auch hier.
 (function(){
-  const GAP=30000;let last=-Infinity,off=false,bc=null;
+  const GAP=30000;let last=-Infinity,bc=null;
   try{bc=new BroadcastChannel('webui-session');
     bc.onmessage=function(e){if(e.data==='logout')relogin();else if(e.data==='login')location.reload();};}catch(e){}
   async function seen(ev){
-    if(off||!ev.isTrusted||document.hidden)return;
+    if(!ev.isTrusted||document.hidden)return;
     const now=performance.now();if(now-last<GAP)return;last=now;
     try{const r=await fetch('/api/v1/auths/sessions/activity',{method:'POST',credentials:'same-origin',cache:'no-store'});
-      if(r.status===404||r.status===405){off=true;return;}  // Open WebUI vor 0.14.2: keine Abmeldung bei Inaktivität
       if(r.ok&&bc)bc.postMessage('activity');
     }catch(e){last=now-GAP+1000;}
   }
@@ -6560,7 +6548,7 @@ _LOADER_JS = """// Eintrag in der Seitenleiste von Open WebUI für das Self-Serv
   const OK_AFTER = 300000, RETRY_AFTER = 10000;  // ms: erneut fragen nach Erfolg bzw. nach einem vorübergehenden Fehler
   const AUTH_RETRY = 2000, AUTH_TRIES = 5;      // 401 beim Laden: Open WebUI erneuert die Sitzung evtl. gerade
 
-  // An- und Abmeldung (ab 2.1.1): Seit Open WebUI 0.14.2 liegt kein Token mehr im localStorage, angemeldet wird per
+  // An- und Abmeldung (ab 2.1.1): Open WebUI legt kein Token im localStorage ab, angemeldet wird per
   // HttpOnly-Cookie. Den Stand verwirft deshalb die Anmeldeseite (/auth) und der Kanal "webui-session", über den
   // Open WebUI An- und Abmeldungen an alle Fenster meldet. Danach wird sofort neu gefragt.
   const onAuthPage = () => location.pathname === "/auth" || location.pathname.startsWith("/auth/");

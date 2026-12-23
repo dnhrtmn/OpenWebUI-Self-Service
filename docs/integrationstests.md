@@ -7,10 +7,10 @@
 | Open WebUI | Umgebung | Ergebnis |
 |---|---|---|
 | 0.14.3 (Testziel) | 2 Replicas, PostgreSQL 16, Redis 7 | 103 von 103 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026, mit Prüfung der Version beider Replicas). Anmeldung im Browser über das Formular, kein Token im localStorage, Aktivität aus dem Overlay gemeldet |
-| 0.14.0 (nicht mehr Testziel) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026; ebenso 2.1.0 am 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
-| 0.13.0 (nicht mehr Testziel) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
+| 0.14.0 (nicht mehr unterstützt) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.1 mit Browser-Test, 20.12.2026; ebenso 2.1.0 am 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
+| 0.13.0 (nicht mehr unterstützt) | 2 Replicas, PostgreSQL 16, Redis 7 | 100 von 100 Prüfungen bestanden (Function 2.1.0 mit Browser-Test, 17.12.2026, Schnittstelle für den Chat auf beiden Replicas registriert); 64 von 64 mit 1.0.0 |
 
-In den Server-Logs beider Läufe: keine Fehler der Function. Mit 2.1.1 gegen 0.14.3 meldet der Compliance-Check auf der frischen Instanz `features.tether` in den Standardrechten, weil Tether dort ab Werk an ist. Das ist gewollt. Gegen 0.13.0 ist 2.1.1 nicht mehr geprüft.
+In den Server-Logs beider Läufe: keine Fehler der Function. Mit 2.1.1 gegen 0.14.3 meldet der Compliance-Check auf der frischen Instanz `features.tether` in den Standardrechten, weil Tether dort ab Werk an ist. Das ist gewollt.
 
 In den Server-Logs der Läufe mit 2.1.0: keine Fehler der Function. Die einzigen Fehlermeldungen kamen vom Embedding der Wissensdatenbank-Beschreibung, weil die Testumgebung kein Embedding-Backend hat.
 
@@ -38,7 +38,7 @@ Nicht abgedeckt: Laden in die Oberfläche von Open WebUI selbst (Toast beim nati
 Die Tests legen Personen, Gruppen, Modelle und Verbindungen an und ändern Standardrechte. **Nur gegen eine Testumgebung laufen lassen.**
 
 ```bash
-OWUI_IMAGE=registry.intern/open-webui:v0.14.0 \
+OWUI_IMAGE=registry.intern/open-webui:v0.14.3 \
 POSTGRES_IMAGE=registry.intern/postgres:16 REDIS_IMAGE=registry.intern/redis:7 \
 tests/integration/podman_env.sh up
 
@@ -72,4 +72,4 @@ Von Hand gegen Open WebUI 0.14.0 geprüft (eine Instanz, SQLite, Modell über ei
 - Health meldet `chat.registered = true`.
 - Karte (Filter 1.1.0): hängt nur an der Antwort mit Treffer, nicht an anderen; bleibt nach dem Neuladen. Mit `chat_links` öffnet „Zugriff beantragen“ das Overlay `?embed=1#connectors/mcp:monitoring` mit gefiltertem Konnektor und aufgeklapptem Antrag, kein neuer Tab. Ohne `chat_links` erscheint in der Karte der Strg-Klick-Hinweis. Gegengeprüft: Ein normaler Link aus dem abgeschotteten iframe öffnet einen Tab mit Herkunft `null`, in dem `localStorage` gesperrt ist (Grund für das Skript).
 
-Gegen 0.13.0 ist das nur über den Quellcode geprüft (`ElicitationDialog.svelte` mit `requestedSchema`, `input` mit Auswahl, `__request__` in Filtern und Actions); in `run_integration.py` ist der Chat-Hinweis noch nicht aufgenommen.
+Gegen 0.14.3 ist der Chat-Hinweis noch nicht von Hand geprüft, in `run_integration.py` ist er noch nicht aufgenommen. Im Quellcode von 0.14.3 vorhanden: das Ereignis `request:elicitation`, der Embeds-Container und die Zuordnung der Actions je Modell oder global (`utils/models.py`).

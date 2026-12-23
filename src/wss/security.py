@@ -12,7 +12,7 @@ from .core import _RATE, SOURCE, log, _now
 
 
 def _same_origin(request: Request) -> bool:
-    """Kommt der Aufruf aus einer Seite derselben Herkunft? Fetch Metadata wie Open WebUI ab 0.14.2
+    """Kommt der Aufruf aus einer Seite derselben Herkunft? Fetch Metadata wie Open WebUI
     (utils/sessions.same_origin). Sec-Fetch-Site und Origin setzt der Browser, Skripte können sie nicht fälschen."""
     site = request.headers.get("sec-fetch-site")
     origin = request.headers.get("origin")
@@ -26,8 +26,8 @@ def _same_origin(request: Request) -> bool:
 
 def _require_write_auth(request: Request) -> None:
     # CSRF-Härtung für zustandsändernde Aufrufe: mit Bearer-Header (Skripte, API-Keys) oder aus dem Browser
-    # nur von derselben Herkunft. Seit Open WebUI 0.14.2 liegt im Browser kein Token mehr im localStorage,
-    # das Portal meldet sich per Cookie an. Bis 2.1.0 galt: nie ohne Bearer-Header.
+    # nur von derselben Herkunft. Open WebUI legt im Browser kein Token im localStorage ab, das Portal meldet
+    # sich per Cookie an. Bis 2.1.0 galt: nie ohne Bearer-Header.
     if request.headers.get("authorization", "").lower().startswith("bearer "):
         return
     if not _same_origin(request):

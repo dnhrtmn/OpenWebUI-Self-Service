@@ -62,7 +62,7 @@ Bewusst zurückgestellt: eigene Sandbox für Tools, mehrstufige Genehmigungen, e
 | S15 | Approver organisationsweit | Zuständigkeit je Zielgruppe (Fachbereich) und je Konnektor (Datenverantwortliche), Pflege im Reiter „Betrieb“ | Tabelle `selfservice_responsibility` |
 | K5 | Zugriffe werden nie überprüft | Reiter „Rezertifizierung“: Liste und Entzug je Konnektor, Erinnerung per Inbox | `recertify_days` |
 | – | Anwendung braucht DDL-Rechte | `sql/postgresql/schema.sql` vorab einspielen, `auto_migrate` aus; Health meldet ein unvollständiges Schema | `auto_migrate` |
-| – | Nur Stubs getestet | Integrationstests gegen echte Instanzen 0.14.3 (zwei Replicas, PostgreSQL, Redis, Browser; bis 2.1.1 auch 0.13.0 und 0.14.0), siehe [integrationstests.md](integrationstests.md) | `tests/integration/` |
+| – | Nur Stubs getestet | Integrationstests gegen echte Instanzen 0.14.3 (zwei Replicas, PostgreSQL, Redis, Browser; bis 2.1.0 auch 0.13.0 und 0.14.0), siehe [integrationstests.md](integrationstests.md) | `tests/integration/` |
 
 ## Phase 1 (0.7.0)
 
@@ -168,7 +168,7 @@ Die Function prüft die Standardrechte und jede Gruppe gegen diese Policy:
 | `workspace.tools`, `workspace.tools_import`, `sharing.models`, `sharing.public_models`, `sharing.knowledge`, `sharing.public_knowledge`, `sharing.tools`, `sharing.public_tools`, `sharing.skills`, `sharing.public_skills` | niemanden außer Admins |
 | `workspace.models`, `workspace.models_import`, `workspace.skills`, `workspace.skills_import` | Gruppen aus `author_group_ids` |
 | `workspace.knowledge` | Gruppe aus `maintainer_group_id` und Approver-Gruppen |
-| `features.tether` (umgeht Konnektor-Katalog und Freigabe), `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts` (ab 2.1.1, Open WebUI ab 0.14.1) | niemanden außer Admins, solange die Funktion global an ist; Ausnahmen über `policy_exempt_permissions` |
+| `features.tether` (umgeht Konnektor-Katalog und Freigabe), `sharing.canvas`, `sharing.public_canvas`, `sharing.artifacts`, `sharing.public_artifacts` (ab 2.1.1) | niemanden außer Admins, solange die Funktion global an ist; Ausnahmen über `policy_exempt_permissions` |
 
 Zeitpunkte: beim Start (spätestens nach 30 Sekunden), stündlich, bei `user.permissions_updated`, `group.updated` und `group.created` sowie per Knopf im Reiter „Betrieb“. Ändert sich die Liste der Abweichungen, erhalten alle Admins genau eine Inbox-Nachricht und das Log eine Warnung. Der Health-Endpunkt zeigt die Anzahl.
 

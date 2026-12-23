@@ -17,8 +17,8 @@ POLICY_FORBIDDEN = ("workspace.tools", "workspace.tools_import", "sharing.models
                     "sharing.skills", "sharing.public_skills")
 POLICY_AUTHORS = ("workspace.models", "workspace.models_import", "workspace.skills", "workspace.skills_import")
 POLICY_MAINTAINERS = ("workspace.knowledge",)
-# Ab 2.1.1, Rechte aus Open WebUI 0.14.1. Geprüft nur, wenn die Funktion global an ist (Config-Schlüssel), und
-# abschaltbar über das Valve policy_exempt_permissions, wenn ein Recht bewusst freigegeben ist.
+# Ab 2.1.1. Geprüft nur, wenn die Funktion global an ist (Config-Schlüssel), und abschaltbar über das Valve
+# policy_exempt_permissions, wenn ein Recht bewusst freigegeben ist.
 POLICY_OPTIONAL = {
     # Über Tether eingebundene MCP- und OpenAPI-Server sieht nur die Person selbst: an Katalog und Freigabe vorbei.
     "features.tether": ("tether.enable", "umgeht Konnektor-Katalog und Freigabe"),
@@ -55,7 +55,7 @@ async def _policy_check(v: dict, notify: bool = True) -> dict:
     authors = set(_csv(v.get("author_group_ids", "")))
     maintainers = set(_csv(v.get("maintainer_group_id", ""))) | set(_csv(v.get("approver_group_ids", "")))
     exempt = set(_csv(v.get("policy_exempt_permissions", "")))
-    # Ohne Schlüssel (Open WebUI vor 0.14.1) gilt die Funktion als aus, das Recht gibt es dort nicht.
+    # Funktion global aus: das Recht wirkt nicht und wird nicht gemeldet.
     gates = {gate: bool(await Config.get(gate, False)) for gate, _ in POLICY_OPTIONAL.values()}
     optional = {key: rule for key, (gate, rule) in POLICY_OPTIONAL.items() if gates[gate] and key not in exempt}
     violations = []

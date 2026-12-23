@@ -1,10 +1,12 @@
 # Kompatibilität
 
-Testziel ab 2.1.1: nur Open WebUI 0.14.3 (Smoke-Test, CI und Integrationstest mit zwei Replicas, PostgreSQL, Redis und Browser), siehe [integrationstests.md](integrationstests.md). Bis 2.1.1 liefen die Tests zusätzlich gegen 0.13.0 und 0.14.0. Die Unterschiede unten bleiben als Referenz, der Code enthält die Fallbacks für 0.13 weiterhin, getestet werden sie nicht mehr.
+Mindestversion und einziges Testziel ab 2.1.1: Open WebUI 0.14.3 (Smoke-Test, CI und Integrationstest mit zwei Replicas, PostgreSQL, Redis und Browser), siehe [integrationstests.md](integrationstests.md). Ältere Versionen werden nicht mehr unterstützt, die Rückfälle für 0.13 und 0.14.0 sind ausgebaut. Bis 2.1.0 waren 0.13.x und 0.14.0 unterstützt.
 
-Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI, ab 2.1.1 zusätzlich gegen `v0.14.3` (Quellcode und laufende Instanz).
+Geprüft gegen den Quellcode des Tags `v0.14.3` von Open WebUI und gegen eine laufende Instanz.
 
-## Unterschiede 0.14.0 / 0.14.3
+## Änderungen von 0.14.0 zu 0.14.3
+
+Grund für 2.1.1. Wer eine Testumgebung mit 2.1.0 auf Open WebUI 0.14.0 betreibt, aktualisiert beides gemeinsam ([betrieb.md](betrieb.md#update-auf-211-open-webui-0143)).
 
 | Thema | 0.14.0 | 0.14.3 | Folge für die Function |
 |---|---|---|---|
@@ -18,24 +20,23 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI, ab
 | Genutzte interne Schnittstellen | | Signaturen unverändert, `Skills.get_skills` mit neuem optionalem `defer_content` | kein Einfluss, Aufruf ohne Argumente |
 | FastAPI | 0.163.2 | 0.163.2 | |
 
-## Unterschiede 0.13 / 0.14
+## Verhalten von Open WebUI 0.14.3, auf das sich die Function stützt
 
-| Thema | 0.13.0 | 0.14.0 | Folge für die Function |
-|---|---|---|---|
-| Event beim Aktivieren | `function.enable_started` | `function.enabling` | beide werden behandelt |
-| Event beim Deaktivieren | `function.disable_started` | `function.disabling` | beide werden behandelt |
-| Teams | gibt es nicht | neuer Access-Grant-Typ `team` (`ENABLE_TEAMS`) | Teams werden automatisch als Zielgruppe angeboten, wenn das Modul vorhanden ist |
-| FastAPI | 0.136.3 | 0.163.2, eingebundene Router werden gekapselt (`_IncludedRouter`) | Routensuche durchläuft auch gekapselte Router |
-| Ort der Functions im UI | Admin-Panel → Functions | Einstellungen → Functions | nur Installationsanleitung |
-| Chat-Built-ins legen Modelle, Skills, Tools an | gibt es nicht | ja, über direkte Python-Aufrufe | kein Einfluss: Modelle/Skills bleiben ohne Sharing-Recht privat, Tools scheitern ohne `workspace.tools` |
-| `POST /api/v1/knowledge/create` | unverändert | unverändert | Guard funktioniert in beiden |
-| `create_new_tools(request, form_data, user, db)` | unverändert | unverändert | bis 0.9 von der Tool-Freigabe genutzt, ab 1.0 nicht mehr |
-| `Config.get(key, default)` | ohne `db` | mit optionalem `db` | ab 1.0 liest die Function die Zeile `tool_server.connections` selbst (`SELECT … FOR UPDATE`) und schreibt mit `Config.upsert(…, db=…)`, das gibt es in beiden Versionen |
-| `create_new_skill(request, form_data, user, db)` | unverändert | unverändert | Skill-Freigabe ruft ihn mit `db=None` auf, wie das Chat-Built-in |
-| Skills im Systemprompt | alle zugänglichen Skills werden bei aktiven Skill-Built-ins aufgelistet | ebenso | Grund für die Skill-Einreichung mit Admin-Prüfung |
-| eigene Event-Namen in `publish_event` | abgelehnt | abgelehnt | Benachrichtigung über die Inbox |
-| Konnektoren (`tool_server.connections`) | `config.access_grants`, Prüfung per `has_connection_access` | ebenso | Katalog und Freigabe identisch in beiden Versionen |
-| Modell mit Konnektor speichern | ohne Zugriffsprüfung auf die Konnektoren | nur mit Zugriff auf alle hinterlegten Konnektoren | Autorengruppen brauchen in 0.14 selbst Zugriff |
+| Thema | Verhalten in 0.14.3 | Folge für die Function |
+|---|---|---|
+| Events beim Aktivieren und Deaktivieren | `function.enabling`, `function.disabling` | Init bzw. Abbau der Routen und des Seitenleisten-Eintrags |
+| Teams | Access-Grant-Typ `team` (`ENABLE_TEAMS`), Modul `open_webui.models.teams` | Teams werden als Zielgruppe angeboten |
+| FastAPI | 0.163.2, eingebundene Router werden gekapselt (`_IncludedRouter`) | Routensuche durchläuft auch gekapselte Router |
+| Ort der Functions im UI | Admin-Panel → Functions (`/admin/functions`) | nur Installationsanleitung |
+| Chat-Built-ins legen Modelle und Skills an | über die Router-Funktionen `create_new_model` und `create_new_skill` in Python (`tools/builtin.py`), also mit deren Rechteprüfung, aber ohne HTTP-Route | kein Einfluss: ohne `workspace.models`/`workspace.skills` scheitern sie, ohne Sharing-Recht bleiben die Objekte privat; Tools über `manage_tool` scheitern ohne `workspace.tools` |
+| `POST /api/v1/knowledge/create` | einziger Weg für Nicht-Admins, eine Wissensdatenbank anzulegen; `/external/knowledge/create` und `/external/source/create` nur für Admins | Guard greift |
+| `create_new_tools(request, form_data, user, db)` | unverändert | bis 0.9 von der Tool-Freigabe genutzt, ab 1.0 nicht mehr |
+| `Config.get(key, default)` | mit optionalem `db` | die Function liest die Zeile `tool_server.connections` selbst (`SELECT … FOR UPDATE`) und schreibt mit `Config.upsert(…, db=…)` |
+| `create_new_skill(request, form_data, user, db)` | unverändert | Skill-Freigabe ruft ihn mit `db=None` auf, wie das Chat-Built-in |
+| Skills im Chat | bei aktiven Skill-Built-ins bekommt das Modell alle zugänglichen Skills als verstecktes Tool-Ergebnis (`<available_skills>`, `utils/middleware.py`) | Grund für die Skill-Einreichung mit Admin-Prüfung |
+| eigene Event-Namen in `publish_event` | abgelehnt | Benachrichtigung über die Inbox |
+| Konnektoren (`tool_server.connections`) | `config.access_grants`, Prüfung per `has_connection_access` | Katalog und Freigabe |
+| Modell mit Konnektor speichern | nur mit Zugriff auf alle hinterlegten Konnektoren | Autorengruppen brauchen selbst Zugriff |
 
 ## Genutzte interne Schnittstellen
 
@@ -50,7 +51,7 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI, ab
 | `open_webui.config` (ab 2.0) | `STATIC_DIR`: Static-Verzeichnis, in dem `loader.js` liegt |
 | `AccessGrants` (ab 2.0) | `get_accessible_resource_ids(user_id, resource_type, ids, permission, user_group_ids)`: Stand je Katalogeintrag in einer Abfrage je Typ |
 | `Prompts`, `Tools`, `Knowledges`, `Models`, `Skills` (ab 2.0) | `get_prompt_by_id`, `get_prompts`, `get_tool_by_id`, `get_tools(defer_content=True)`, `get_knowledge_by_id`, `get_knowledge_bases`, `get_model_by_id`, `get_all_models`, `get_skill_by_id`, `get_skills`: Objekte zum Katalog. Ressourcentypen der Grants: `model`, `skill`, `prompt`, `knowledge`, `tool` |
-| `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `EVENTS.CONFIG_TOOL_SERVERS_UPDATED`, `publish_event`; empfangen ab 0.7: `model.updated`, `skill.updated`, `config.tool_servers.updated`, `user.permissions_updated`, `group.updated`, `group.created` |
+| `open_webui.events` | `EVENTS.KNOWLEDGE_CREATED`, `EVENTS.MODEL_ACCESS_UPDATED`, `EVENTS.SKILL_UPDATED`, `EVENTS.CONFIG_TOOL_SERVERS_UPDATED`, `publish_event`; empfangen (Namen aus `EVENTS`): `function.enabling`, `function.disabling`, `function.valves_updated`, `function.updated`, `model.updated`, `skill.updated`, `config.tool_servers.updated`, `user.permissions_updated`, `group.updated`, `group.created`, `user.archived` |
 | `open_webui.config` (optional) | `DEFAULT_USER_PERMISSIONS` (Compliance-Check) |
 | `open_webui.internal.db` | `get_async_db_context`, `engine` |
 | `open_webui.models.access_grants` | `AccessGrants.grant_access`, `AccessGrants.revoke_access` (ab 0.7; `set_access_grants` wird nicht mehr genutzt) |
@@ -61,14 +62,13 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI, ab
 | `open_webui.models.models` | `Models.get_models`, `get_all_models`, `get_model_by_id`, `update_model_updated_at_by_id`; ab 0.8 `ModelForm`, `Models.insert_new_model`, `Models.update_model_by_id` (legt einen Historien-Eintrag an) |
 | `open_webui.models.notifications` | `insert_notifications`, `emit_changes` |
 | `open_webui.models.skills` | `SkillForm`, `Skills.get_skills`, `get_skill_by_id`, `get_skill_by_name` |
-| `open_webui.models.teams` (ab 0.14, optional) | `Teams.get_teams_by_member_id`, `Teams.get_all_teams` |
-| `open_webui.models.users` | `Users.get_user_by_id`, `Users.get_users` (Filter `roles`), `Users.get_users_by_user_ids` |
+| `open_webui.models.teams` | `Teams.get_teams_by_member_id`, `Teams.get_all_teams` |
+| `open_webui.models.users` | `Users.get_user_by_id`, `Users.get_users` (Filter `roles` und `archived`), `Users.get_users_by_user_ids`, Feld `archived_at` |
 | `open_webui.routers.knowledge` | `create_new_knowledge` (Guard), `embed_knowledge_base_metadata` |
 | `open_webui.routers.skills` | `create_new_skill` (Skill-Freigabe) |
 | `open_webui.utils.access_control` | `has_access`, `has_connection_access`, `migrate_access_control`, `fill_missing_permissions` (optional) |
 | `app.state.redis` (optional) | Rate-Limit über alle Replicas |
 | `open_webui.utils.auth` | `bearer_security`, `get_current_user`, `get_verified_user` (lesen ohne Header das Cookie `token`) |
-| `open_webui.models.users` (ab 2.1.1) | `Users.get_users_by_user_ids`, Feld `archived_at` (optional, vor 0.14.1 nicht vorhanden) |
 | `open_webui.models.config` (ab 2.1.1) | `Config.get` für `tether.enable`, `canvas.enable`, `artifacts.enable` (Compliance-Check) |
 | Browser (ab 2.1.1) | Cookie `token` (HttpOnly), `POST /api/v1/auths/sessions/activity`, `BroadcastChannel("webui-session")` mit `activity`, `login`, `logout`, `window.parent.fetch` von Open WebUI (erneuert die Sitzung) |
 | `open_webui.utils.plugin` | `extract_frontmatter` (reiner Textparser, optional) |
@@ -78,12 +78,12 @@ Geprüft gegen den Quellcode der Tags `v0.13.0` und `v0.14.0` von Open WebUI, ab
 
 Vor jedem Upgrade von Open WebUI:
 
-1. **Create-Endpunkt Wissensdatenbanken:** Heißt er noch `POST /api/v1/knowledge/create`, und ist er weiterhin der einzige Weg für Nicht-Admins, eine Wissensdatenbank anzulegen? (`grep -rn "insert_new_knowledge\|create_new_knowledge" backend/open_webui`, auch in `tools/builtin.py`)
+1. **Create-Endpunkt Wissensdatenbanken:** Heißt er noch `POST /api/v1/knowledge/create`, und ist er weiterhin der einzige Weg für Nicht-Admins, eine Wissensdatenbank anzulegen? (`grep -rn "insert_new_knowledge\|create_new_knowledge" backend/open_webui`, auch in `tools/builtin.py`; die Routen unter `/external/` müssen Admins vorbehalten bleiben)
 2. **Berechtigungen:** Gibt es inzwischen eigene „Anlegen“-Rechte? Hängt das Anlegen von Tools und Skills weiterhin an `workspace.tools`/`workspace.tools_import` bzw. `workspace.skills`/`workspace.skills_import`, auch in den Chat-Built-ins? Gelten die Sharing-Rechte weiterhin beim Anlegen, Importieren und Ändern von Modellen?
-3. **Skills:** Werden Skills weiterhin automatisch im Systemprompt angeboten (`utils/middleware.py`)? Hat sich das Dateiformat (`SkillFile`: `path`, `content`, `encoding`) oder die Eindeutigkeit von ID und Name geändert?
+3. **Skills:** Bekommt das Modell weiterhin alle zugänglichen Skills automatisch angeboten (verstecktes Tool-Ergebnis `<available_skills>`, `utils/middleware.py`)? Hat sich das Dateiformat (`SkillFile`: `path`, `content`, `encoding`) oder die Eindeutigkeit von ID und Name geändert?
 4. **Signaturen:** Die Schnittstellen aus der Tabelle oben auf geänderte Parameter prüfen, besonders `create_new_skill`, `AccessGrants.grant_access`, `AccessGrants.revoke_access` und `Config.upsert(…, db=…)`. Die Tabelle `config` muss weiterhin eine Zeile je Schlüssel (`key`, `value`) haben, sonst greift die Zeilensperre für Konnektor-Freigaben nicht.
 5. **Konnektoren:** Liegen Verbindungen weiterhin unter `tool_server.connections` mit `config.access_grants` und `info.id`? Lesen die Zugriffsprüfungen in `utils/tools.py` und `routers/tools.py` die Config weiterhin bei jedem Aufruf? Bilden Modelle Konnektoren weiterhin als `server:mcp:<id>` bzw. `server:<id>` in `meta.toolIds` ab?
-6. **Event-Namen und Rechte:** Heißen die empfangenen Events noch gleich (`model.updated`, `user.permissions_updated`, `group.updated`)? Gibt es neue Rechte unter `workspace.*` oder `sharing.*`, die in die Policy gehören?
+6. **Event-Namen und Rechte:** Gibt es die empfangenen Events noch unter denselben Attributen in `EVENTS` (Tabelle oben)? Ein fehlendes Attribut bricht die Event-Verarbeitung ab. Gibt es neue Rechte unter `workspace.*` oder `sharing.*`, die in die Policy gehören?
 7. **Event-Namen (Katalog):** Katalog in `backend/open_webui/events.py` auf Umbenennungen prüfen (`function.*`, `system.startup.completed`, `model.*`, `skill.*`).
 8. **FastAPI-Version:** In `pyproject.toml` nachsehen und den Smoke-Test mit genau dieser Version ausführen.
 9. **Frontend:** Fehlermeldung von `createNewKnowledge` wird weiterhin als Toast angezeigt (`KnowledgeEditor.svelte`)?

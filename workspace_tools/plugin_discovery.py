@@ -2,7 +2,7 @@
 title: Plugin Discovery (Self-Service)
 author: dnhrtmn
 version: 1.0.0
-required_open_webui_version: 0.13.0
+required_open_webui_version: 0.14.3
 description: Zeigt im Chat, was der Self-Service für die Person bereithält: passende Katalogeinträge, die eigenen Konnektoren und die eigenen Anträge, jeweils als Karte mit Weg ins Portal. Nur lesend. Braucht die Event-Function „Workspace Self-Service“ ab 2.1.0.
 """
 
